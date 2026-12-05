@@ -34,8 +34,14 @@
 	model = "Xiaomi Pad 5";
 	compatible = "xiaomi,nabu", "qcom,sm8150";
 	chassis-type = "tablet";
-	qcom,msm-id = <QCOM_ID_SM8150 0x20002>; /* SM8150 v2.2 */
-	qcom,board-id = <48 0>;
+	/*
+	 * Stock ABL matches the base DTB by qcom,msm-id and expects board-id 0
+	 * here; the NABU board identity comes from the dtbo overlay
+	 * (qcom,board-id = <0x30 0>). Keep these in sync with misc/dtbo and
+	 * docs/RECOVERY_BRINGUP.md.
+	 */
+	qcom,msm-id = <QCOM_ID_SM8150 0x20000>; /* SM8150 v2 */
+	qcom,board-id = <0 0>;
 
 	aliases {
 		serial0 = &uart2;
@@ -98,17 +104,45 @@
 			no-map;
 		};
 
-		cdsp_sec_mem: memory@a8800000 {
-			reg = <0x0 0xa8800000 0x0 0x3c00000>;
+		/*
+		 * Matches the stock reserved-memory map: this is 0xa4c00000,
+		 * not 0xa8800000. Getting this wrong leaves 60 MB of secure
+		 * CDSP RAM unprotected and the kernel can trip an SError.
+		 */
+		cdsp_sec_mem: memory@a4c00000 {
+			reg = <0x0 0xa4c00000 0x0 0x3c00000>;
 			no-map;
 		};
 
-		ramoops@b0000000 {
+		/*
+		 * Use the stock ramoops address and zone sizes so a mainline
+		 * panic is readable from a downstream/TWRP boot via
+		 * /sys/fs/pstore. console-size must be explicit on mainline:
+		 * the driver only defaults it when all zone sizes are zero.
+		 */
+		ramoops@a1600000 {
 			compatible = "ramoops";
-			reg = <0x0 0xb0000000 0x0 0x400000>;
-			record-size = <0x1000>;
+			reg = <0x0 0xa1600000 0x0 0x800000>;
+			record-size = <0x200000>;
 			console-size = <0x200000>;
-			ecc-size = <16>;
+			pmsg-size = <0x200000>;
+			ecc-size = <0x10>;
+			max-reason = <0x4>;
+			no-map;
+		};
+
+		/* Stock ABL looks this up via the __symbols__ alias below. */
+		cont_splash_region: cont_splash_region {
+			reg = <0x0 0x9c000000 0x0 0x2400000>;
+			label = "cont_splash_region";
+		};
+
+		/*
+		 * sm8150.dtsi splits xbl_mem/aop_mem and leaves this 768 KB
+		 * hole, which the stock map covers with xbl_aop_mem.
+		 */
+		xbl_aop_gap: memory@85e40000 {
+			reg = <0x0 0x85e40000 0x0 0xc0000>;
 			no-map;
 		};
 
@@ -353,6 +387,18 @@
 				sound-dai = <&wcd9340 0>; /* AIF1_PB */
 			};
 		};
+	};
+
+	/*
+	 * Stock ABL uses libufdt to apply the dtbo entry whose
+	 * qcom,board-id is <0x30 0>. These symbols let the tiny no-op
+	 * overlays target &soc with a phandle fixup instead of target-path,
+	 * which is what the bootloader's libufdt reliably accepts. See
+	 * device/xiaomi/nabu_mainline/misc/dtbo and docs/RECOVERY_BRINGUP.md.
+	 */
+	__symbols__ {
+		soc = "/soc@0";
+		cont_splash_memory = "/reserved-memory/cont_splash_region";
 	};
 };
 
