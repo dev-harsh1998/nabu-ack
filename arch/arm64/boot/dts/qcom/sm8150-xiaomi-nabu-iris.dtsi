@@ -6,7 +6,7 @@
  * sm8150.dtsi and sm8150-xiaomi-nabu.dts remain untouched.
  */
 
-&{/reserved-memory/ramoops@b0000000} {
+&{/reserved-memory/ramoops@a1600000} {
 	/* Keep 1MB for panic crash dumps and 3MB for printk console across resets. */
 	record-size = <0x100000>;
 	console-size = <0x300000>;
