@@ -400,6 +400,22 @@
 		soc = "/soc@0";
 		cont_splash_memory = "/reserved-memory/cont_splash_region";
 	};
+
+	/*
+	 * First-stage init reads firmware/android/vbmeta/parts to learn which
+	 * physical partitions it must expose under /dev/block/by-name before
+	 * libfs_avb runs. Without this list only vbmeta_system (from the fstab
+	 * avb= flags) is regenerated, and verity setup fails looking for
+	 * /dev/block/by-name/vbmeta_a and boot_a.
+	 */
+	firmware {
+		android {
+			compatible = "android,firmware";
+			vbmeta {
+				parts = "vbmeta,boot";
+			};
+		};
+	};
 };
 
 &apps_rsc {
