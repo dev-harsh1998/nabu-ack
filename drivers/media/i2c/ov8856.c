@@ -1888,6 +1888,7 @@ static const struct v4l2_ctrl_ops ov8856_ctrl_ops = {
 static int ov8856_init_controls(struct ov8856 *ov8856)
 {
 	struct v4l2_ctrl_handler *ctrl_hdlr;
+	struct v4l2_fwnode_device_properties props;
 	s64 exposure_max, h_blank;
 	int ret;
 
@@ -1955,6 +1956,15 @@ static int ov8856_init_controls(struct ov8856 *ov8856)
 		ret = ctrl_hdlr->error;
 		goto err_ctrl_handler_free;
 	}
+
+	ret = v4l2_fwnode_device_parse(ov8856->dev, &props);
+	if (ret)
+		goto err_ctrl_handler_free;
+
+	ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &ov8856_ctrl_ops,
+					      &props);
+	if (ret)
+		goto err_ctrl_handler_free;
 
 	ov8856->sd.ctrl_handler = ctrl_hdlr;
 
