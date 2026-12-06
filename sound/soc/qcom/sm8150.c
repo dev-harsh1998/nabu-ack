@@ -34,12 +34,12 @@ struct sm8150_snd_data {
 };
 
 /*
- * TDM word offsets (32-bit slots): the four speakers receive the four
- * playback channels on slots 4..7, while the amplifiers' feedback uses
- * slots 0..3.  Matches the stock SoundWire/TDM map in mixer_paths_tavil.xml.
+ * Stock nabu normal speaker path: two-channel TDM on slots 4/5, with the
+ * amplifier feedback on slots 0/1.  The four-channel path is only used for
+ * 4-channel playback and is not the default stereo route.
  */
-static const unsigned int tdm_rx_slot_offset[4] = {16, 20, 24, 28};
-static const unsigned int tdm_tx_slot_offset[4] = {0, 4, 8, 12};
+static const unsigned int tdm_rx_slot_offset[2] = {16, 20};
+static const unsigned int tdm_tx_slot_offset[2] = {0, 4};
 
 static const struct {
 	unsigned int rx[2];
@@ -68,7 +68,7 @@ static int sm8150_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 
 	rate->min = rate->max = 48000;
 	if (cpu_dai->id == QUATERNARY_TDM_RX_0)
-		channels->min = channels->max = 4;
+		channels->min = channels->max = 2;
 	else
 		channels->min = channels->max = 2;
 	snd_mask_none(fmt);
@@ -145,14 +145,14 @@ static int sm8150_tdm_snd_hw_params(struct snd_pcm_substream *substream,
 	}
 
 	channels = params_channels(params);
-	if (channels != 4) {
-		dev_err(rtd->dev, "%s: expected 4 TDM channels, got %d\n",
+	if (channels != 2) {
+		dev_err(rtd->dev, "%s: expected 2 TDM channels, got %d\n",
 				__func__, channels);
 		return -EINVAL;
 	}
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0, 0xF0,
+		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0, 0x30,
 				8, slot_width);
 		if (ret < 0) {
 			dev_err(rtd->dev, "%s: failed to set tdm slot, err:%d\n",
@@ -161,14 +161,14 @@ static int sm8150_tdm_snd_hw_params(struct snd_pcm_substream *substream,
 		}
 
 		ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL,
-				ARRAY_SIZE(tdm_rx_slot_offset), tdm_rx_slot_offset);
+				channels, tdm_rx_slot_offset);
 		if (ret < 0) {
 			dev_err(rtd->dev, "%s: failed to set channel map, err:%d\n",
 					__func__, ret);
 			goto end;
 		}
 	} else {
-		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0x0F, 0,
+		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0x03, 0,
 				8, slot_width);
 		if (ret < 0) {
 			dev_err(rtd->dev, "%s: failed to set tdm slot, err:%d\n",
@@ -177,7 +177,7 @@ static int sm8150_tdm_snd_hw_params(struct snd_pcm_substream *substream,
 		}
 
 		ret = snd_soc_dai_set_channel_map(cpu_dai,
-				ARRAY_SIZE(tdm_tx_slot_offset), tdm_tx_slot_offset,
+				channels, tdm_tx_slot_offset,
 				0, NULL);
 		if (ret < 0) {
 			dev_err(rtd->dev, "%s: failed to set channel map, err:%d\n",
