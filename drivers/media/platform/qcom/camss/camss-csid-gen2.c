@@ -111,6 +111,11 @@
 							+ 0x100 * (rdi))
 #define CSID_RDI_IRQ_SUBSAMPLE_PERIOD(rdi)		((csid_is_lite(csid) ? 0x218 : 0x318)\
 							+ 0x100 * (rdi))
+#define CSID_RDI_RPP_HCROP(rdi)			((csid_is_lite(csid) ? 0x21c : 0x31c)\
+							+ 0x100 * (rdi))
+#define CSID_RDI_RPP_VCROP(rdi)			((csid_is_lite(csid) ? 0x220 : 0x320)\
+							+ 0x100 * (rdi))
+#define		RDI_RPP_CROP_END		16
 #define CSID_RDI_RPP_PIX_DROP_PATTERN(rdi)		((csid_is_lite(csid) ? 0x224 : 0x324)\
 							+ 0x100 * (rdi))
 #define CSID_RDI_RPP_PIX_DROP_PERIOD(rdi)		((csid_is_lite(csid) ? 0x228 : 0x328)\
@@ -284,6 +289,18 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	val |= format->data_type << RDI_CFG0_DATA_TYPE;
 	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
 	val |= dt_id << RDI_CFG0_DT_ID;
+	/*
+	 * The VFE RDI write master is frame-based and has no size limit: rows
+	 * beyond the format height would run past the last buffer (which ends
+	 * at 4 GiB of IOVA on nabu) and trip the memory protection. Crop the
+	 * CSID RDI output to the negotiated height, as the downstream driver
+	 * does.
+	 */
+	if (input_format->height) {
+		val |= 1 << RDI_CFG0_CROP_V_EN;
+		writel_relaxed((input_format->height - 1) << RDI_RPP_CROP_END,
+			       csid->base + CSID_RDI_RPP_VCROP(vc));
+	}
 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(vc));
 
 	/* CSID_TIMESTAMP_STB_POST_IRQ */

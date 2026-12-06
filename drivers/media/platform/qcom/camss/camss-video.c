@@ -138,7 +138,8 @@ static int video_queue_setup(struct vb2_queue *q,
 	*num_planes = format->num_planes;
 
 	for (i = 0; i < *num_planes; i++)
-		sizes[i] = format->plane_fmt[i].sizeimage;
+		sizes[i] = PAGE_ALIGN(format->plane_fmt[i].sizeimage +
+				      format->plane_fmt[i].sizeimage / 8);
 
 	return 0;
 }
