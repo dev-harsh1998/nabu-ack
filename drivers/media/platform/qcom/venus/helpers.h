@@ -71,4 +71,7 @@ int venus_helper_get_profile_level(struct venus_inst *inst, u32 *profile, u32 *l
 int venus_helper_set_profile_level(struct venus_inst *inst, u32 profile, u32 level);
 int venus_helper_set_stride(struct venus_inst *inst, unsigned int aligned_width,
 			    unsigned int aligned_height);
+void venus_helper_sq2_retire_buffers(struct venus_inst *inst);
 #endif
+
+int venus_helper_sq2_avc_controls(struct venus_core *core, u64 *mask, u32 *level);

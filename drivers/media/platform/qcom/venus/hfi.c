@@ -11,11 +11,15 @@
 #include <linux/videodev2.h>
 
 #include "core.h"
+#include "sq2-venus-retire.h"
+#include "venus-sq2-callback.h"
 #include "hfi.h"
 #include "hfi_cmds.h"
 #include "hfi_venus.h"
 
 #define TIMEOUT		msecs_to_jiffies(1000)
+
+#include "venus-sq2-session-end.h"
 
 static u32 to_codec_type(u32 pixfmt)
 {
@@ -138,6 +142,29 @@ int hfi_core_trigger_ssr(struct venus_core *core, u32 type)
 	return core->ops->core_trigger_ssr(core, type);
 }
 
+int hfi_core_ping(struct venus_core *core)
+{
+	int ret;
+
+	mutex_lock(&core->lock);
+
+	ret = core->ops->core_ping(core, 0xbeef);
+	if (ret)
+		goto unlock;
+
+	ret = wait_for_completion_timeout(&core->done, TIMEOUT);
+	if (!ret) {
+		ret = -ETIMEDOUT;
+		goto unlock;
+	}
+	ret = 0;
+	if (core->error != HFI_ERR_NONE)
+		ret = -ENODEV;
+unlock:
+	mutex_unlock(&core->lock);
+	return ret;
+}
+
 static int wait_session_msg(struct venus_inst *inst)
 {
 	int ret;
@@ -162,6 +189,10 @@ int hfi_session_create(struct venus_inst *inst, const struct hfi_inst_ops *ops)
 		return -EINVAL;
 
 	inst->state = INST_UNINIT;
+	atomic_set(&inst->sq2_callbacks, 0);
+	inst->sq2_closing = false;
+	init_completion(&inst->sq2_end_done);
+	inst->sq2_end_sent = inst->sq2_end_confirmed = false;
 	init_completion(&inst->done);
 	inst->ops = ops;
 
@@ -171,6 +202,13 @@ int hfi_session_create(struct venus_inst *inst, const struct hfi_inst_ops *ops)
 		ret = -EIO;
 		goto unlock;
 	}
+#ifdef SQ2_VENUS_SYSTEM_PM
+	/* Pair with the PM second idle check: no new session after STOPPING. */
+	if (IS_SQ2_HFI(core) && READ_ONCE(core->sq2_system_pm.phase) != SQ2_PM_RUNNING) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+#endif
 
 	max = atomic_add_unless(&core->insts_count, 1,
 				core->max_sessions_supported);
@@ -209,6 +247,12 @@ int hfi_session_init(struct venus_inst *inst, u32 pixfmt)
 	if (inst->state != INST_UNINIT)
 		return -EALREADY;
 
+	if (IS_SQ2_HFI(core)) {
+		if (inst->sq2_end_sent && !inst->sq2_end_confirmed) return -EIO;
+		ret = sq2_venus_scope_begin(inst);
+		if (ret) return ret;
+		inst->sq2_end_sent = inst->sq2_end_confirmed = false;
+	}
 	inst->hfi_codec = to_codec_type(pixfmt);
 	reinit_completion(&inst->done);
 
@@ -235,6 +279,8 @@ void hfi_session_destroy(struct venus_inst *inst)
 	if (atomic_dec_and_test(&core->insts_count))
 		wake_up_var(&core->insts_count);
 	mutex_unlock(&core->lock);
+	sq2_callback_drain(inst);
+	if (IS_SQ2_HFI(core)) sq2_venus_scope_drop(inst);
 }
 EXPORT_SYMBOL_GPL(hfi_session_destroy);
 
@@ -242,6 +288,8 @@ int hfi_session_deinit(struct venus_inst *inst)
 {
 	const struct hfi_ops *ops = inst->core->ops;
 	int ret;
+
+	if (IS_SQ2_HFI(inst->core)) return sq2_session_end(inst);
 
 	if (inst->state == INST_UNINIT)
 		return 0;

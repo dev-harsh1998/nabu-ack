@@ -13,3 +13,10 @@ venus-enc-objs += venc.o venc_ctrls.o
 obj-$(CONFIG_VIDEO_QCOM_VENUS) += venus-core.o
 obj-$(CONFIG_VIDEO_QCOM_VENUS) += venus-dec.o
 obj-$(CONFIG_VIDEO_QCOM_VENUS) += venus-enc.o
+
+venus-core-objs += sq2-venus-platform.o sq2-venus-power.o sq2-venus-retire.o
+
+venus-core-objs += sq2-venus-fw.o sq2_pil_mem_query.o
+ccflags-y += -DSQ2_PIL_QUERY_LIBRARY -I$(srctree)/drivers/firmware/qcom
+
+ccflags-y += -DSQ2_VENUS_SYSTEM_PM

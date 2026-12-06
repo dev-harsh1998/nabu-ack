@@ -118,3 +118,5 @@ static inline u32 mbs_per_frame_max(struct venus_inst *inst)
 }
 
 #endif
+
+u32 venus_sq2_hfi_capabilities(struct venus_core *core, void *buf, u32 size, u32 count);

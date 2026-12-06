@@ -13,7 +13,10 @@
 #include <asm/div64.h>
 
 #include "core.h"
+#include "sq2-venus-buffer.h"
+#include "sq2-venus-retire.h"
 #include "helpers.h"
+#include "venus-sq2-omx-flags.h"
 #include "hfi_helper.h"
 #include "pm_helpers.h"
 #include "hfi_platform.h"
@@ -28,6 +31,10 @@ enum dpb_buf_owner {
 };
 
 struct intbuf {
+	struct sq2_venus_retired sq2_retired;
+	struct venus_core *sq2_core;
+	unsigned long sq2_charged;
+	struct device *sq2_dev;
 	struct list_head list;
 	u32 type;
 	size_t size;
@@ -37,6 +44,8 @@ struct intbuf {
 	enum dpb_buf_owner owned_by;
 	u32 dpb_out_tag;
 };
+
+#include "venus-sq2-intbuf.h"
 
 bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt)
 {
@@ -90,13 +99,20 @@ bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt)
 }
 EXPORT_SYMBOL_GPL(venus_helper_check_codec);
 
+#define SQ2_EXTRADATA_BUFFERS
+#include "venus-sq2-extradata.h"
+
 static void free_dpb_buf(struct venus_inst *inst, struct intbuf *buf)
 {
+	if (IS_SQ2_HFI(inst->core)) {
+		/* Do not recycle a tag still visible to live firmware. */
+		sq2_intbuf_retire(inst, buf);
+		return;
+	}
 	ida_free(&inst->dpb_ids, buf->dpb_out_tag);
 
 	list_del_init(&buf->list);
-	dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
-		       buf->attrs);
+	sq2_intbuf_dma_free(inst, buf);
 	kfree(buf);
 }
 
@@ -123,13 +139,26 @@ int venus_helper_queue_dpb_bufs(struct venus_inst *inst)
 			continue;
 
 		/* free buffer from previous sequence which was released later */
-		if (dpb_size > buf->size) {
+		if (dpb_size > buf->size || (inst->sq2_extra_mask &&
+		    inst->sq2_extra_size > buf->size - dpb_size)) {
 			free_dpb_buf(inst, buf);
 			continue;
 		}
 
 		fdata.clnt_data = buf->dpb_out_tag;
+		if (inst->sq2_extra_mask) {
+			/* Downstream also supplies extradata for the internal DPB stream. */
+			if (!sq2_venus_buffer_valid(buf->da, buf->size))
+				return -ERANGE;
+			fdata.alloc_len = dpb_size;
+			fdata.extradata_addr = buf->da + dpb_size;
+			fdata.extradata_size = inst->sq2_extra_size;
+		}
 
+	if (IS_SQ2_HFI(inst->core)) {
+		ret = sq2_venus_scope_bind(inst, &buf->sq2_retired);
+		if (ret) return ret;
+	}
 		ret = hfi_session_process_buf(inst, &fdata);
 		if (ret)
 			goto fail;
@@ -147,7 +176,9 @@ int venus_helper_free_dpb_bufs(struct venus_inst *inst)
 	struct intbuf *buf, *n;
 
 	list_for_each_entry_safe(buf, n, &inst->dpbbufs, list) {
-		if (buf->owned_by == FIRMWARE)
+		if (buf->owned_by == FIRMWARE &&
+		    (!IS_SQ2_HFI(inst->core) ||
+		     !sq2_venus_scope_ended(inst, &buf->sq2_retired)))
 			continue;
 		free_dpb_buf(inst, buf);
 	}
@@ -162,7 +193,6 @@ EXPORT_SYMBOL_GPL(venus_helper_free_dpb_bufs);
 int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
 {
 	struct venus_core *core = inst->core;
-	struct device *dev = core->dev;
 	enum hfi_version ver = core->res->hfi_version;
 	struct hfi_buffer_requirements bufreq;
 	u32 buftype = inst->dpb_buftype;
@@ -189,7 +219,7 @@ int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
-	count = hfi_bufreq_get_count_min(&bufreq, ver);
+	count = HFI_BUFREQ_COUNT_MIN(&bufreq, ver);
 
 	for (i = 0; i < count; i++) {
 		buf = kzalloc(sizeof(*buf), GFP_KERNEL);
@@ -200,18 +230,31 @@ int venus_helper_alloc_dpb_bufs(struct venus_inst *inst)
 
 		buf->type = buftype;
 		buf->size = dpb_size;
+		if (inst->sq2_extra_mask) {
+			u32 total;
+			ret = sq2_extra_dpb_size(dpb_size, inst->sq2_extra_size, PAGE_SIZE, &total);
+			if (ret)
+				goto fail;
+			buf->size = total;
+		}
 		buf->attrs = DMA_ATTR_WRITE_COMBINE |
 			     DMA_ATTR_NO_KERNEL_MAPPING;
-		buf->va = dma_alloc_attrs(dev, buf->size, &buf->da, GFP_KERNEL,
-					  buf->attrs);
+		buf->va = sq2_intbuf_alloc(inst, buf);
 		if (!buf->va) {
 			ret = -ENOMEM;
+			goto fail;
+		}
+		if (IS_SQ2_HFI(inst->core) && !sq2_venus_buffer_valid(buf->da, buf->size)) {
+			sq2_intbuf_dma_free(inst, buf);
+			ret = -ERANGE;
 			goto fail;
 		}
 		buf->owned_by = DRIVER;
 
 		id = ida_alloc_min(&inst->dpb_ids, VB2_MAX_FRAME, GFP_KERNEL);
 		if (id < 0) {
+			if (IS_SQ2_HFI(inst->core))
+				sq2_intbuf_dma_free(inst, buf);
 			ret = id;
 			goto fail;
 		}
@@ -258,19 +301,26 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 		buf->size = bufreq.size;
 		buf->attrs = DMA_ATTR_WRITE_COMBINE |
 			     DMA_ATTR_NO_KERNEL_MAPPING;
-		buf->va = dma_alloc_attrs(dev, buf->size, &buf->da, GFP_KERNEL,
-					  buf->attrs);
+		buf->va = sq2_intbuf_alloc(inst, buf);
 		if (!buf->va) {
 			ret = -ENOMEM;
 			goto fail;
 		}
 
+		if (IS_SQ2_HFI(core) && !sq2_venus_buffer_valid(buf->da, buf->size)) {
+			ret = -ERANGE;
+			goto dma_free;
+		}
 		memset(&bd, 0, sizeof(bd));
 		bd.buffer_size = buf->size;
 		bd.buffer_type = buf->type;
 		bd.num_buffers = 1;
 		bd.device_addr = buf->da;
 
+		if (IS_SQ2_HFI(core)) {
+			ret = sq2_venus_scope_bind(inst, &buf->sq2_retired);
+			if (ret) goto dma_free;
+		}
 		ret = hfi_session_set_buffers(inst, &bd);
 		if (ret) {
 			dev_err(dev, "set session buffers failed\n");
@@ -283,7 +333,11 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 	return 0;
 
 dma_free:
-	dma_free_attrs(dev, buf->size, buf->va, buf->da, buf->attrs);
+	if (IS_SQ2_HFI(core) && buf->sq2_retired.scope) {
+		sq2_intbuf_retire(inst, buf);
+		return ret;
+	}
+	sq2_intbuf_dma_free(inst, buf);
 fail:
 	kfree(buf);
 	return ret;
@@ -303,10 +357,15 @@ static int intbufs_unset_buffers(struct venus_inst *inst)
 		bd.response_required = true;
 
 		ret = hfi_session_unset_buffers(inst, &bd);
+		if (IS_SQ2_HFI(inst->core) && ret)
+			return ret; /* no confirmed release: retain DMA and list entry */
+		if (IS_SQ2_HFI(inst->core)) {
+			sq2_intbuf_retire(inst, buf);
+			continue;
+		}
 
 		list_del_init(&buf->list);
-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
-			       buf->attrs);
+		sq2_intbuf_dma_free(inst, buf);
 		kfree(buf);
 	}
 
@@ -394,9 +453,14 @@ int venus_helper_intbufs_realloc(struct venus_inst *inst)
 		bd.response_required = true;
 
 		ret = hfi_session_unset_buffers(inst, &bd);
+		if (IS_SQ2_HFI(inst->core) && ret)
+			return ret; /* no confirmed release: retain DMA and list entry */
+		if (IS_SQ2_HFI(inst->core)) {
+			sq2_intbuf_retire(inst, buf);
+			continue;
+		}
 
-		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
-			       buf->attrs);
+		sq2_intbuf_dma_free(inst, buf);
 
 		list_del_init(&buf->list);
 		kfree(buf);
@@ -502,6 +566,7 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	struct vb2_buffer *vb = &vbuf->vb2_buf;
 	unsigned int type = vb->type;
 	struct hfi_frame_data fdata;
+	int ret;
 
 	memset(&fdata, 0, sizeof(fdata));
 	fdata.alloc_len = buf->size;
@@ -519,8 +584,12 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		if (vbuf->flags & V4L2_BUF_FLAG_LAST || !fdata.filled_len)
 			fdata.flags |= HFI_BUFFERFLAG_EOS;
 
-		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
-			put_ts_metadata(inst, vbuf);
+		if (inst->session_type == VIDC_SESSION_TYPE_DEC) {
+			if (IS_SQ2_HFI(inst->core) && sq2_omx_input_flags(vbuf->flags))
+				fdata.flags |= sq2_omx_input_flags(vbuf->flags);
+			else
+				put_ts_metadata(inst, vbuf);
+		}
 
 		venus_pm_load_scale(inst);
 	} else if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
@@ -532,7 +601,24 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		fdata.offset = 0;
 	}
 
-	return hfi_session_process_buf(inst, &fdata);
+	if (IS_SQ2_HFI(inst->core)) {
+		ret = sq2_venus_scope_bind(inst, &buf->sq2_retired[0]);
+		if (ret) return ret;
+		if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
+		    type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && inst->sq2_extra_mask) {
+			ret = sq2_extra_validate(inst, vb);
+			if (ret) return ret;
+			ret = sq2_venus_scope_bind(inst, &buf->sq2_retired[1]);
+			if (ret) return ret;
+			fdata.extradata_addr = vb2_dma_contig_plane_dma_addr(vb, 1);
+			fdata.extradata_size = inst->sq2_extra_size;
+		}
+	}
+	ret = hfi_session_process_buf(inst, &fdata);
+	if (ret)
+		return ret;
+
+	return 0;
 }
 
 static bool is_dynamic_bufmode(struct venus_inst *inst)
@@ -586,6 +672,11 @@ static int session_register_bufs(struct venus_inst *inst)
 
 	list_for_each_entry(buf, &inst->registeredbufs, reg_list) {
 		fill_buffer_desc(buf, &bd, false);
+		if (IS_SQ2_HFI(core) && inst->session_type == VIDC_SESSION_TYPE_DEC) {
+			ret = sq2_venus_scope_bind(inst, buf->vb.vb2_buf.planes[0].mem_priv);
+			if (ret)
+				break;
+		}
 		ret = hfi_session_set_buffers(inst, &bd);
 		if (ret) {
 			dev_err(dev, "%s: set buffer failed\n", __func__);
@@ -599,6 +690,8 @@ static int session_register_bufs(struct venus_inst *inst)
 static u32 to_hfi_raw_fmt(u32 v4l2_fmt)
 {
 	switch (v4l2_fmt) {
+	case V4L2_PIX_FMT_P010:
+		return HFI_COLOR_FORMAT_P010;
 	case V4L2_PIX_FMT_NV12:
 		return HFI_COLOR_FORMAT_NV12;
 	case V4L2_PIX_FMT_NV21:
@@ -607,8 +700,6 @@ static u32 to_hfi_raw_fmt(u32 v4l2_fmt)
 		return HFI_COLOR_FORMAT_NV12_UBWC;
 	case V4L2_PIX_FMT_QC10C:
 		return HFI_COLOR_FORMAT_YUV420_TP10_UBWC;
-	case V4L2_PIX_FMT_P010:
-		return HFI_COLOR_FORMAT_P010;
 	default:
 		break;
 	}
@@ -636,16 +727,12 @@ static int platform_get_bufreq(struct venus_inst *inst, u32 buftype,
 	if (is_dec) {
 		params.width = inst->width;
 		params.height = inst->height;
-		params.out_width = inst->out_width;
-		params.out_height = inst->out_height;
 		params.codec = inst->fmt_out->pixfmt;
 		params.hfi_color_fmt = to_hfi_raw_fmt(inst->fmt_cap->pixfmt);
 		params.dec.max_mbs_per_frame = mbs_per_frame_max(inst);
 		params.dec.buffer_size_limit = 0;
 		params.dec.is_secondary_output =
 			inst->opb_buftype == HFI_BUFFER_OUTPUT2;
-		if (params.dec.is_secondary_output)
-			params.hfi_dpb_color_fmt = inst->dpb_fmt;
 		params.dec.is_interlaced =
 			inst->pic_struct != HFI_INTERLACE_FRAME_PROGRESSIVE;
 	} else {
@@ -668,7 +755,6 @@ int venus_helper_get_bufreq(struct venus_inst *inst, u32 type,
 			    struct hfi_buffer_requirements *req)
 {
 	u32 ptype = HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS;
-	enum hfi_version ver = inst->core->res->hfi_version;
 	union hfi_get_property hprop;
 	unsigned int i;
 	int ret;
@@ -676,12 +762,12 @@ int venus_helper_get_bufreq(struct venus_inst *inst, u32 type,
 	memset(req, 0, sizeof(*req));
 
 	if (type == HFI_BUFFER_OUTPUT || type == HFI_BUFFER_OUTPUT2)
-		hfi_bufreq_set_count_min(req, ver, inst->fw_min_cnt);
+		req->count_min = inst->fw_min_cnt;
 
 	ret = platform_get_bufreq(inst, type, req);
 	if (!ret) {
 		if (type == HFI_BUFFER_OUTPUT || type == HFI_BUFFER_OUTPUT2)
-			inst->fw_min_cnt = hfi_bufreq_get_count_min(req, ver);
+			inst->fw_min_cnt = req->count_min;
 		return 0;
 	}
 
@@ -766,7 +852,10 @@ static const struct id_mapping h264_levels[] = {
 	{ HFI_H264_LEVEL_42, V4L2_MPEG_VIDEO_H264_LEVEL_4_2 },
 	{ HFI_H264_LEVEL_5, V4L2_MPEG_VIDEO_H264_LEVEL_5_0 },
 	{ HFI_H264_LEVEL_51, V4L2_MPEG_VIDEO_H264_LEVEL_5_1 },
-	{ HFI_H264_LEVEL_52, V4L2_MPEG_VIDEO_H264_LEVEL_5_1 },
+	{ HFI_H264_LEVEL_52, V4L2_MPEG_VIDEO_H264_LEVEL_5_2 },
+	{ HFI_H264_LEVEL_6, V4L2_MPEG_VIDEO_H264_LEVEL_6_0 },
+	{ HFI_H264_LEVEL_61, V4L2_MPEG_VIDEO_H264_LEVEL_6_1 },
+	{ HFI_H264_LEVEL_62, V4L2_MPEG_VIDEO_H264_LEVEL_6_2 },
 };
 
 static const struct id_mapping hevc_profiles[] = {
@@ -915,6 +1004,26 @@ hfi_id_profile_level(u32 hfi_codec, u32 v4l2_pf, u32 v4l2_lvl, struct hfi_profil
 	}
 }
 
+int venus_helper_sq2_avc_controls(struct venus_core *core, u64 *mask, u32 *level)
+{
+ const struct hfi_plat_caps *c = venus_caps_by_codec(core, HFI_VIDEO_CODEC_H264, VIDC_SESSION_TYPE_DEC);
+ unsigned int i, j;
+ u32 p, l;
+ *mask = 0; *level = 0;
+ if (!c || !c->num_pl) return -ENODATA;
+ for (i=0; i<c->num_pl; i++) {
+  p = U32_MAX; l = U32_MAX;
+  for (j=0; j<ARRAY_SIZE(h264_profiles); j++)
+   if (h264_profiles[j].hfi_id == c->pl[i].profile) p = h264_profiles[j].v4l2_id;
+  for (j=0; j<ARRAY_SIZE(h264_levels); j++)
+   if (h264_levels[j].hfi_id == c->pl[i].level) l = h264_levels[j].v4l2_id;
+  if (p >= 64 || l == U32_MAX) return -EINVAL;
+  *mask |= BIT_ULL(p); *level = max(*level, l);
+ }
+ return 0;
+}
+EXPORT_SYMBOL_GPL(venus_helper_sq2_avc_controls);
+
 int venus_helper_get_profile_level(struct venus_inst *inst, u32 *profile, u32 *level)
 {
 	const u32 ptype = HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT;
@@ -990,8 +1099,8 @@ static u32 get_framesize_raw_p010(u32 width, u32 height)
 {
 	u32 y_plane, uv_plane, y_stride, uv_stride, y_sclines, uv_sclines;
 
-	y_stride = ALIGN(width * 2, 128);
-	uv_stride = ALIGN(width * 2, 128);
+	y_stride = ALIGN(width * 2, 256);
+	uv_stride = ALIGN(width * 2, 256);
 	y_sclines = ALIGN(height, 32);
 	uv_sclines = ALIGN((height + 1) >> 1, 16);
 	y_plane = y_stride * y_sclines;
@@ -1038,8 +1147,8 @@ static u32 get_framesize_raw_yuv420_tp10_ubwc(u32 width, u32 height)
 	u32 extradata = SZ_16K;
 	u32 size;
 
-	y_stride = ALIGN(width * 4 / 3, 256);
-	uv_stride = ALIGN(width * 4 / 3, 256);
+	y_stride = ALIGN(ALIGN(width, 192) * 4 / 3, 256);
+	uv_stride = ALIGN(ALIGN(width, 192) * 4 / 3, 256);
 	y_sclines = ALIGN(height, 16);
 	uv_sclines = ALIGN((height + 1) >> 1, 16);
 
@@ -1447,6 +1556,12 @@ int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
+	if (IS_SQ2_HFI(inst->core)) {
+		int ret = sq2_extra_validate(inst, vb);
+		if (ret)
+			return ret;
+		memset(buf->sq2_retired, 0, sizeof(buf->sq2_retired));
+	}
 	buf->size = vb2_plane_size(vb, 0);
 	buf->dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
 
@@ -1463,6 +1578,16 @@ int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
 	unsigned int out_buf_size = venus_helper_get_opb_size(inst);
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 
+	if (IS_SQ2_HFI(inst->core)) {
+		int ret = sq2_extra_validate(inst, vb);
+		if (ret)
+			return ret;
+	}
+	if (IS_SQ2_HFI(inst->core) && V4L2_TYPE_IS_OUTPUT(vb->type) &&
+	    !sq2_venus_payload_valid(vb2_plane_size(vb, 0),
+	                             vb2_get_plane_payload(vb, 0),
+	                             vb->planes[0].data_offset))
+		return -EINVAL;
 	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)) {
 		if (vbuf->field == V4L2_FIELD_ANY)
 			vbuf->field = V4L2_FIELD_NONE;
@@ -1506,6 +1631,13 @@ void venus_helper_vb2_buf_queue(struct vb2_buffer *vb)
 	if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
 	    V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
 	    inst->codec_state == VENUS_DEC_STATE_DRC)
+		return;
+
+	/* OMX may STREAMON capture before the decoder has actually started. */
+	if (IS_SQ2_HFI(inst->core) &&
+	    inst->session_type == VIDC_SESSION_TYPE_DEC &&
+	    V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
+	    !inst->streamon_cap)
 		return;
 
 	cache_payload(inst, vb);
@@ -1715,17 +1847,11 @@ int venus_helper_session_init(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
-	inst->clk_data.vpp_freq = hfi_platform_get_codec_vpp_freq(inst->core,
-								  version,
-								  codec,
+	inst->clk_data.vpp_freq = hfi_platform_get_codec_vpp_freq(version, codec,
 								  session_type);
-	inst->clk_data.vsp_freq = hfi_platform_get_codec_vsp_freq(inst->core,
-								  version,
-								  codec,
+	inst->clk_data.vsp_freq = hfi_platform_get_codec_vsp_freq(version, codec,
 								  session_type);
-	inst->clk_data.low_power_freq = hfi_platform_get_codec_lp_freq(inst->core,
-								       version,
-								       codec,
+	inst->clk_data.low_power_freq = hfi_platform_get_codec_lp_freq(version, codec,
 								       session_type);
 
 	return 0;
@@ -1772,20 +1898,14 @@ int venus_helper_get_out_fmts(struct venus_inst *inst, u32 v4l2_fmt,
 	if (!caps)
 		return -EINVAL;
 
-	if (inst->bit_depth == VIDC_BITDEPTH_10 && inst->session_type == VIDC_SESSION_TYPE_DEC) {
-		found_ubwc = find_fmt_from_caps(caps, HFI_BUFFER_OUTPUT,
-						HFI_COLOR_FORMAT_YUV420_TP10_UBWC);
-		found = find_fmt_from_caps(caps, HFI_BUFFER_OUTPUT2, fmt);
-		if (found_ubwc && found) {
-			/*
-			 * Hard-code DPB buffers to be 10bit UBWC
-			 * until V4L2 is able to expose compressed/tiled
-			 * formats to applications.
-			 */
-			*out_fmt = HFI_COLOR_FORMAT_YUV420_TP10_UBWC;
-			*out2_fmt = fmt;
-			return 0;
-		}
+	/* SQ2 advertises TP10 UBWC DPB + linear P010 output2. */
+	if (IS_SQ2_HFI(core) && fmt == HFI_COLOR_FORMAT_P010) {
+		if (!find_fmt_from_caps(caps, HFI_BUFFER_OUTPUT, HFI_COLOR_FORMAT_YUV420_TP10_UBWC) ||
+		    !find_fmt_from_caps(caps, HFI_BUFFER_OUTPUT2, HFI_COLOR_FORMAT_P010))
+			return -EINVAL;
+		*out_fmt = HFI_COLOR_FORMAT_YUV420_TP10_UBWC;
+		*out2_fmt = HFI_COLOR_FORMAT_P010;
+		return 0;
 	}
 
 	if (ubwc) {

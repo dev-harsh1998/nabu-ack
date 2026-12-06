@@ -9,6 +9,9 @@
 #include "core.h"
 #include "helpers.h"
 #include "vdec.h"
+#include "venus-sq2-min-output.h"
+
+#include "venus-sq2-extradata.h"
 
 static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 {
@@ -16,6 +19,12 @@ static int vdec_op_s_ctrl(struct v4l2_ctrl *ctrl)
 	struct vdec_controls *ctr = &inst->controls.dec;
 
 	switch (ctrl->id) {
+	case SQ2_CID_HDR_EXTRADATA:
+		if (!IS_SQ2_HFI(inst->core) || inst->state != INST_UNINIT)
+			return -EBUSY;
+		inst->sq2_extra_mask = ctrl->val;
+		inst->sq2_extra_size = 0;
+		break;
 	case V4L2_CID_MPEG_VIDEO_DECODER_MPEG4_DEBLOCK_FILTER:
 		ctr->post_loop_deb_mode = ctrl->val;
 		break;
@@ -76,10 +85,13 @@ static int vdec_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_DECODER_MPEG4_DEBLOCK_FILTER:
 		ctrl->val = ctr->post_loop_deb_mode;
 		break;
+	case V4L2_CID_MIN_BUFFERS_FOR_OUTPUT:
+		return venus_sq2_min_output_ctrl(inst, ctrl);
 	case V4L2_CID_MIN_BUFFERS_FOR_CAPTURE:
 		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
-		if (!ret)
-			ctrl->val = hfi_bufreq_get_count_min(&bufreq, ver);
+		if (ret)
+			return ret;
+		ctrl->val = HFI_BUFREQ_COUNT_MIN(&bufreq, ver);
 		break;
 	default:
 		return -EINVAL;
@@ -98,10 +110,19 @@ int vdec_ctrl_init(struct venus_inst *inst)
 	struct v4l2_ctrl *ctrl;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 12);
+	ret = v4l2_ctrl_handler_init(&inst->ctrl_handler, 13);
 	if (ret)
 		return ret;
 
+	if (IS_SQ2_HFI(inst->core)) {
+		const struct v4l2_ctrl_config extra = {
+			.ops = &vdec_ctrl_ops, .id = SQ2_CID_HDR_EXTRADATA,
+			.name = "SQ2 firmware HDR extradata",
+			.type = V4L2_CTRL_TYPE_BITMASK, .min = 0,
+			.max = SQ2_EXTRA_MASK, .def = 0,
+		};
+		v4l2_ctrl_new_custom(&inst->ctrl_handler, &extra, NULL);
+	}
 	ctrl = v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &vdec_ctrl_ops,
 		V4L2_CID_MPEG_VIDEO_MPEG4_PROFILE,
 		V4L2_MPEG_VIDEO_MPEG4_PROFILE_ADVANCED_CODING_EFFICIENCY,
@@ -118,6 +139,17 @@ int vdec_ctrl_init(struct venus_inst *inst)
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
 
+ if (IS_SQ2_HFI(inst->core)) {
+  u64 mask; u32 level;
+  ret = venus_helper_sq2_avc_controls(inst->core, &mask, &level);
+  if (ret) { v4l2_ctrl_handler_free(&inst->ctrl_handler); return ret; }
+  ctrl = v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &vdec_ctrl_ops,
+    V4L2_CID_MPEG_VIDEO_H264_PROFILE, fls64(mask)-1, ~mask, __ffs64(mask));
+  if (ctrl) ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
+  ctrl = v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &vdec_ctrl_ops,
+    V4L2_CID_MPEG_VIDEO_H264_LEVEL, level, 0, V4L2_MPEG_VIDEO_H264_LEVEL_1_0);
+  if (ctrl) ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
+ } else {
 	ctrl = v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &vdec_ctrl_ops,
 		V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 		V4L2_MPEG_VIDEO_H264_PROFILE_MULTIVIEW_HIGH,
@@ -137,6 +169,8 @@ int vdec_ctrl_init(struct venus_inst *inst)
 				      0, V4L2_MPEG_VIDEO_H264_LEVEL_1_0);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
+
+ }
 
 	ctrl = v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &vdec_ctrl_ops,
 				      V4L2_CID_MPEG_VIDEO_VP8_PROFILE,
@@ -167,6 +201,11 @@ int vdec_ctrl_init(struct venus_inst *inst)
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
 
+	ctrl = v4l2_ctrl_new_std(&inst->ctrl_handler, &vdec_ctrl_ops,
+		V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 0, INT_MAX, 1, 0);
+	if (ctrl)
+		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_READ_ONLY;
+
 	v4l2_ctrl_new_std(&inst->ctrl_handler, &vdec_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY,
 			  0, 16383, 1, 0);
@@ -186,4 +225,9 @@ int vdec_ctrl_init(struct venus_inst *inst)
 	}
 
 	return 0;
+}
+
+void vdec_ctrl_deinit(struct venus_inst *inst)
+{
+	v4l2_ctrl_handler_free(&inst->ctrl_handler);
 }

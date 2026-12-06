@@ -17,6 +17,7 @@
 #include "hfi.h"
 #include "hfi_platform.h"
 #include "hfi_helper.h"
+#include "sq2-venus-retire.h"
 
 #define VDBGL	"VenusLow : "
 #define VDBGM	"VenusMed : "
@@ -25,10 +26,8 @@
 
 #define VIDC_CLKS_NUM_MAX		4
 #define VIDC_VCODEC_CLKS_NUM_MAX	2
+#define VIDC_PMDOMAINS_NUM_MAX		3
 #define VIDC_RESETS_NUM_MAX		2
-#define VIDC_MAX_HIER_CODING_LAYER 6
-
-#define VENUS_MAX_FPS			240
 
 extern int venus_fw_debug;
 
@@ -50,20 +49,6 @@ struct bw_tbl {
 	u32 peak_10bit;
 };
 
-enum vpu_version {
-	VPU_VERSION_AR50,
-	VPU_VERSION_AR50_LITE,
-	VPU_VERSION_IRIS1,
-	VPU_VERSION_IRIS2,
-	VPU_VERSION_IRIS2_1,
-};
-
-struct firmware_version {
-	u32 major;
-	u32 minor;
-	u32 rev;
-};
-
 struct venus_resources {
 	u64 dma_mask;
 	const struct freq_tbl *freq_tbl;
@@ -80,14 +65,16 @@ struct venus_resources {
 	const char * const vcodec0_clks[VIDC_VCODEC_CLKS_NUM_MAX];
 	const char * const vcodec1_clks[VIDC_VCODEC_CLKS_NUM_MAX];
 	unsigned int vcodec_clks_num;
-	const char **vcodec_pmdomains;
+	const char * const vcodec_pmdomains[VIDC_PMDOMAINS_NUM_MAX];
 	unsigned int vcodec_pmdomains_num;
 	const char **opp_pmdomain;
 	unsigned int vcodec_num;
 	const char * const resets[VIDC_RESETS_NUM_MAX];
 	unsigned int resets_num;
+	/* VPU hardware is independent of HFI packet version. */
+	bool iris1;
+	bool sq2_windows_hfi;
 	enum hfi_version hfi_version;
-	enum vpu_version vpu_version;
 	u8 num_vpp_pipes;
 	u32 max_load;
 	unsigned int vmem_id;
@@ -98,26 +85,6 @@ struct venus_resources {
 	u32 cp_nonpixel_start;
 	u32 cp_nonpixel_size;
 	const char *fwname;
-	const char *enc_nodename;
-	const char *dec_nodename;
-	const struct firmware_version *min_fw;
-};
-
-enum venus_fmt {
-	VENUS_FMT_NV12			= 0,
-	VENUS_FMT_QC08C			= 1,
-	VENUS_FMT_QC10C			= 2,
-	VENUS_FMT_P010			= 3,
-	VENUS_FMT_H264			= 4,
-	VENUS_FMT_VP8			= 5,
-	VENUS_FMT_VP9			= 6,
-	VENUS_FMT_HEVC			= 7,
-	VENUS_FMT_VC1_ANNEX_G		= 8,
-	VENUS_FMT_VC1_ANNEX_L		= 9,
-	VENUS_FMT_MPEG4			= 10,
-	VENUS_FMT_MPEG2			= 11,
-	VENUS_FMT_H263			= 12,
-	VENUS_FMT_XVID			= 13,
 };
 
 struct venus_format {
@@ -144,7 +111,10 @@ struct venus_format {
  * @vcodec1_clks: an array of vcodec1 struct clk pointers
  * @video_path: an interconnect handle to video to/from memory path
  * @cpucfg_path: an interconnect handle to cpu configuration path
- * @pmdomains:	a pointer to a list of pmdomains
+ * @opp_table: an device OPP table handle
+ * @has_opp_table: does OPP table exist
+ * @pmdomains:	an array of pmdomains struct device pointers
+ * @opp_dl_venus: an device-link for device OPP
  * @opp_pmdomain: an OPP power-domain
  * @resets: an array of reset signals
  * @vdev_dec:	a reference to video device structure for decoder instances
@@ -178,12 +148,25 @@ struct venus_format {
  * @core0_usage_count: usage counter for core0
  * @core1_usage_count: usage counter for core1
  * @root:	debugfs root directory
- * @venus_ver:	the venus firmware version
- * @dump_core:	a flag indicating that a core dump is required
- * @ocs:	OF changeset pointer
- * @hwmode_dev:	a flag indicating that HW_CTRL_TRIGGER is used in clock driver
  */
+struct sq2_venus_fw;
+struct sq2_venus_platform;
+#include "sq2-venus-system-pm.h"
 struct venus_core {
+ struct sq2_system_pm sq2_system_pm;
+ bool sq2_no_tz_active;
+ /* Existing CTRL read only; lifetime survives failed HFI destruction. */
+ u32 sq2_boot_last_ctrl, sq2_boot_last_count;
+ int sq2_boot_last_ret;
+ bool sq2_boot_last_valid;
+	struct sq2_venus_platform *sq2_platform;
+	struct sq2_venus_fw *sq2_fw_owner;
+	bool sq2_public, sq2_children, sq2_pm_enabled;
+	struct mutex sq2_retire_lock;
+	unsigned long sq2_vb2_bytes;
+	struct list_head sq2_retired;
+	bool sq2_dma_stopped;
+	bool sq2_boot_attempted, sq2_secure_active;
 	void __iomem *base;
 	void __iomem *vbif_base;
 	void __iomem *cpu_base;
@@ -198,8 +181,10 @@ struct venus_core {
 	struct clk *vcodec1_clks[VIDC_VCODEC_CLKS_NUM_MAX];
 	struct icc_path *video_path;
 	struct icc_path *cpucfg_path;
-	struct dev_pm_domain_list *pmdomains;
-	struct dev_pm_domain_list *opp_pmdomain;
+	bool has_opp_table;
+	struct device *pmdomains[VIDC_PMDOMAINS_NUM_MAX];
+	struct device_link *opp_dl_venus;
+	struct device *opp_pmdomain;
 	struct reset_control *resets[VIDC_RESETS_NUM_MAX];
 	struct video_device *vdev_dec;
 	struct video_device *vdev_enc;
@@ -238,10 +223,6 @@ struct venus_core {
 	unsigned int core0_usage_count;
 	unsigned int core1_usage_count;
 	struct dentry *root;
-	struct firmware_version venus_ver;
-	unsigned long dump_core;
-	struct of_changeset *ocs;
-	bool hwmode_dev;
 };
 
 struct vdec_controls {
@@ -263,7 +244,6 @@ struct venc_controls {
 	u32 rc_enable;
 	u32 const_quality;
 	u32 frame_skip_mode;
-	u32 layer_bitrate;
 
 	u32 h264_i_period;
 	u32 h264_entropy_mode;
@@ -282,8 +262,6 @@ struct venc_controls {
 	s32 h264_loop_filter_alpha;
 	s32 h264_loop_filter_beta;
 	u32 h264_8x8_transform;
-	u32 h264_hier_layers;
-	u32 h264_hier_layer_bitrate[VIDC_MAX_HIER_CODING_LAYER];
 
 	u32 hevc_i_qp;
 	u32 hevc_p_qp;
@@ -337,6 +315,7 @@ struct venus_buffer {
 	struct list_head reg_list;
 	u32 flags;
 	struct list_head ref_list;
+	struct sq2_venus_retired sq2_retired[VIDEO_MAX_PLANES];
 };
 
 struct clock_data {
@@ -358,14 +337,6 @@ enum venus_dec_state {
 	VENUS_DEC_STATE_DRAIN		= 5,
 	VENUS_DEC_STATE_DECODING	= 6,
 	VENUS_DEC_STATE_DRC		= 7,
-};
-
-enum venus_enc_state {
-	VENUS_ENC_STATE_DEINIT		= 0,
-	VENUS_ENC_STATE_INIT		= 1,
-	VENUS_ENC_STATE_ENCODING	= 2,
-	VENUS_ENC_STATE_STOPPED		= 3,
-	VENUS_ENC_STATE_DRAIN		= 4,
 };
 
 struct venus_ts_metadata {
@@ -408,8 +379,7 @@ enum venus_inst_modes {
  * @ycbcr_enc:	current YCbCr encoding
  * @quantization:	current quantization
  * @xfer_func:	current xfer function
- * @codec_state:	current decoder API state (see DEC_STATE_)
- * @enc_state:		current encoder API state (see ENC_STATE_)
+ * @codec_state:	current codec API state (see DEC/ENC_STATE_)
  * @reconf_wait:	wait queue for resolution change event
  * @subscriptions:	used to hold current events subscriptions
  * @buf_count:		used to count number of buffers (reqbuf(0))
@@ -434,12 +404,12 @@ enum venus_inst_modes {
  * @sequence_out:	a sequence counter for output queue
  * @m2m_dev:	a reference to m2m device structure
  * @m2m_ctx:	a reference to m2m context structure
- * @ctx_q_lock:	a lock to serialize video device ioctl calls
  * @state:	current state of the instance
  * @done:	a completion for sync HFI operation
  * @error:	an error returned during last HFI sync operation
  * @session_error:	a flag rised by HFI interface in case of session error
  * @ops:		HFI operations
+ * @priv:	a private for HFI operations callbacks
  * @session_type:	the type of the session (decoder or encoder)
  * @hprop:	a union used as a holder by get property
  * @core_acquired:	the Core has been acquired
@@ -451,8 +421,20 @@ enum venus_inst_modes {
  * @dpb_ids:	DPB buffer ID's
  */
 struct venus_inst {
+	atomic_t sq2_callbacks;
+	bool sq2_closing;
+	struct completion sq2_end_done;
+	u32 sq2_end_error;
+	struct sq2_venus_scope *sq2_scope;
+	bool sq2_end_sent, sq2_end_confirmed;
+	u32 sq2_extra_mask, sq2_extra_size;
+	u32 sq2_capture_stride, sq2_capture_scan, sq2_capture_size;
 	struct list_head list;
 	struct mutex lock;
+	/* Serialize VB2 queue ioctls separately from firmware state. */
+	struct mutex ctx_q_lock;
+	u32 sq2_omx_flush_flags;
+	bool sq2_omx_flush_output_pending;
 	struct venus_core *core;
 	struct clock_data clk_data;
 	struct list_head dpbbufs;
@@ -480,7 +462,6 @@ struct venus_inst {
 	u8 quantization;
 	u8 xfer_func;
 	enum venus_dec_state codec_state;
-	enum venus_enc_state enc_state;
 	wait_queue_head_t reconf_wait;
 	unsigned int subscriptions;
 	int buf_count;
@@ -505,7 +486,6 @@ struct venus_inst {
 	u32 sequence_out;
 	struct v4l2_m2m_dev *m2m_dev;
 	struct v4l2_m2m_ctx *m2m_ctx;
-	struct mutex ctx_q_lock;
 	unsigned int state;
 	struct completion done;
 	unsigned int error;
@@ -524,26 +504,17 @@ struct venus_inst {
 
 #define IS_V1(core)	((core)->res->hfi_version == HFI_VERSION_1XX)
 #define IS_V3(core)	((core)->res->hfi_version == HFI_VERSION_3XX)
+#define IS_SQ2_HFI(core) ((core)->res->sq2_windows_hfi)
+#define IS_IRIS1(core) ((core)->res->iris1)
 #define IS_V4(core)	((core)->res->hfi_version == HFI_VERSION_4XX)
 #define IS_V6(core)	((core)->res->hfi_version == HFI_VERSION_6XX)
-
-#define IS_AR50(core)		((core)->res->vpu_version == VPU_VERSION_AR50)
-#define IS_AR50_LITE(core)	((core)->res->vpu_version == VPU_VERSION_AR50_LITE)
-#define IS_IRIS1(core)		((core)->res->vpu_version == VPU_VERSION_IRIS1)
-#define IS_IRIS2(core)		((core)->res->vpu_version == VPU_VERSION_IRIS2)
-#define IS_IRIS2_1(core)	((core)->res->vpu_version == VPU_VERSION_IRIS2_1)
-
-static inline bool is_lite(struct venus_core *core)
-{
-	return IS_AR50_LITE(core);
-}
 
 #define ctrl_to_inst(ctrl)	\
 	container_of((ctrl)->handler, struct venus_inst, ctrl_handler)
 
 static inline struct venus_inst *to_inst(struct file *filp)
 {
-	return container_of(file_to_v4l2_fh(filp), struct venus_inst, fh);
+	return container_of(filp->private_data, struct venus_inst, fh);
 }
 
 static inline void *to_hfi_priv(struct venus_core *core)
@@ -565,21 +536,4 @@ venus_caps_by_codec(struct venus_core *core, u32 codec, u32 domain)
 	return NULL;
 }
 
-static inline bool
-is_fw_rev_or_newer(struct venus_core *core, u32 vmajor, u32 vminor, u32 vrev)
-{
-	return ((core)->venus_ver.major == vmajor &&
-		(core)->venus_ver.minor == vminor &&
-		(core)->venus_ver.rev >= vrev);
-}
-
-static inline bool
-is_fw_rev_or_older(struct venus_core *core, u32 vmajor, u32 vminor, u32 vrev)
-{
-	return ((core)->venus_ver.major == vmajor &&
-		(core)->venus_ver.minor == vminor &&
-		(core)->venus_ver.rev <= vrev);
-}
-
-void venus_close_common(struct venus_inst *inst, struct file *filp);
 #endif

@@ -11,6 +11,8 @@
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
+#include <linux/iommu.h>
+#include "sq2-venus-dma.h"
 
 #include "core.h"
 #include "hfi_cmds.h"
@@ -18,6 +20,7 @@
 #include "hfi_venus.h"
 #include "hfi_venus_io.h"
 #include "firmware.h"
+#include "venus-iris1.h"
 
 #define HFI_MASK_QHDR_TX_TYPE		0xff000000
 #define HFI_MASK_QHDR_RX_TYPE		0x00ff0000
@@ -113,6 +116,7 @@ enum venus_state {
 
 struct venus_hfi_device {
 	struct venus_core *core;
+	struct sq2_venus_dma sq2_dma;
 	u32 irq_status;
 	u32 last_packet_type;
 	bool power_enabled;
@@ -131,6 +135,7 @@ struct venus_hfi_device {
 
 static bool venus_pkt_debug;
 int venus_fw_debug = HFI_DEBUG_MSG_ERROR | HFI_DEBUG_MSG_FATAL;
+static bool venus_sys_idle_indicator;
 static bool venus_fw_low_power_mode = true;
 static int venus_hw_rsp_timeout = 1000;
 static bool venus_fw_coverage;
@@ -187,9 +192,6 @@ static int venus_write_queue(struct venus_hfi_device *hdev,
 	/* ensure rd/wr indices's are read from memory */
 	rmb();
 
-	if (qsize > IFACEQ_QUEUE_SIZE / 4)
-		return -EINVAL;
-
 	if (wr_idx >= rd_idx)
 		empty_space = qsize - (wr_idx - rd_idx);
 	else
@@ -208,11 +210,6 @@ static int venus_write_queue(struct venus_hfi_device *hdev,
 
 	new_wr_idx = wr_idx + dwords;
 	wr_ptr = (u32 *)(queue->qmem.kva + (wr_idx << 2));
-
-	if (wr_ptr < (u32 *)queue->qmem.kva ||
-	    wr_ptr > (u32 *)(queue->qmem.kva + queue->qmem.size - sizeof(*wr_ptr)))
-		return -EINVAL;
-
 	if (new_wr_idx < qsize) {
 		memcpy(wr_ptr, packet, dwords << 2);
 	} else {
@@ -239,7 +236,6 @@ static int venus_write_queue(struct venus_hfi_device *hdev,
 static int venus_read_queue(struct venus_hfi_device *hdev,
 			    struct iface_queue *queue, void *pkt, u32 *tx_req)
 {
-	struct hfi_pkt_hdr *pkt_hdr = NULL;
 	struct hfi_queue_header *qhdr;
 	u32 dwords, new_rd_idx;
 	u32 rd_idx, wr_idx, type, qsize;
@@ -258,9 +254,6 @@ static int venus_read_queue(struct venus_hfi_device *hdev,
 	rd_idx = qhdr->read_idx;
 	wr_idx = qhdr->write_idx;
 	qsize = qhdr->q_size;
-
-	if (qsize > IFACEQ_QUEUE_SIZE / 4)
-		return -EINVAL;
 
 	/* make sure data is valid before using it */
 	rmb();
@@ -284,11 +277,6 @@ static int venus_read_queue(struct venus_hfi_device *hdev,
 	}
 
 	rd_ptr = (u32 *)(queue->qmem.kva + (rd_idx << 2));
-
-	if (rd_ptr < (u32 *)queue->qmem.kva ||
-	    rd_ptr > (u32 *)(queue->qmem.kva + queue->qmem.size - sizeof(*rd_ptr)))
-		return -EINVAL;
-
 	dwords = *rd_ptr >> 2;
 	if (!dwords)
 		return -EINVAL;
@@ -305,9 +293,6 @@ static int venus_read_queue(struct venus_hfi_device *hdev,
 			memcpy(pkt, rd_ptr, len);
 			memcpy(pkt + len, queue->qmem.kva, new_rd_idx << 2);
 		}
-		pkt_hdr = (struct hfi_pkt_hdr *)(pkt);
-		if ((pkt_hdr->size >> 2) != dwords)
-			return -EINVAL;
 	} else {
 		/* bad packet received, dropping */
 		new_rd_idx = qhdr->write_idx;
@@ -346,7 +331,7 @@ static int venus_alloc(struct venus_hfi_device *hdev, struct mem_desc *desc,
 {
 	struct device *dev = hdev->core->dev;
 
-	desc->attrs = DMA_ATTR_WRITE_COMBINE;
+	desc->attrs = IS_SQ2_HFI(hdev->core) ? 0 : DMA_ATTR_WRITE_COMBINE;
 	desc->size = ALIGN(size, SZ_4K);
 
 	desc->kva = dma_alloc_attrs(dev, desc->size, &desc->da, GFP_KERNEL,
@@ -380,7 +365,7 @@ static void venus_soft_int(struct venus_hfi_device *hdev)
 	void __iomem *cpu_ic_base = hdev->core->cpu_ic_base;
 	u32 clear_bit;
 
-	if (IS_V6(hdev->core) || (IS_V4(hdev->core) && is_lite(hdev->core)))
+	if (IS_V6(hdev->core))
 		clear_bit = BIT(CPU_IC_SOFTINT_H2A_SHIFT_V6);
 	else
 		clear_bit = BIT(CPU_IC_SOFTINT_H2A_SHIFT);
@@ -463,29 +448,36 @@ static int venus_hfi_core_set_resource(struct venus_core *core, u32 id,
 	return 0;
 }
 
+
 static int venus_boot_core(struct venus_hfi_device *hdev)
 {
 	struct device *dev = hdev->core->dev;
-	static const unsigned int max_tries = 100;
-	u32 ctrl_status = 0, mask_val = 0;
+	const unsigned int max_tries = 100;
+	u32 ctrl_status = 0, mask_val;
 	unsigned int count = 0;
 	void __iomem *cpu_cs_base = hdev->core->cpu_cs_base;
 	void __iomem *wrapper_base = hdev->core->wrapper_base;
 	int ret = 0;
 
-	if (IS_IRIS2(hdev->core) || IS_IRIS2_1(hdev->core)) {
+#ifdef SQ2_VENUS_SYSTEM_PM
+	if (IS_SQ2_HFI(hdev->core))
+		WRITE_ONCE(hdev->core->sq2_boot_last_valid, false);
+#endif
+
+	writel(BIT(VIDC_CTRL_INIT_CTRL_SHIFT), cpu_cs_base + VIDC_CTRL_INIT);
+	if (IS_IRIS1(hdev->core)) {
+		mask_val = venus_iris1_irq_mask(readl(wrapper_base + WRAPPER_INTR_MASK));
+	} else if (IS_V6(hdev->core)) {
 		mask_val = readl(wrapper_base + WRAPPER_INTR_MASK);
 		mask_val &= ~(WRAPPER_INTR_MASK_A2HWD_BASK_V6 |
 			      WRAPPER_INTR_MASK_A2HCPU_MASK);
 	} else {
 		mask_val = WRAPPER_INTR_MASK_A2HVCODEC_MASK;
 	}
-
 	writel(mask_val, wrapper_base + WRAPPER_INTR_MASK);
-	if (IS_V1(hdev->core))
+	if (!IS_SQ2_HFI(hdev->core))
 		writel(1, cpu_cs_base + CPU_CS_SCIACMDARG3);
 
-	writel(BIT(VIDC_CTRL_INIT_CTRL_SHIFT), cpu_cs_base + VIDC_CTRL_INIT);
 	while (!ctrl_status && count < max_tries) {
 		ctrl_status = readl(cpu_cs_base + CPU_CS_SCIACMDARG0);
 		if ((ctrl_status & CPU_CS_SCIACMDARG0_ERROR_STATUS_MASK) == 4) {
@@ -498,15 +490,28 @@ static int venus_boot_core(struct venus_hfi_device *hdev)
 		count++;
 	}
 
-	if (count >= max_tries)
+	/* A successful final read is still success even after count increments. */
+	if (!ctrl_status && count >= max_tries)
 		ret = -ETIMEDOUT;
 
-	if (IS_IRIS2(hdev->core) || IS_IRIS2_1(hdev->core) || IS_AR50_LITE(hdev->core)) {
+	if (IS_V6(hdev->core)) {
 		writel(0x1, cpu_cs_base + CPU_CS_H2XSOFTINTEN_V6);
-
-		if (!IS_AR50_LITE(hdev->core))
-			writel(0x0, cpu_cs_base + CPU_CS_X2RPMH_V6);
+		writel(0x0, cpu_cs_base + CPU_CS_X2RPMH_V6);
 	}
+
+#ifdef SQ2_VENUS_SYSTEM_PM
+	if (IS_SQ2_HFI(hdev->core)) {
+		/* Do not re-read MMIO. Preserve the actual last sample and original
+		 * loop counter (error-break does not increment it) before hdev dies. */
+		WRITE_ONCE(hdev->core->sq2_boot_last_ctrl, ctrl_status);
+		WRITE_ONCE(hdev->core->sq2_boot_last_count, count);
+		WRITE_ONCE(hdev->core->sq2_boot_last_ret, ret);
+		WRITE_ONCE(hdev->core->sq2_boot_last_valid, true);
+		if (ret)
+			dev_err(dev, "SQ2_HFI_BOOT_RESULT ctrl=%08x count=%u ret=%d\n",
+				ctrl_status, count, ret);
+	}
+#endif
 
 	return ret;
 }
@@ -540,14 +545,23 @@ static int venus_run(struct venus_hfi_device *hdev)
 	 * Re-program all of the registers that get reset as a result of
 	 * regulator_disable() and _enable()
 	 */
+	if (IS_IRIS1(hdev->core))
+		venus_iris1_clock_config(hdev->core);
 	venus_set_registers(hdev);
 
+	if (IS_SQ2_HFI(hdev->core)) {
+		venus_sq2_cpu_map(hdev->core, hdev->ifaceq_table.da, hdev->sfr.da);
+	} else {
 	writel(hdev->ifaceq_table.da, cpu_cs_base + UC_REGION_ADDR);
 	writel(SHARED_QSIZE, cpu_cs_base + UC_REGION_SIZE);
 	writel(hdev->ifaceq_table.da, cpu_cs_base + CPU_CS_SCIACMDARG2);
 	writel(0x01, cpu_cs_base + CPU_CS_SCIACMDARG1);
 	if (hdev->sfr.da)
 		writel(hdev->sfr.da, cpu_cs_base + SFR_ADDR);
+	}
+
+	if (IS_IRIS1(hdev->core) && !IS_SQ2_HFI(hdev->core))
+		venus_iris1_dsp_map(hdev->core, hdev->ifaceq_table.da, SHARED_QSIZE);
 
 	ret = venus_boot_core(hdev);
 	if (ret) {
@@ -571,13 +585,10 @@ static int venus_halt_axi(struct venus_hfi_device *hdev)
 	u32 mask_val;
 	int ret;
 
-	if (IS_AR50_LITE(hdev->core))
-		return 0;
-
-	if (IS_IRIS2(hdev->core) || IS_IRIS2_1(hdev->core)) {
+	if (IS_V6(hdev->core)) {
 		writel(0x3, cpu_cs_base + CPU_CS_X2RPMH_V6);
 
-		if (IS_IRIS2_1(hdev->core))
+		if (hdev->core->res->num_vpp_pipes == 1)
 			goto skip_aon_mvp_noc;
 
 		writel(0x1, aon_base + AON_WRAPPER_MVP_NOC_LPI_CONTROL);
@@ -780,7 +791,8 @@ static void venus_interface_queues_release(struct venus_hfi_device *hdev)
 	mutex_lock(&hdev->lock);
 
 	venus_free(hdev, &hdev->ifaceq_table);
-	venus_free(hdev, &hdev->sfr);
+	if (!IS_SQ2_HFI(hdev->core))
+		venus_free(hdev, &hdev->sfr);
 
 	memset(hdev->queues, 0, sizeof(hdev->queues));
 	memset(&hdev->ifaceq_table, 0, sizeof(hdev->ifaceq_table));
@@ -799,10 +811,19 @@ static int venus_interface_queues_init(struct venus_hfi_device *hdev)
 	unsigned int i;
 	int ret;
 
-	ret = venus_alloc(hdev, &desc, ALIGNED_QUEUE_SIZE);
+	ret = venus_alloc(hdev, &desc, IS_SQ2_HFI(hdev->core) ?
+		SQ2_VENUS_UC_BYTES : ALIGNED_QUEUE_SIZE);
 	if (ret)
 		return ret;
 
+	if (IS_SQ2_HFI(hdev->core)) {
+		ret = sq2_venus_dma_check_uc(hdev->core->dev, desc.da, desc.size);
+		if (ret) {
+			venus_free(hdev, &desc);
+			return ret;
+		}
+		memset(desc.kva, 0, desc.size);
+	}
 	hdev->ifaceq_table = desc;
 	offset = IFACEQ_TABLE_SIZE;
 
@@ -842,7 +863,15 @@ static int venus_interface_queues_init(struct venus_hfi_device *hdev)
 	queue = &hdev->queues[IFACEQ_DBG_IDX];
 	queue->qhdr->rx_req = 0;
 
-	ret = venus_alloc(hdev, &desc, ALIGNED_SFR_SIZE);
+	if (IS_SQ2_HFI(hdev->core)) {
+		desc = hdev->ifaceq_table;
+		desc.da += ALIGNED_QUEUE_SIZE;
+		desc.kva += ALIGNED_QUEUE_SIZE;
+		desc.size = ALIGNED_SFR_SIZE;
+		ret = 0;
+	} else {
+		ret = venus_alloc(hdev, &desc, ALIGNED_SFR_SIZE);
+	}
 	if (ret) {
 		hdev->sfr.da = 0;
 	} else {
@@ -861,24 +890,34 @@ static int venus_sys_set_debug(struct venus_hfi_device *hdev, u32 debug)
 {
 	struct hfi_sys_set_property_pkt *pkt;
 	u8 packet[IFACEQ_VAR_SMALL_PKT_SIZE];
+	int ret;
 
 	pkt = (struct hfi_sys_set_property_pkt *)packet;
 
 	pkt_sys_debug_config(pkt, HFI_DEBUG_MODE_QUEUE, debug);
 
-	return venus_iface_cmdq_write(hdev, pkt, false);
+	ret = venus_iface_cmdq_write(hdev, pkt, false);
+	if (ret)
+		return ret;
+
+	return 0;
 }
 
 static int venus_sys_set_coverage(struct venus_hfi_device *hdev, u32 mode)
 {
 	struct hfi_sys_set_property_pkt *pkt;
 	u8 packet[IFACEQ_VAR_SMALL_PKT_SIZE];
+	int ret;
 
 	pkt = (struct hfi_sys_set_property_pkt *)packet;
 
 	pkt_sys_coverage_config(pkt, mode);
 
-	return venus_iface_cmdq_write(hdev, pkt, false);
+	ret = venus_iface_cmdq_write(hdev, pkt, false);
+	if (ret)
+		return ret;
+
+	return 0;
 }
 
 static int venus_sys_set_idle_message(struct venus_hfi_device *hdev,
@@ -886,6 +925,7 @@ static int venus_sys_set_idle_message(struct venus_hfi_device *hdev,
 {
 	struct hfi_sys_set_property_pkt *pkt;
 	u8 packet[IFACEQ_VAR_SMALL_PKT_SIZE];
+	int ret;
 
 	if (!enable)
 		return 0;
@@ -894,7 +934,11 @@ static int venus_sys_set_idle_message(struct venus_hfi_device *hdev,
 
 	pkt_sys_idle_indicator(pkt, enable);
 
-	return venus_iface_cmdq_write(hdev, pkt, false);
+	ret = venus_iface_cmdq_write(hdev, pkt, false);
+	if (ret)
+		return ret;
+
+	return 0;
 }
 
 static int venus_sys_set_power_control(struct venus_hfi_device *hdev,
@@ -902,12 +946,17 @@ static int venus_sys_set_power_control(struct venus_hfi_device *hdev,
 {
 	struct hfi_sys_set_property_pkt *pkt;
 	u8 packet[IFACEQ_VAR_SMALL_PKT_SIZE];
+	int ret;
 
 	pkt = (struct hfi_sys_set_property_pkt *)packet;
 
 	pkt_sys_power_control(pkt, enable);
 
-	return venus_iface_cmdq_write(hdev, pkt, false);
+	ret = venus_iface_cmdq_write(hdev, pkt, false);
+	if (ret)
+		return ret;
+
+	return 0;
 }
 
 static int venus_sys_set_ubwc_config(struct venus_hfi_device *hdev)
@@ -953,14 +1002,20 @@ static int venus_sys_set_default_properties(struct venus_hfi_device *hdev)
 	if (ret)
 		dev_warn(dev, "setting fw debug msg ON failed (%d)\n", ret);
 
-	/* HFI_PROPERTY_SYS_IDLE_INDICATOR is not supported beyond 8916 (HFI V1) */
-	if (IS_V1(hdev->core)) {
-		ret = venus_sys_set_idle_message(hdev, false);
-		if (ret)
-			dev_warn(dev, "setting idle response ON failed (%d)\n", ret);
-	}
+	/*
+	 * Idle indicator is disabled by default on some 4xx firmware versions,
+	 * enable it explicitly in order to make suspend functional by checking
+	 * WFI (wait-for-interrupt) bit.
+	 */
+	if (IS_V4(hdev->core) || IS_V6(hdev->core))
+		venus_sys_idle_indicator = true;
 
-	ret = venus_sys_set_power_control(hdev, venus_fw_low_power_mode);
+	ret = venus_sys_set_idle_message(hdev, venus_sys_idle_indicator);
+	if (ret)
+		dev_warn(dev, "setting idle response ON failed (%d)\n", ret);
+
+	ret = venus_sys_set_power_control(hdev, IS_SQ2_HFI(hdev->core) ?
+		false : venus_fw_low_power_mode);
 	if (ret)
 		dev_warn(dev, "setting hw power collapse ON failed (%d)\n",
 			 ret);
@@ -1050,26 +1105,18 @@ static void venus_sfr_print(struct venus_hfi_device *hdev)
 {
 	struct device *dev = hdev->core->dev;
 	struct hfi_sfr *sfr = hdev->sfr.kva;
-	u32 size;
 	void *p;
 
 	if (!sfr)
 		return;
 
-	size = sfr->buf_size;
-	if (!size)
-		return;
-
-	if (size > ALIGNED_SFR_SIZE)
-		size = ALIGNED_SFR_SIZE;
-
-	p = memchr(sfr->data, '\0', size);
+	p = memchr(sfr->data, '\0', sfr->buf_size);
 	/*
 	 * SFR isn't guaranteed to be NULL terminated since SYS_ERROR indicates
 	 * that Venus is in the process of crashing.
 	 */
 	if (!p)
-		sfr->data[size - 1] = '\0';
+		sfr->data[sfr->buf_size - 1] = '\0';
 
 	dev_err_ratelimited(dev, "SFR message from FW: %s\n", sfr->data);
 }
@@ -1143,13 +1190,7 @@ static irqreturn_t venus_isr(struct venus_core *core)
 	wrapper_base = hdev->core->wrapper_base;
 
 	status = readl(wrapper_base + WRAPPER_INTR_STATUS);
-
-	if (IS_AR50_LITE(core)) {
-		if (status & WRAPPER_INTR_STATUS_A2H_MASK ||
-		    status & WRAPPER_INTR_STATUS_A2HWD_MASK_V4_LITE ||
-		    status & CPU_CS_SCIACMDARG0_INIT_IDLE_MSG_MASK)
-			hdev->irq_status = status;
-	} else if (IS_IRIS2(core) || IS_IRIS2_1(core)) {
+	if (IS_V6(core)) {
 		if (status & WRAPPER_INTR_STATUS_A2H_MASK ||
 		    status & WRAPPER_INTR_STATUS_A2HWD_MASK_V6 ||
 		    status & CPU_CS_SCIACMDARG0_INIT_IDLE_MSG_MASK)
@@ -1161,7 +1202,7 @@ static irqreturn_t venus_isr(struct venus_core *core)
 			hdev->irq_status = status;
 	}
 	writel(1, cpu_cs_base + CPU_CS_A2HSOFTINTCLR);
-	if (!(IS_IRIS2(core) || IS_IRIS2_1(core) || IS_AR50_LITE(core)))
+	if (!IS_V6(core))
 		writel(status, wrapper_base + WRAPPER_INTR_CLEAR);
 
 	return IRQ_WAKE_THREAD;
@@ -1200,11 +1241,29 @@ static int venus_core_deinit(struct venus_core *core)
 {
 	struct venus_hfi_device *hdev = to_hfi_priv(core);
 
+	if (IS_SQ2_HFI(core)) {
+		mutex_lock(&hdev->lock);
+		hdev->state = VENUS_STATE_DEINIT;
+		hdev->suspended = true;
+		hdev->power_enabled = false;
+		mutex_unlock(&hdev->lock);
+		return 0;
+	}
 	venus_set_state(hdev, VENUS_STATE_DEINIT);
 	hdev->suspended = true;
 	hdev->power_enabled = false;
 
 	return 0;
+}
+
+static int venus_core_ping(struct venus_core *core, u32 cookie)
+{
+	struct venus_hfi_device *hdev = to_hfi_priv(core);
+	struct hfi_sys_ping_pkt pkt;
+
+	pkt_sys_ping(&pkt, cookie);
+
+	return venus_iface_cmdq_write(hdev, &pkt, false);
 }
 
 static int venus_core_trigger_ssr(struct venus_core *core, u32 trigger_type)
@@ -1467,6 +1526,13 @@ static int venus_resume(struct venus_core *core)
 
 	mutex_lock(&hdev->lock);
 
+	/* Serialize against terminal deinit before any power/MMIO access. */
+	if (IS_SQ2_HFI(core) && (!venus_is_valid_state(hdev) ||
+	    test_bit(0, &core->sys_error))) {
+		ret = -EIO;
+		goto unlock;
+	}
+
 	if (!hdev->suspended)
 		goto unlock;
 
@@ -1546,7 +1612,7 @@ static bool venus_cpu_and_video_core_idle(struct venus_hfi_device *hdev)
 	void __iomem *cpu_cs_base = hdev->core->cpu_cs_base;
 	u32 ctrl_status, cpu_status;
 
-	if (IS_IRIS2(hdev->core) || IS_IRIS2_1(hdev->core) || IS_AR50_LITE(hdev->core))
+	if (IS_V6(hdev->core))
 		cpu_status = readl(wrapper_tz_base + WRAPPER_TZ_CPU_STATUS_V6);
 	else
 		cpu_status = readl(wrapper_base + WRAPPER_CPU_STATUS);
@@ -1566,7 +1632,7 @@ static bool venus_cpu_idle_and_pc_ready(struct venus_hfi_device *hdev)
 	void __iomem *cpu_cs_base = hdev->core->cpu_cs_base;
 	u32 ctrl_status, cpu_status;
 
-	if (IS_IRIS2(hdev->core) || IS_IRIS2_1(hdev->core) || IS_AR50_LITE(hdev->core))
+	if (IS_V6(hdev->core))
 		cpu_status = readl(wrapper_tz_base + WRAPPER_TZ_CPU_STATUS_V6);
 	else
 		cpu_status = readl(wrapper_base + WRAPPER_CPU_STATUS);
@@ -1658,6 +1724,7 @@ static int venus_suspend(struct venus_core *core)
 static const struct hfi_ops venus_hfi_ops = {
 	.core_init			= venus_core_init,
 	.core_deinit			= venus_core_deinit,
+	.core_ping			= venus_core_ping,
 	.core_trigger_ssr		= venus_core_trigger_ssr,
 
 	.session_init			= venus_session_init,
@@ -1691,9 +1758,9 @@ void venus_hfi_destroy(struct venus_core *core)
 
 	core->priv = NULL;
 	venus_interface_queues_release(hdev);
+	sq2_venus_dma_restore(core->dev, &hdev->sq2_dma);
 	mutex_destroy(&hdev->lock);
 	kfree(hdev);
-	disable_irq(core->irq);
 	core->ops = NULL;
 }
 
@@ -1701,6 +1768,10 @@ int venus_hfi_create(struct venus_core *core)
 {
 	struct venus_hfi_device *hdev;
 	int ret;
+
+	/* No implicit activation on existing HFI4 platforms. */
+	if (IS_SQ2_HFI(core) && (!IS_IRIS1(core) || !IS_V4(core)))
+		return -EINVAL;
 
 	hdev = kzalloc(sizeof(*hdev), GFP_KERNEL);
 	if (!hdev)
@@ -1713,6 +1784,11 @@ int venus_hfi_create(struct venus_core *core)
 	core->priv = hdev;
 	core->ops = &venus_hfi_ops;
 
+	if (IS_SQ2_HFI(core)) {
+		ret = sq2_venus_dma_begin(core->dev, &hdev->sq2_dma);
+		if (ret)
+			goto err_kfree;
+	}
 	ret = venus_interface_queues_init(hdev);
 	if (ret)
 		goto err_kfree;
@@ -1720,6 +1796,8 @@ int venus_hfi_create(struct venus_core *core)
 	return 0;
 
 err_kfree:
+	sq2_venus_dma_restore(core->dev, &hdev->sq2_dma);
+	mutex_destroy(&hdev->lock);
 	kfree(hdev);
 	core->priv = NULL;
 	core->ops = NULL;
