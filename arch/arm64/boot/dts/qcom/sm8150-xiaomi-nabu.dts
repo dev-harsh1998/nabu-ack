@@ -1674,7 +1674,6 @@
 };
 
 #include "sm8150-xiaomi-nabu-camera.dtsi"
-#include "sm8150-xiaomi-nabu-iris.dtsi"
 #include "sm8150-xiaomi-nabu-sensors.dtsi"
 
 &crypto {
