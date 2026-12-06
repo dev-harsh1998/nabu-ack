@@ -33,15 +33,27 @@ struct sm8150_snd_data {
 	struct sdw_stream_runtime *sruntime[AFE_PORT_MAX];
 };
 
-static unsigned int tdm_slot_offset[8] = {0, 4, 8, 12, 16, 20, 24, 28};
+/*
+ * TDM word offsets (32-bit slots): the four speakers receive the four
+ * playback channels on slots 4..7, while the amplifiers' feedback uses
+ * slots 0..3.  Matches the stock SoundWire/TDM map in mixer_paths_tavil.xml.
+ */
+static const unsigned int tdm_rx_slot_offset[4] = {16, 20, 24, 28};
+static const unsigned int tdm_tx_slot_offset[4] = {0, 4, 8, 12};
 
 static const struct {
-	unsigned int rx[1];
+	unsigned int rx[2];
 } cs35l41_tdm_channel_map[] = {
-	{.rx = {6}}, /* BR */
-	{.rx = {7}}, /* TR */
-	{.rx = {6}}, /* BL */
-	{.rx = {7}}, /* TL */
+	/*
+	 * The Android stereo stream reaches the AFE on slots 4 (left) and 5
+	 * (right) only.  Feed both the left-side and right-side amplifiers
+	 * from those two active slots so all four speakers play; ASPRX2 keeps
+	 * the stock feedback reference slots.
+	 */
+	{.rx = {5, 1}}, /* BR: right, ASPRX2 slot 1 */
+	{.rx = {5, 0}}, /* TR: right, ASPRX2 slot 0 */
+	{.rx = {4, 3}}, /* BL: left,  ASPRX2 slot 3 */
+	{.rx = {4, 2}}, /* TL: left,  ASPRX2 slot 2 */
 };
 
 static int sm8150_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
@@ -55,7 +67,10 @@ static int sm8150_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 
 	rate->min = rate->max = 48000;
-	channels->min = channels->max = 2;
+	if (cpu_dai->id == QUATERNARY_TDM_RX_0)
+		channels->min = channels->max = 4;
+	else
+		channels->min = channels->max = 2;
 	snd_mask_none(fmt);
 
 	switch (cpu_dai->id) {
@@ -118,7 +133,6 @@ static int sm8150_tdm_snd_hw_params(struct snd_pcm_substream *substream,
 	struct snd_soc_dai *codec_dai;
 	int ret = 0, j;
 	int channels, slot_width;
-	unsigned int slot_mask;
 
 	switch (params_format(params)) {
 	case SNDRV_PCM_FORMAT_S24_LE:
@@ -131,9 +145,14 @@ static int sm8150_tdm_snd_hw_params(struct snd_pcm_substream *substream,
 	}
 
 	channels = params_channels(params);
-	slot_mask = 0x44;// 0x0000FFFF >> (16-channels);
+	if (channels != 4) {
+		dev_err(rtd->dev, "%s: expected 4 TDM channels, got %d\n",
+				__func__, channels);
+		return -EINVAL;
+	}
+
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0, slot_mask,
+		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0, 0xF0,
 				8, slot_width);
 		if (ret < 0) {
 			dev_err(rtd->dev, "%s: failed to set tdm slot, err:%d\n",
@@ -142,14 +161,14 @@ static int sm8150_tdm_snd_hw_params(struct snd_pcm_substream *substream,
 		}
 
 		ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL,
-				channels, tdm_slot_offset);
+				ARRAY_SIZE(tdm_rx_slot_offset), tdm_rx_slot_offset);
 		if (ret < 0) {
 			dev_err(rtd->dev, "%s: failed to set channel map, err:%d\n",
 					__func__, ret);
 			goto end;
 		}
 	} else {
-		ret = snd_soc_dai_set_tdm_slot(cpu_dai, slot_mask, 0,
+		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0x0F, 0,
 				8, slot_width);
 		if (ret < 0) {
 			dev_err(rtd->dev, "%s: failed to set tdm slot, err:%d\n",
@@ -157,8 +176,9 @@ static int sm8150_tdm_snd_hw_params(struct snd_pcm_substream *substream,
 			goto end;
 		}
 
-		ret = snd_soc_dai_set_channel_map(cpu_dai, channels,
-				tdm_slot_offset, 0, NULL);
+		ret = snd_soc_dai_set_channel_map(cpu_dai,
+				ARRAY_SIZE(tdm_tx_slot_offset), tdm_tx_slot_offset,
+				0, NULL);
 		if (ret < 0) {
 			dev_err(rtd->dev, "%s: failed to set channel map, err:%d\n",
 					__func__, ret);
@@ -186,7 +206,7 @@ static int sm8150_tdm_snd_hw_params(struct snd_pcm_substream *substream,
 			return ret;
 		}
 
-		/* setup channel map */
+		/* setup the two ASP RX slots of this amplifier */
 		ret = snd_soc_dai_set_channel_map(codec_dai, 0, NULL,
 						  ARRAY_SIZE(cs35l41_tdm_channel_map[j].rx),
 						  (unsigned int *)cs35l41_tdm_channel_map[j].rx);
@@ -312,18 +332,20 @@ static int sm8150_snd_startup(struct snd_pcm_substream *substream)
 	struct snd_soc_card *card = rtd->card;
 	struct sm8150_snd_data *data = snd_soc_card_get_drvdata(card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
-	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+	struct snd_soc_dai *codec_dai;
+	int i;
 
 	switch (cpu_dai->id) {
 	case QUATERNARY_TDM_RX_0:
-		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_DSP_A;
 		if (++(data->quat_tdm_clk_count) == 1) {
 			snd_soc_dai_set_sysclk(cpu_dai,
 				Q6AFE_LPASS_CLK_ID_QUAD_TDM_IBIT,
 				12288000, SNDRV_PCM_STREAM_PLAYBACK);
 		}
 		snd_soc_dai_set_fmt(cpu_dai, fmt);
-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		for_each_rtd_codec_dais(rtd, i, codec_dai)
+			snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
 		break;
 	case SLIMBUS_0_RX...SLIMBUS_6_TX:
 		break;
