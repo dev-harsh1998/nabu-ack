@@ -1687,3 +1687,5 @@
 &ice {
 	status = "disabled";
 };
+
+#include "sm8150-xiaomi-nabu-venus.dtsi"
