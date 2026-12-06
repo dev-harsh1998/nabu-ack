@@ -9,13 +9,10 @@
 struct iris_core;
 
 /*
- * The SM8150 VPU5 HFI Gen1 firmware uses the legacy Venus queue ABI:
- * 50 buffers per session.  Using the newer Iris value of 64 expands the
- * advertised UC region from 3 MiB to 4 MiB, beyond the memory actually
- * allocated for the three queues, and can lock up the multimedia
- * interconnect as soon as the firmware CPU starts touching the queues.
+ * Max 64 Buffers ( 32 input buffers and 32 output buffers)
+ * can be queued by v4l2 framework at any given time.
  */
-#define IFACEQ_MAX_BUF_COUNT		50
+#define IFACEQ_MAX_BUF_COUNT		64
 /*
  * Max session supported are 16.
  * this value is used to calcualte the size of
@@ -169,7 +166,7 @@ struct iris_hfi_queue_table_header {
 };
 
 /*
- * VPU5/HFI Gen1 predates the extended Iris queue-table header.  Its
+ * VPU5/HFI Gen1 predates the extended Iris queue-table header. Its
  * firmware expects the first queue header immediately after the six common
  * u32 fields (offset 24), with no host pointer or name in between.
  */

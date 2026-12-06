@@ -5,7 +5,6 @@
 
 #include <media/v4l2-mem2mem.h>
 
-#include "iris_common.h"
 #include "iris_instance.h"
 
 static bool iris_allow_inst_state_change(struct iris_inst *inst,
@@ -54,28 +53,16 @@ int iris_inst_change_state(struct iris_inst *inst,
 	if (inst->state == request_state)
 		return 0;
 
-	if (request_state == IRIS_INST_ERROR) {
-		dev_err(inst->core->dev,
-			"session %#x entered ERROR from state %u substate %#x at %pS\n",
-			inst->session_id, inst->state, inst->sub_state,
-			__builtin_return_address(0));
-		/*
-		 * Any session that dies abnormally may have left the firmware
-		 * session state inconsistent, which makes the VPU reject all
-		 * later SESSION_INITs.  Remember that a power-cycle is needed;
-		 * it runs once the last session has gone away.
-		 */
-		iris_request_core_recovery(inst);
+	if (request_state == IRIS_INST_ERROR)
 		goto change_state;
-	}
 
 	if (!iris_allow_inst_state_change(inst, request_state))
 		return -EINVAL;
 
 change_state:
-	inst->state = request_state;
 	dev_dbg(inst->core->dev, "state changed from %x to %x\n",
 		inst->state, request_state);
+	inst->state = request_state;
 
 	return 0;
 }
@@ -282,7 +269,7 @@ bool iris_allow_cmd(struct iris_inst *inst, u32 cmd)
 				return true;
 	} else if (cmd == V4L2_DEC_CMD_STOP || cmd == V4L2_ENC_CMD_STOP) {
 		if (vb2_is_streaming(src_q))
-			if (inst->sub_state != IRIS_INST_SUB_DRAIN)
+			if (!(inst->sub_state & IRIS_INST_SUB_DRAIN))
 				return true;
 	}
 

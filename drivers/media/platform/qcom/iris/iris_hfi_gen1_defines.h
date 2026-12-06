@@ -18,8 +18,6 @@
 #define HFI_VIDEO_CODEC_VP9				0x00004000
 
 #define HFI_ERR_NONE					0x0
-#define HFI_ERR_SESSION_INCORRECT_STATE_OPERATION	0x1006
-#define HFI_ERR_SESSION_SAME_STATE_OPERATION		0x1001002
 
 #define HFI_CMD_SYS_INIT				0x10001
 #define HFI_CMD_SYS_PC_PREP				0x10002
@@ -77,7 +75,7 @@
 #define HFI_PROPERTY_CONFIG_VDEC_ENTROPY		0x1204004
 
 #define HFI_OUTPUT_ORDER_DISPLAY			0x1000001
-#define HFI_OUTPUT_ORDER_DECODE			0x1000002
+#define HFI_OUTPUT_ORDER_DECODE				0x1000002
 
 #define HFI_BUFFER_INPUT				0x1
 #define HFI_BUFFER_OUTPUT				0x2
@@ -86,7 +84,6 @@
 #define HFI_BUFFER_INTERNAL_PERSIST_1			0x5
 #define HFI_BUFFER_INTERNAL_SCRATCH			0x6
 #define HFI_BUFFER_INTERNAL_SCRATCH_1			0x7
-#define HFI_BUFFER_MODE_DYNAMIC				0x1000003
 #define HFI_BUFFER_INTERNAL_SCRATCH_2			0x8
 
 #define HFI_PROPERTY_SYS_DEBUG_CONFIG			0x1
@@ -113,17 +110,10 @@
 #define HFI_PROPERTY_PARAM_VDEC_PIC_STRUCT		0x1003009
 #define HFI_PROPERTY_PARAM_VDEC_COLOUR_SPACE		0x100300a
 #define HFI_CORE_ID_1					1
-#define HFI_CORE_ID_2					2
 #define HFI_COLOR_FORMAT_NV12				0x02
 #define HFI_COLOR_FORMAT_NV12_UBWC			0x8002
-#define HFI_COLOR_FORMAT_YUV420_TP10_UBWC		0xc002
-#define HFI_COLOR_FORMAT_P010				0x4003
-
-#define HFI_BIT_DEPTH_8					0x00000
-#define HFI_BIT_DEPTH_10				0x20002
 
 #define HFI_MSG_SYS_INIT				0x20001
-#define HFI_MSG_SYS_PC_PREP				0x20002
 #define HFI_MSG_SYS_SESSION_INIT			0x20006
 #define HFI_MSG_SYS_SESSION_END				0x20007
 #define HFI_MSG_SYS_COV					0x20009
@@ -163,10 +153,29 @@
 #define HFI_PROPERTY_PARAM_VENC_H264_DEBLOCK_CONTROL		0x2005003
 #define HFI_PROPERTY_PARAM_VENC_RATE_CONTROL			0x2005004
 #define HFI_PROPERTY_PARAM_VENC_SESSION_QP_RANGE_V2		0x2005009
+
+#define HFI_INTRA_REFRESH_NONE			0x1
+#define HFI_INTRA_REFRESH_CYCLIC		0x2
+#define HFI_INTRA_REFRESH_ADAPTIVE		0x3
+#define HFI_INTRA_REFRESH_CYCLIC_ADAPTIVE	0x4
+#define HFI_INTRA_REFRESH_RANDOM		0x5
+
+#define HFI_PROPERTY_PARAM_VENC_INTRA_REFRESH			0x200500d
+
+#define HFI_LTR_MODE_DISABLE			0x0
+#define HFI_LTR_MODE_MANUAL			0x1
+#define HFI_LTR_MODE_PERIODIC			0x2
+
+#define HFI_PROPERTY_PARAM_VENC_LTRMODE				0x200501c
 #define HFI_PROPERTY_PARAM_VENC_MAX_NUM_B_FRAMES		0x2005020
+#define HFI_PROPERTY_PARAM_VENC_HIER_P_MAX_NUM_ENH_LAYER	0x2005026
 #define HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE			0x2006001
 #define HFI_PROPERTY_CONFIG_VENC_INTRA_PERIOD			0x2006003
+#define HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME		0x2006004
+#define HFI_PROPERTY_CONFIG_VENC_MARKLTRFRAME			0x2006009
+#define HFI_PROPERTY_CONFIG_VENC_USELTRFRAME			0x200600a
 #define HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER	0x2006008
+#define HFI_PROPERTY_CONFIG_VENC_HIER_P_ENH_LAYER		0x200600b
 
 struct hfi_pkt_hdr {
 	u32 size;
@@ -193,16 +202,16 @@ struct hfi_sys_init_pkt {
 	u32 arch_type;
 };
 
-struct hfi_sys_set_property_pkt {
-	struct hfi_pkt_hdr hdr;
-	u32 num_properties;
-	u32 data[];
-};
-
 struct hfi_sys_set_resource_pkt {
 	struct hfi_pkt_hdr hdr;
 	u32 resource_handle;
 	u32 resource_type;
+	u32 data[];
+};
+
+struct hfi_sys_set_property_pkt {
+	struct hfi_pkt_hdr hdr;
+	u32 num_properties;
 	u32 data[];
 };
 
@@ -329,23 +338,11 @@ struct hfi_msg_session_init_done_pkt {
 	u32 data[];
 };
 
-struct hfi_msg_session_property_info_pkt {
-	struct hfi_session_hdr_pkt shdr;
-	u32 num_properties;
-	u32 property;
-	u8 data[];
-};
-
 struct hfi_msg_sys_property_info_pkt {
 	struct hfi_pkt_hdr hdr;
 	u32 num_properties;
 	u32 property;
 	u8 data[];
-};
-
-struct hfi_msg_sys_pc_prep_done_pkt {
-	struct hfi_pkt_hdr hdr;
-	u32 error_type;
 };
 
 struct hfi_msg_session_flush_done_pkt {
@@ -456,11 +453,6 @@ struct hfi_buffer_size_actual {
 	u32 size;
 };
 
-struct hfi_buffer_alloc_mode {
-	u32 type;
-	u32 mode;
-};
-
 struct hfi_multi_stream {
 	u32 buffer_type;
 	u32 enable;
@@ -480,11 +472,6 @@ struct hfi_buffer_requirements {
 struct hfi_bitrate {
 	u32 bitrate;
 	u32 layer_id;
-};
-
-struct hfi_intra_period {
-	u32 pframes;
-	u32 bframes;
 };
 
 #define HFI_H264_CABAC_MODEL_0			0x1
@@ -510,6 +497,36 @@ struct hfi_quantization_range_v2 {
 struct hfi_framerate {
 	u32 buffer_type;
 	u32 framerate;
+};
+
+struct hfi_intra_refresh {
+	u32 mode;
+	u32 mbs;
+};
+
+struct hfi_ltr_mode {
+	u32 mode;
+	u32 count;
+	u32 trust_mode;
+};
+
+struct hfi_ltr_use {
+	u32 ref_ltr;
+	u32 use_constrnt;
+	u32 frames;
+};
+
+struct hfi_ltr_mark {
+	u32 mark_frame;
+};
+
+struct hfi_max_num_b_frames {
+	u32 max_num_b_frames;
+};
+
+struct hfi_intra_period {
+	u32 pframes;
+	u32 bframes;
 };
 
 struct hfi_event_data {
@@ -594,6 +611,13 @@ struct hfi_msg_session_release_buffers_done_pkt {
 	struct hfi_msg_session_hdr_pkt shdr;
 	u32 num_buffers;
 	u32 buffer_info[];
+};
+
+struct hfi_msg_session_property_info_pkt {
+	struct hfi_session_hdr_pkt shdr;
+	u32 num_properties;
+	u32 property;
+	u8 data[];
 };
 
 struct hfi_msg_sys_debug_pkt {
