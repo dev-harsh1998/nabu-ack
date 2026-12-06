@@ -3757,11 +3757,21 @@ inline void camss_link_err(struct camss *camss,
  */
 static int camss_link_entities(struct camss *camss)
 {
+	/*
+	 * SM8150 wires each CSIPHY to the CSID and VFE of the same index:
+	 * CSIPHY0 -> CSID0 -> VFE0, CSIPHY1 -> CSID1 -> VFE1, and the lite
+	 * pairs likewise.  The generic all-to-all graph makes a camera
+	 * provider pick an invalid path (e.g. ov8856 on CSIPHY1 through
+	 * CSID0/VFE0), whose stream-on fails with EPIPE.
+	 */
+	const bool fixed_map = camss->res->version == CAMSS_8150;
 	int i, j, k;
 	int ret;
 
 	for (i = 0; i < camss->res->csiphy_num; i++) {
 		for (j = 0; j < camss->res->csid_num; j++) {
+			if (fixed_map && i != j)
+				continue;
 			ret = media_create_pad_link(&camss->csiphy[i].subdev.entity,
 						    MSM_CSIPHY_PAD_SRC,
 						    &camss->csid[j].subdev.entity,
@@ -3815,7 +3825,9 @@ static int camss_link_entities(struct camss *camss)
 				}
 	} else {
 		for (i = 0; i < camss->res->csid_num; i++)
-			for (k = 0; k < camss->res->vfe_num; k++)
+			for (k = 0; k < camss->res->vfe_num; k++) {
+				if (fixed_map && i != k)
+					continue;
 				for (j = 0; j < camss->vfe[k].res->line_num; j++) {
 					struct v4l2_subdev *csid = &camss->csid[i].subdev;
 					struct v4l2_subdev *vfe = &camss->vfe[k].line[j].subdev;
@@ -3832,6 +3844,7 @@ static int camss_link_entities(struct camss *camss)
 						return ret;
 					}
 				}
+			}
 	}
 
 	return 0;
