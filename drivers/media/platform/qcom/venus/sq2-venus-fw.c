@@ -53,6 +53,9 @@ static DEFINE_MUTEX(sq2_fw_lock);
 static struct sq2_venus_fw *sq2_fw_owner;
 #define SQ2_VIDEO_FW_IOVA 0xbe000000
 static const char image_name[] = "qcom/sm8150/xiaomi/nabu/venus.mbn";
+static bool sq2_video_fw_map;
+module_param(sq2_video_fw_map, bool, 0644);
+MODULE_PARM_DESC(sq2_video_fw_map, "Map encoder firmware at the fixed video IOVA");
 
 static int sq2_fw_count_peer(struct device *dev, void *data)
 {
@@ -381,7 +384,8 @@ static int sq2_fw_load(void *ctx)
                     fw->cpu, fw->phys, fw->mem_size, NULL);
  }
  if (!ret) wmb(); /* Complete WC segment writes before secure authentication. */
- if (!ret && of_device_is_compatible(fw->parent->of_node, "qcom,sm8150-venus")) {
+ if (!ret && sq2_video_fw_map &&
+     of_device_is_compatible(fw->parent->of_node, "qcom,sm8150-venus")) {
   struct iommu_domain *domain = fw->domain;
 
   if (!domain)
