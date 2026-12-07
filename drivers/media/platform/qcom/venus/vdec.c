@@ -1109,6 +1109,11 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		break;
 	}
 
+	dev_info(core->dev, "SQ2 queue_setup type=%u planes=%u bufs=%u size0=%u size1=%u in=%u out=%u\n",
+		 q->type, *num_planes, *num_buffers, sizes[0],
+		 *num_planes > 1 ? sizes[1] : 0, inst->input_buf_size,
+		 inst->output_buf_size);
+
 	return ret;
 
 put_power:

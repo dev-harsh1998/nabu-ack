@@ -79,8 +79,8 @@ static void *sq2_vb2_attach(struct vb2_buffer *vb, struct device *dev,
  if (IS_ERR(lease)) return lease;
  /* VB2 drops its reference after detach, even when our release is deferred. */
  get_dma_buf(dbuf);
- dev_err(dev, "SQ2 vb2 attach: dbuf=%p dbuf_size=%zu req=%lu\n",
-         dbuf, dbuf->size, size);
+ dev_err(dev, "SQ2 vb2 attach: vb_type=%u qtype=%u dbuf=%p dbuf_size=%zu req=%lu\n",
+         vb->type, vb->vb2_queue->type, dbuf, dbuf->size, size);
  backing = vb2_dma_contig_memops.attach_dmabuf(vb, dev, dbuf, size);
  if (IS_ERR_OR_NULL(backing)) {
   dev_err(dev, "SQ2 vb2 attach failed: %ld\n",
