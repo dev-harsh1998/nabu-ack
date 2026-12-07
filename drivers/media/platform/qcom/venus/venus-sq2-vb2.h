@@ -79,8 +79,12 @@ static void *sq2_vb2_attach(struct vb2_buffer *vb, struct device *dev,
  if (IS_ERR(lease)) return lease;
  /* VB2 drops its reference after detach, even when our release is deferred. */
  get_dma_buf(dbuf);
+ dev_err(dev, "SQ2 vb2 attach: dbuf=%p dbuf_size=%zu req=%lu\n",
+         dbuf, dbuf->size, size);
  backing = vb2_dma_contig_memops.attach_dmabuf(vb, dev, dbuf, size);
  if (IS_ERR_OR_NULL(backing)) {
+  dev_err(dev, "SQ2 vb2 attach failed: %ld\n",
+          IS_ERR(backing) ? PTR_ERR(backing) : 0L);
   dma_buf_put(dbuf); sq2_vb2_failed(lease); return backing;
  }
  lease->backing = backing;
@@ -94,7 +98,10 @@ static int sq2_vb2_map(void *mem)
  int ret;
  if (lease->mapped) return 0;
  ret = vb2_dma_contig_memops.map_dmabuf(lease->backing);
- if (!ret) lease->mapped = true;
+ if (ret)
+  dev_err(lease->core->dev, "SQ2 vb2 map failed: %d\n", ret);
+ else
+  lease->mapped = true;
  return ret;
 }
 
