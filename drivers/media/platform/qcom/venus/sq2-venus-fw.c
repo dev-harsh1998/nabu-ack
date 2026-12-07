@@ -400,19 +400,17 @@ static int sq2_fw_load(void *ctx)
                                  DMA_ATTR_NO_KERNEL_MAPPING);
    if (!fw->video_va) {
     ret = -ENOMEM;
-   } else if (fw->video_dma != SQ2_VIDEO_FW_IOVA) {
-    pr_err("SQ2_VENUS_FW unexpected DMA IOVA %pad, need %x\n",
-           &fw->video_dma, SQ2_VIDEO_FW_IOVA);
-    dma_free_attrs(fw->parent, fw->mem_size, fw->video_va,
-                   fw->video_dma, DMA_ATTR_WRITE_COMBINE |
-                   DMA_ATTR_NO_KERNEL_MAPPING);
-    fw->video_va = NULL;
-    ret = -EADDRNOTAVAIL;
    } else {
     pr_info("SQ2_VENUS_FW dma iova=%pad size=%zu\n",
             &fw->video_dma, fw->mem_size);
-    iommu_unmap(domain, fw->video_dma, fw->mem_size);
-    ret = iommu_map(domain, fw->video_dma, fw->phys, fw->mem_size,
+    /*
+     * The allocator may place the guard buffer just above the firmware
+     * window, in which case it already excludes 0xbe000000. If it did hand
+     * out the firmware address, unmap it before installing our mapping.
+     */
+    if (fw->video_dma == SQ2_VIDEO_FW_IOVA)
+     iommu_unmap(domain, fw->video_dma, fw->mem_size);
+    ret = iommu_map(domain, SQ2_VIDEO_FW_IOVA, fw->phys, fw->mem_size,
                     IOMMU_READ | IOMMU_WRITE | IOMMU_PRIV, GFP_KERNEL);
     if (!ret) {
      fw->video_mapped = true;
@@ -460,12 +458,17 @@ static int sq2_fw_pas_stop(void *ctx)
 static void sq2_fw_release(void *ctx)
 {
  struct sq2_venus_fw *fw = ctx;
+ if (fw->video_mapped) {
+  struct iommu_domain *domain = iommu_get_domain_for_dev(fw->parent);
+  if (domain)
+   iommu_unmap(domain, SQ2_VIDEO_FW_IOVA, fw->mem_size);
+  fw->video_mapped = false;
+ }
  if (fw->video_va) {
-  /* This unmaps the firmware mapping and releases the reserved IOVA. */
+  /* Release the DMA guard buffer (and its IOVA). */
   dma_free_attrs(fw->parent, fw->mem_size, fw->video_va, fw->video_dma,
                  DMA_ATTR_WRITE_COMBINE | DMA_ATTR_NO_KERNEL_MAPPING);
   fw->video_va = NULL;
-  fw->video_mapped = false;
  }
  sq2_fw_drop_stream(fw);
  memzero_explicit(fw->cpu, fw->mem_size);
