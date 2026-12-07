@@ -7,6 +7,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma-direct.h>
 #include <linux/iommu.h>
+#include <linux/iova.h>
 #include <linux/of.h>
 #include <linux/firmware.h>
 #include <linux/mutex.h>
@@ -37,6 +38,8 @@ struct sq2_venus_fw {
  size_t mem_size;
  bool pil_gap;
  bool reserved;
+ bool video_mapped;
+ struct iova *video_iova;
  void __iomem *no_tz_base;
  struct device *parent;
  struct platform_device *stream;
@@ -49,6 +52,7 @@ struct sq2_venus_fw {
  */
 static DEFINE_MUTEX(sq2_fw_lock);
 static struct sq2_venus_fw *sq2_fw_owner;
+#define SQ2_VIDEO_FW_IOVA 0xbe000000
 static const char image_name[] = "qcom/sm8150/xiaomi/nabu/venus.mbn";
 
 static int sq2_fw_count_peer(struct device *dev, void *data)
@@ -56,6 +60,28 @@ static int sq2_fw_count_peer(struct device *dev, void *data)
  unsigned int *count = data;
  (*count)++;
  return 0;
+}
+
+/*
+ * dma-iommu keeps the IOVA allocator in the first member of its private
+ * cookie. Reserve the firmware's fixed IOVA so the DMA API cannot hand the
+ * same address to a decoder/encoder buffer.
+ */
+struct sq2_iova_cookie {
+ struct iova_domain iovad;
+};
+
+static struct iova_domain *sq2_fw_iovad(struct device *dev)
+{
+ struct iommu_domain *domain = iommu_get_dma_domain(dev);
+ struct sq2_iova_cookie *cookie;
+
+ if (!IS_ENABLED(CONFIG_IOMMU_IOVA) || !domain ||
+     domain->cookie_type != IOMMU_COOKIE_DMA_IOVA || !domain->iova_cookie)
+  return NULL;
+
+ cookie = (struct sq2_iova_cookie *)domain->iova_cookie;
+ return &cookie->iovad;
 }
 
 static void sq2_fw_drop_stream(struct sq2_venus_fw *fw)
@@ -378,6 +404,31 @@ static int sq2_fw_load(void *ctx)
                     fw->cpu, fw->phys, fw->mem_size, NULL);
  }
  if (!ret) wmb(); /* Complete WC segment writes before secure authentication. */
+ if (!ret && of_device_is_compatible(fw->parent->of_node, "qcom,sm8150-venus")) {
+  struct iommu_domain *domain = iommu_get_domain_for_dev(fw->parent);
+  struct iova_domain *iovad = sq2_fw_iovad(fw->parent);
+  if (!domain || !iovad) {
+   ret = -ENODEV;
+  } else {
+   fw->video_iova = reserve_iova(iovad,
+                                 PFN_DOWN(SQ2_VIDEO_FW_IOVA),
+                                 PFN_DOWN(SQ2_VIDEO_FW_IOVA + fw->mem_size - 1));
+   if (!fw->video_iova) {
+    ret = -ENOMEM;
+   } else {
+    ret = iommu_map(domain, SQ2_VIDEO_FW_IOVA, fw->phys, fw->mem_size,
+                    IOMMU_READ | IOMMU_WRITE | IOMMU_PRIV, GFP_KERNEL);
+    if (!ret) {
+     fw->video_mapped = true;
+    } else {
+     __free_iova(iovad, fw->video_iova);
+     fw->video_iova = NULL;
+    }
+   }
+   pr_info("SQ2_VENUS_FW video_map iova=%x phys=%pa size=%zu ret=%d\n",
+           SQ2_VIDEO_FW_IOVA, &fw->phys, fw->mem_size, ret);
+  }
+ }
  pr_info("SQ2_VENUS_FW phase=mdt_load_end ret=%d\n", ret);
  return ret;
 }
@@ -411,6 +462,18 @@ static int sq2_fw_pas_stop(void *ctx)
 static void sq2_fw_release(void *ctx)
 {
  struct sq2_venus_fw *fw = ctx;
+ if (fw->video_mapped) {
+  struct iommu_domain *domain = iommu_get_domain_for_dev(fw->parent);
+  if (domain)
+   iommu_unmap(domain, SQ2_VIDEO_FW_IOVA, fw->mem_size);
+  fw->video_mapped = false;
+ }
+ if (fw->video_iova) {
+  struct iova_domain *iovad = sq2_fw_iovad(fw->parent);
+  if (iovad)
+   __free_iova(iovad, fw->video_iova);
+  fw->video_iova = NULL;
+ }
  sq2_fw_drop_stream(fw);
  memzero_explicit(fw->cpu, fw->mem_size);
  wmb();

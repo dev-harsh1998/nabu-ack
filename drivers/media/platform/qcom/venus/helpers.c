@@ -290,6 +290,9 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 	if (!bufreq.size)
 		return 0;
 
+	dev_info(dev, "SQ2_INTBUF type=%#x size=%u count=%u\n",
+		 bufreq.type, bufreq.size, bufreq.count_actual);
+
 	for (i = 0; i < bufreq.count_actual; i++) {
 		buf = kzalloc(sizeof(*buf), GFP_KERNEL);
 		if (!buf) {
@@ -303,6 +306,8 @@ static int intbufs_set_buffer(struct venus_inst *inst, u32 type)
 			     DMA_ATTR_NO_KERNEL_MAPPING;
 		buf->va = sq2_intbuf_alloc(inst, buf);
 		if (!buf->va) {
+			dev_err(dev, "SQ2_INTBUF alloc fail type=%#x size=%zu\n",
+				buf->type, buf->size);
 			ret = -ENOMEM;
 			goto fail;
 		}
