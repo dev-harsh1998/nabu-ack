@@ -53,6 +53,7 @@ struct sq2_venus_fw {
 static DEFINE_MUTEX(sq2_fw_lock);
 static struct sq2_venus_fw *sq2_fw_owner;
 #define SQ2_VIDEO_FW_IOVA 0xbe000000
+#define SQ2_VIDEO_GUARD_SIZE SZ_8M
 static const char image_name[] = "qcom/sm8150/xiaomi/nabu/venus.mbn";
 
 static int sq2_fw_count_peer(struct device *dev, void *data)
@@ -388,13 +389,12 @@ static int sq2_fw_load(void *ctx)
    ret = -ENODEV;
   } else {
    /*
-    * dma-iommu initializes its IOVA allocator lazily on the first
-    * allocation. Take a DMA-owned IOVA of the firmware size (the first
-    * allocation lands at 0xbe000000), keep it allocated so the DMA API
-    * can never hand it to a decoder/encoder buffer, and remap it to the
-    * authenticated firmware image.
+    * dma-iommu initializes its IOVA allocator lazily. Reserve an 8 MiB
+    * DMA-owned IOVA, the same size as the decoder input allocation, so the
+    * allocator's first fit cannot hand 0xbe000000 to videobuf2. Keep the
+    * guard IOVA allocated and remap its start to the firmware if needed.
     */
-   fw->video_va = dma_alloc_attrs(fw->parent, fw->mem_size,
+   fw->video_va = dma_alloc_attrs(fw->parent, SQ2_VIDEO_GUARD_SIZE,
                                  &fw->video_dma, GFP_KERNEL,
                                  DMA_ATTR_WRITE_COMBINE |
                                  DMA_ATTR_NO_KERNEL_MAPPING);
@@ -402,7 +402,7 @@ static int sq2_fw_load(void *ctx)
     ret = -ENOMEM;
    } else {
     pr_info("SQ2_VENUS_FW dma iova=%pad size=%zu\n",
-            &fw->video_dma, fw->mem_size);
+            &fw->video_dma, SQ2_VIDEO_GUARD_SIZE);
     /*
      * The allocator may place the guard buffer just above the firmware
      * window, in which case it already excludes 0xbe000000. If it did hand
@@ -415,7 +415,7 @@ static int sq2_fw_load(void *ctx)
     if (!ret) {
      fw->video_mapped = true;
     } else {
-     dma_free_attrs(fw->parent, fw->mem_size, fw->video_va,
+     dma_free_attrs(fw->parent, SQ2_VIDEO_GUARD_SIZE, fw->video_va,
                     fw->video_dma, DMA_ATTR_WRITE_COMBINE |
                     DMA_ATTR_NO_KERNEL_MAPPING);
      fw->video_va = NULL;
@@ -466,7 +466,7 @@ static void sq2_fw_release(void *ctx)
  }
  if (fw->video_va) {
   /* Release the DMA guard buffer (and its IOVA). */
-  dma_free_attrs(fw->parent, fw->mem_size, fw->video_va, fw->video_dma,
+  dma_free_attrs(fw->parent, SQ2_VIDEO_GUARD_SIZE, fw->video_va, fw->video_dma,
                  DMA_ATTR_WRITE_COMBINE | DMA_ATTR_NO_KERNEL_MAPPING);
   fw->video_va = NULL;
  }
