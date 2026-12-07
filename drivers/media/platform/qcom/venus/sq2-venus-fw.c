@@ -73,7 +73,7 @@ struct sq2_iova_cookie {
 
 static struct iova_domain *sq2_fw_iovad(struct device *dev)
 {
- struct iommu_domain *domain = iommu_get_dma_domain(dev);
+ struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
  struct sq2_iova_cookie *cookie;
 
  if (!IS_ENABLED(CONFIG_IOMMU_IOVA) || !domain ||
