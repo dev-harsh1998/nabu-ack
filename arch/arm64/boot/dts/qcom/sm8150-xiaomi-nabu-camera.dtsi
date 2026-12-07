@@ -15,6 +15,13 @@
 		regulator-min-microvolt = <1200000>;
 		regulator-max-microvolt = <1200000>;
 		regulator-enable-ramp-delay = <135>;
+		/*
+		 * The shared sensor dvdd rail was measured as enabled=0 with two
+		 * users after a suspend/resume cycle; with it off the camcc PLLs
+		 * fail to lock and both cameras disappear until reboot.  Keep the
+		 * 1.2 V rail on until the unbalanced disable is found.
+		 */
+		regulator-always-on;
 		gpio = <&pm8150l_gpios 3 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		vin-supply = <&vreg_s4a_1p8>;
