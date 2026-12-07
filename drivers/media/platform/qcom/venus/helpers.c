@@ -1603,6 +1603,12 @@ int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
 		}
 	}
 
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		dev_err(inst->core->dev,
+			"SQ2 capture prep: len=%u out=%u planes=%u state=%d fd=%d\n",
+			(unsigned int)vb2_plane_size(vb, 0), out_buf_size,
+			vb->num_planes, vb->state,
+			vb->memory == V4L2_MEMORY_DMABUF ? vb->planes[0].m.fd : -1);
 	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
 	    vb2_plane_size(vb, 0) < out_buf_size) {
 		dev_err(inst->core->dev,
