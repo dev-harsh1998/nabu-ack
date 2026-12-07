@@ -401,8 +401,8 @@ static int sq2_fw_load(void *ctx)
    if (!fw->video_va) {
     ret = -ENOMEM;
    } else {
-    pr_info("SQ2_VENUS_FW dma iova=%pad size=%zu\n",
-            &fw->video_dma, SQ2_VIDEO_GUARD_SIZE);
+    pr_info("SQ2_VENUS_FW dma iova=%pad size=%u\n",
+            &fw->video_dma, (unsigned int)SQ2_VIDEO_GUARD_SIZE);
     /*
      * The allocator may place the guard buffer just above the firmware
      * window, in which case it already excludes 0xbe000000. If it did hand
