@@ -1649,13 +1649,6 @@ void venus_helper_vb2_buf_queue(struct vb2_buffer *vb)
 	    inst->codec_state == VENUS_DEC_STATE_DRC)
 		return;
 
-	/* OMX may STREAMON capture before the decoder has actually started. */
-	if (IS_SQ2_HFI(inst->core) &&
-	    inst->session_type == VIDC_SESSION_TYPE_DEC &&
-	    V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
-	    !inst->streamon_cap)
-		return;
-
 	cache_payload(inst, vb);
 
 	if (inst->session_type == VIDC_SESSION_TYPE_ENC &&
