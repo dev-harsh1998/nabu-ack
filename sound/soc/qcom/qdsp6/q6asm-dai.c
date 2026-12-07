@@ -188,34 +188,42 @@ static void q6asm_capture_s24(__le32 *samples, unsigned int count)
 		samples[i] = cpu_to_le32((s32)le32_to_cpu(samples[i]) >> 8);
 }
 
-/* Convert the just-completed capture period in place. Only 24-bit
- * captures need this; 16-bit samples arrive right-justified. The token
- * identifies which ring buffer period the DSP filled, so the bounds are
- * checked against the fixed buffer before touching it.
+/* Handle the just-completed capture period. Only 24-bit captures need the
+ * high-aligned to S24_LE conversion; 16-bit samples arrive right-justified.
+ * The token identifies which ring-buffer period the DSP filled, so bounds
+ * are checked against the fixed buffer before touching it.  Returns false
+ * for late completions (after STOP/hw_free, including DSP flushes) so the
+ * caller does not advance the ring or call snd_pcm_period_elapsed().
  */
-static void q6asm_capture_shift(struct q6asm_dai_rtd *prtd, u32 token)
+static bool q6asm_capture_period(struct q6asm_dai_rtd *prtd, u32 token)
 {
-	struct snd_dma_buffer *buffer = &prtd->substream->dma_buffer;
+	struct snd_pcm_substream *substream = prtd->substream;
+	struct snd_dma_buffer *buffer = &substream->dma_buffer;
+	unsigned long flags;
 	size_t offset;
+	bool completed = false;
 
-	if (prtd->bits_per_sample != 24)
-		return;
-
-	if (!buffer->area || !prtd->pcm_count || !prtd->periods ||
-	    prtd->pcm_count % sizeof(__le32))
-		return;
+	snd_pcm_stream_lock_irqsave(substream, flags);
+	if (!snd_pcm_running(substream) || !buffer->area ||
+	    !prtd->pcm_count || token >= prtd->periods)
+		goto unlock;
 
 	if (prtd->pcm_size > buffer->bytes ||
 	    prtd->pcm_count > prtd->pcm_size ||
 	    token >= prtd->pcm_size / prtd->pcm_count)
-		return;
+		goto unlock;
 
 	offset = (size_t)token * prtd->pcm_count;
 	if (offset + prtd->pcm_count > buffer->bytes)
-		return;
+		goto unlock;
 
-	q6asm_capture_s24((__le32 *)(buffer->area + offset),
-			  prtd->pcm_count / sizeof(__le32));
+	if (prtd->bits_per_sample == 24)
+		q6asm_capture_s24((__le32 *)(buffer->area + offset),
+				  prtd->pcm_count / sizeof(__le32));
+	completed = true;
+unlock:
+	snd_pcm_stream_unlock_irqrestore(substream, flags);
+	return completed;
 }
 
 static void event_handler(uint32_t opcode, uint32_t token,
@@ -242,7 +250,8 @@ static void event_handler(uint32_t opcode, uint32_t token,
 		break;
 		}
 	case ASM_CLIENT_EVENT_DATA_READ_DONE:
-		q6asm_capture_shift(prtd, token);
+		if (!q6asm_capture_period(prtd, token))
+			break;
 		prtd->pcm_irq_pos += prtd->pcm_count;
 		snd_pcm_period_elapsed(substream);
 		if (prtd->state == Q6ASM_STREAM_RUNNING)
