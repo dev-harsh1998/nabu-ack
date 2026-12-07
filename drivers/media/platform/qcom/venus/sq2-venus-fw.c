@@ -7,7 +7,6 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma-direct.h>
 #include <linux/iommu.h>
-#include <linux/iova.h>
 #include <linux/of.h>
 #include <linux/firmware.h>
 #include <linux/mutex.h>
@@ -39,7 +38,8 @@ struct sq2_venus_fw {
  bool pil_gap;
  bool reserved;
  bool video_mapped;
- struct iova *video_iova;
+ void *video_va;
+ dma_addr_t video_dma;
  void __iomem *no_tz_base;
  struct device *parent;
  struct platform_device *stream;
@@ -60,28 +60,6 @@ static int sq2_fw_count_peer(struct device *dev, void *data)
  unsigned int *count = data;
  (*count)++;
  return 0;
-}
-
-/*
- * dma-iommu keeps the IOVA allocator in the first member of its private
- * cookie. Reserve the firmware's fixed IOVA so the DMA API cannot hand the
- * same address to a decoder/encoder buffer.
- */
-struct sq2_iova_cookie {
- struct iova_domain iovad;
-};
-
-static struct iova_domain *sq2_fw_iovad(struct device *dev)
-{
- struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
- struct sq2_iova_cookie *cookie;
-
- if (!IS_ENABLED(CONFIG_IOMMU_IOVA) || !domain ||
-     domain->cookie_type != IOMMU_COOKIE_DMA_IOVA || !domain->iova_cookie)
-  return NULL;
-
- cookie = (struct sq2_iova_cookie *)domain->iova_cookie;
- return &cookie->iovad;
 }
 
 static void sq2_fw_drop_stream(struct sq2_venus_fw *fw)
@@ -406,23 +384,37 @@ static int sq2_fw_load(void *ctx)
  if (!ret) wmb(); /* Complete WC segment writes before secure authentication. */
  if (!ret && of_device_is_compatible(fw->parent->of_node, "qcom,sm8150-venus")) {
   struct iommu_domain *domain = iommu_get_domain_for_dev(fw->parent);
-  struct iova_domain *iovad = sq2_fw_iovad(fw->parent);
-  if (!domain || !iovad) {
+  if (!domain) {
    ret = -ENODEV;
   } else {
-   fw->video_iova = reserve_iova(iovad,
-                                 PFN_DOWN(SQ2_VIDEO_FW_IOVA),
-                                 PFN_DOWN(SQ2_VIDEO_FW_IOVA + fw->mem_size - 1));
-   if (!fw->video_iova) {
+   /*
+    * dma-iommu initializes its IOVA allocator lazily on the first
+    * allocation. Take a DMA-owned IOVA of the firmware size (the first
+    * allocation lands at 0xbe000000), keep it allocated so the DMA API
+    * can never hand it to a decoder/encoder buffer, and remap it to the
+    * authenticated firmware image.
+    */
+   fw->video_va = dma_alloc_coherent(fw->parent, fw->mem_size,
+                                     &fw->video_dma, GFP_KERNEL);
+   if (!fw->video_va) {
     ret = -ENOMEM;
+   } else if (fw->video_dma != SQ2_VIDEO_FW_IOVA) {
+    pr_err("SQ2_VENUS_FW unexpected DMA IOVA %pad, need %x\n",
+           &fw->video_dma, SQ2_VIDEO_FW_IOVA);
+    dma_free_coherent(fw->parent, fw->mem_size, fw->video_va,
+                      fw->video_dma);
+    fw->video_va = NULL;
+    ret = -EADDRNOTAVAIL;
    } else {
-    ret = iommu_map(domain, SQ2_VIDEO_FW_IOVA, fw->phys, fw->mem_size,
+    iommu_unmap(domain, fw->video_dma, fw->mem_size);
+    ret = iommu_map(domain, fw->video_dma, fw->phys, fw->mem_size,
                     IOMMU_READ | IOMMU_WRITE | IOMMU_PRIV, GFP_KERNEL);
     if (!ret) {
      fw->video_mapped = true;
     } else {
-     __free_iova(iovad, fw->video_iova);
-     fw->video_iova = NULL;
+     dma_free_coherent(fw->parent, fw->mem_size, fw->video_va,
+                       fw->video_dma);
+     fw->video_va = NULL;
     }
    }
    pr_info("SQ2_VENUS_FW video_map iova=%x phys=%pa size=%zu ret=%d\n",
@@ -462,17 +454,11 @@ static int sq2_fw_pas_stop(void *ctx)
 static void sq2_fw_release(void *ctx)
 {
  struct sq2_venus_fw *fw = ctx;
- if (fw->video_mapped) {
-  struct iommu_domain *domain = iommu_get_domain_for_dev(fw->parent);
-  if (domain)
-   iommu_unmap(domain, SQ2_VIDEO_FW_IOVA, fw->mem_size);
+ if (fw->video_va) {
+  /* This unmaps the firmware mapping and releases the reserved IOVA. */
+  dma_free_coherent(fw->parent, fw->mem_size, fw->video_va, fw->video_dma);
+  fw->video_va = NULL;
   fw->video_mapped = false;
- }
- if (fw->video_iova) {
-  struct iova_domain *iovad = sq2_fw_iovad(fw->parent);
-  if (iovad)
-   __free_iova(iovad, fw->video_iova);
-  fw->video_iova = NULL;
  }
  sq2_fw_drop_stream(fw);
  memzero_explicit(fw->cpu, fw->mem_size);
