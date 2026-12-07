@@ -344,7 +344,12 @@ static int vdec_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 		fmt = inst->fmt_out;
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		if (inst->state >= INST_START) {
+		/*
+		 * The v4l2_codec2 HAL queries CAPTURE after OUTPUT is
+		 * streaming but before the firmware reports a source change.
+		 * Return the current format until reconfig/source-change.
+		 */
+		if (inst->codec_state != VENUS_DEC_STATE_INIT || inst->reconfig) {
 			ret = vdec_check_src_change(inst);
 			if (ret)
 				return ret;
