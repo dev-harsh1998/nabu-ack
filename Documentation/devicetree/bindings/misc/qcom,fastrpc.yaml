@@ -48,6 +48,17 @@ properties:
       Used to mark the current domain as non-secure.
     type: boolean
 
+  qcom,protection-domain:
+    description:
+      Protection domain service and path which must be ready before a client
+      attaches to the sensors static process domain.
+    $ref: /schemas/types.yaml#/definitions/string-array
+    minItems: 2
+    maxItems: 2
+    items:
+      - const: tms/servreg
+      - const: msm/slpi/root_pd
+
   qcom,smd-channels:
     description:
       Channel name used for the RPM communication
@@ -125,6 +136,7 @@ examples:
             qcom,glink-channels = "fastrpcglink-apps-dsp";
             label = "sdsp";
             qcom,non-secure-domain;
+            qcom,protection-domain = "tms/servreg", "msm/slpi/root_pd";
             #address-cells = <1>;
             #size-cells = <0>;
 
