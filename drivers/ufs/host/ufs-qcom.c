@@ -1196,9 +1196,42 @@ out:
 		ufs_qcom_limit_max_gear(hba, UFS_HS_G5);
 }
 
+/*
+ * nabu: Samsung UFS parts (e.g. KLUEG8UHDC-B0E1 rev 0200, 256 GB) misbehave on
+ * this board:
+ *  - the link drops when it is switched to HS-G4 (PA/DL errors,
+ *    saved_uic_err 0x46), leaving only the well-known LUNs;
+ *  - with runtime PM the driver suspends the link and the part returns
+ *    corrupted data (OCS invalid, saved_uic_err 0x2) that ext4 never sees.
+ * The vendor is only known after the descriptors have been read, so this
+ * cannot be a DT property for every nabu: apply it here, before
+ * ufshcd_post_device_init() switches the link to the maximum gear.  Other
+ * vendors keep HS-G4 and runtime PM.
+ */
+static void ufs_qcom_apply_nabu_samsung_quirks(struct ufs_hba *hba)
+{
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+
+	if (hba->dev_info.wmanufacturerid != UFS_VENDOR_SAMSUNG)
+		return;
+
+	if (host->host_params.hs_tx_gear > UFS_HS_G3)
+		host->host_params.hs_tx_gear = UFS_HS_G3;
+	if (host->host_params.hs_rx_gear > UFS_HS_G3)
+		host->host_params.hs_rx_gear = UFS_HS_G3;
+
+	hba->caps &= ~UFSHCD_CAP_RPM_AUTOSUSPEND;
+
+	dev_info(hba->dev,
+		 "Samsung UFS %s: capping at HS-G3, runtime PM off\n",
+		 hba->dev_info.model ? (const char *)hba->dev_info.model : "?");
+}
+
 static int ufs_qcom_apply_dev_quirks(struct ufs_hba *hba)
 {
 	int err = 0;
+
+	ufs_qcom_apply_nabu_samsung_quirks(hba);
 
 	ufs_qcom_fixup_tx_adapt_l0l1l2l3(hba);
 
