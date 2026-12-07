@@ -38,8 +38,7 @@ struct sq2_venus_fw {
  bool pil_gap;
  bool reserved;
  bool video_mapped;
- void *video_va;
- dma_addr_t video_dma;
+ struct iommu_domain *video_domain;
  void __iomem *no_tz_base;
  struct device *parent;
  struct platform_device *stream;
@@ -53,7 +52,6 @@ struct sq2_venus_fw {
 static DEFINE_MUTEX(sq2_fw_lock);
 static struct sq2_venus_fw *sq2_fw_owner;
 #define SQ2_VIDEO_FW_IOVA 0xbe000000
-#define SQ2_VIDEO_GUARD_SIZE SZ_8M
 static const char image_name[] = "qcom/sm8150/xiaomi/nabu/venus.mbn";
 
 static int sq2_fw_count_peer(struct device *dev, void *data)
@@ -384,42 +382,18 @@ static int sq2_fw_load(void *ctx)
  }
  if (!ret) wmb(); /* Complete WC segment writes before secure authentication. */
  if (!ret && of_device_is_compatible(fw->parent->of_node, "qcom,sm8150-venus")) {
-  struct iommu_domain *domain = iommu_get_domain_for_dev(fw->parent);
+  struct iommu_domain *domain = fw->domain;
+
+  if (!domain)
+   domain = iommu_get_domain_for_dev(fw->parent);
   if (!domain) {
    ret = -ENODEV;
   } else {
-   /*
-    * dma-iommu initializes its IOVA allocator lazily. Reserve an 8 MiB
-    * DMA-owned IOVA, the same size as the decoder input allocation, so the
-    * allocator's first fit cannot hand 0xbe000000 to videobuf2. Keep the
-    * guard IOVA allocated and remap its start to the firmware if needed.
-    */
-   fw->video_va = dma_alloc_attrs(fw->parent, SQ2_VIDEO_GUARD_SIZE,
-                                 &fw->video_dma, GFP_KERNEL,
-                                 DMA_ATTR_WRITE_COMBINE |
-                                 DMA_ATTR_NO_KERNEL_MAPPING);
-   if (!fw->video_va) {
-    ret = -ENOMEM;
-   } else {
-    pr_info("SQ2_VENUS_FW dma iova=%pad size=%u\n",
-            &fw->video_dma, (unsigned int)SQ2_VIDEO_GUARD_SIZE);
-    /*
-     * The allocator may place the guard buffer just above the firmware
-     * window, in which case it already excludes 0xbe000000. If it did hand
-     * out the firmware address, unmap it before installing our mapping.
-     */
-    if (fw->video_dma == SQ2_VIDEO_FW_IOVA)
-     iommu_unmap(domain, fw->video_dma, fw->mem_size);
-    ret = iommu_map(domain, SQ2_VIDEO_FW_IOVA, fw->phys, fw->mem_size,
-                    IOMMU_READ | IOMMU_WRITE | IOMMU_PRIV, GFP_KERNEL);
-    if (!ret) {
-     fw->video_mapped = true;
-    } else {
-     dma_free_attrs(fw->parent, SQ2_VIDEO_GUARD_SIZE, fw->video_va,
-                    fw->video_dma, DMA_ATTR_WRITE_COMBINE |
-                    DMA_ATTR_NO_KERNEL_MAPPING);
-     fw->video_va = NULL;
-    }
+   ret = iommu_map(domain, SQ2_VIDEO_FW_IOVA, fw->phys, fw->mem_size,
+                   IOMMU_READ | IOMMU_WRITE | IOMMU_PRIV, GFP_KERNEL);
+   if (!ret) {
+    fw->video_mapped = true;
+    fw->video_domain = domain;
    }
    pr_info("SQ2_VENUS_FW video_map iova=%x phys=%pa size=%zu ret=%d\n",
            SQ2_VIDEO_FW_IOVA, &fw->phys, fw->mem_size, ret);
@@ -459,16 +433,9 @@ static void sq2_fw_release(void *ctx)
 {
  struct sq2_venus_fw *fw = ctx;
  if (fw->video_mapped) {
-  struct iommu_domain *domain = iommu_get_domain_for_dev(fw->parent);
-  if (domain)
-   iommu_unmap(domain, SQ2_VIDEO_FW_IOVA, fw->mem_size);
+  if (fw->video_domain)
+   iommu_unmap(fw->video_domain, SQ2_VIDEO_FW_IOVA, fw->mem_size);
   fw->video_mapped = false;
- }
- if (fw->video_va) {
-  /* Release the DMA guard buffer (and its IOVA). */
-  dma_free_attrs(fw->parent, SQ2_VIDEO_GUARD_SIZE, fw->video_va, fw->video_dma,
-                 DMA_ATTR_WRITE_COMBINE | DMA_ATTR_NO_KERNEL_MAPPING);
-  fw->video_va = NULL;
  }
  sq2_fw_drop_stream(fw);
  memzero_explicit(fw->cpu, fw->mem_size);
