@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Battery and charger additions for Xiaomi Pad 5 (nabu).
+ *
+ * Ported from CFM880/nabu-power 6.18.y and adapted to the mainline nabu DTS:
+ * the base pm8150b.dtsi already provides the charger, fuel gauge, VBUS and
+ * Type-C nodes, so this file overrides them instead of redefining them.
+ */
+
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/iio/qcom,spmi-vadc.h>
+
+&pm8150b_charger {
+	/*
+	 * The last two interrupts come from the charger's own Type-C block
+	 * (slave 2, peripheral 0x15): attach/detach and CC state.  Without
+	 * them a role change can only be noticed by polling, which leaves the
+	 * port blind for seconds after a plug.
+	 */
+	interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
+		     <0x2 0x12 0x2 IRQ_TYPE_EDGE_BOTH>,
+		     <0x2 0x16 0x1 IRQ_TYPE_EDGE_RISING>,
+		     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
+		     <0x2 0x15 0x05 IRQ_TYPE_EDGE_BOTH>,
+		     <0x2 0x15 0x02 IRQ_TYPE_EDGE_BOTH>;
+	interrupt-names = "usb-plugin",
+			  "bat-ov",
+			  "wdog-bark",
+			  "usbin-icl-change",
+			  "typec-attach",
+			  "typec-cc";
+
+	io-channels = <&pm8150b_adc ADC5_USB_IN_I>,
+		      <&pm8150b_adc ADC5_USB_IN_V_16>;
+	io-channel-names = "usbin_i", "usbin_v";
+
+	/*
+	 * D+/D- ownership switch.  The HS PHY exposes a "dpdm" regulator whose
+	 * enable() puts the PHY in UTMI non-driving mode so the charger can
+	 * drive Dp/Dm for APSD/QC detection, and whose disable() hands them
+	 * back to the SoC.
+	 */
+	dpdm-supply = <&usb_1_hsphy>;
+
+	monitored-battery = <&battery>;
+
+	#extcon-cells = <0>;
+	/* the dwc3 role switch this driver drives (see smb2_typec_poll) */
+	usb-role-switch = <&usb_1_dwc3>;
+	/*
+	 * The 5V boost for host mode.  The charger driver enables this when it
+	 * turns the port around, so the PM8150B VBUS regulator has exactly one
+	 * owner.
+	 */
+	usb-vbus-supply = <&pm8150b_vbus>;
+
+	status = "okay";
+};
+
+&pm8150b_adc {
+	/* Battery voltage: the only way to get a state of charge on this
+	 * tablet, since the PM8150B has no fuel gauge and the base DTS ships
+	 * no OCV table. */
+	channel@84 {
+		reg = <ADC5_VBAT_SNS>;
+		qcom,pre-scaling = <1 3>;
+		label = "vbat";
+	};
+};
+
+&i2c4 {
+	ln8000_charger@51 {
+		compatible = "lionsemi,ln8000";
+		reg = <0x51>;
+
+		status = "okay";
+
+		irq-gpios = <&tlmm 36 0x2002>;
+
+		usb-tcpm = <&pm8150b_typec>;
+
+		/* Battery voltage for the capacity estimate (see channel@9 above). */
+		io-channels = <&pm8150b_adc ADC5_VBAT_SNS>;
+		io-channel-names = "vbat";
+
+		ln8000_charger,bat-ovp-threshold = <4560>;
+		ln8000_charger,bat-ovp-alarm-threshold = <4525>;
+		ln8000_charger,bus-ovp-threshold = <13000>;
+		ln8000_charger,bus-ovp-alarm-threshold = <11000>;
+		ln8000_charger,bus-ocp-threshold = <3750>;
+		ln8000_charger,bus-ocp-alarm-threshold = <3500>;
+		ln8000_charger,ntc-alarm-cfg  = <226>;
+
+		ln8000_charger,tdie-prot-disable;
+		ln8000_charger,tbus-mon-disable;
+		ln8000_charger,tbat-mon-disable;
+		ln8000_charger,iin-ocp-disable;
+		/*
+		 * Keep the input-current loop enabled: the vendor DT disables it
+		 * and lets cp_qc30 regulate by tuning VBUS, but then the pump has
+		 * no current limit of its own (measured 3.9A into a 3.6A pack).
+		 * With the loop on, the limit we program is actually honoured.
+		 */
+		/* ln8000_charger,iin-reg-disable; */
+		ln8000_charger,tdie-reg-disable;
+		ln8000_charger,vbat-reg-disable;
+	};
+};
+
+&pm8150b_fg {
+	status = "okay";
+	monitored-battery = <&battery>;
+	power-supplies = <&pm8150b_charger>;
+
+	/*
+	 * Battery model for the K82 sunwoda 8720mAh pack. The PM8150B gauge
+	 * has no usable profile in OTP, so the driver pushes this 416-byte
+	 * blob (taken verbatim from the vendor
+	 * fg-gen4-batterydata-nabu-sunwoda-8720mah.dtsi) into gauge SRAM at
+	 * boot and restarts the SOC algorithm. Without it the hardware SOC
+	 * register reports a meaningless, near-full value.
+	 */
+	qcom,fg-force-load-profile;
+	qcom,fg-batt-capacity-mah = <8720>;
+	qcom,fg-profile-data = [
+		09 00 9B DB 1B D5 75 DA 68 D5 00 00 99 B5 42 83
+		FA 87 1E 93 02 8D EA 87 18 00 33 FC E8 12 C5 04
+		50 02 CE 07 32 00 11 EA BB E4 48 E3 5E 0B B5 E2
+		1D AC 12 22 C9 FA 3A CC 60 00 40 00 3F 00 38 00
+		2C 00 2D 00 3A 00 46 00 41 00 46 00 3E 00 60 00
+		44 00 3B 00 4B 00 47 00 3D 00 8C 00 59 64 4B 00
+		49 00 4C 08 60 00 4C 00 4F 00 6F 10 5E 10 57 00
+		A3 28 6B 48 5B 60 54 0C 58 00 D8 08 06 20 B1 14
+		6F 0B 51 FD 4B 1C AE 03 5B 05 F7 2A B6 17 51 42
+		2A 5D 68 02 66 12 54 23 AD 0C DE 12 9D 0D F3 1C
+		21 FB 58 FD 50 03 FE 16 09 2A 76 44 18 5A 95 11
+		9E 24 29 DC 21 C3 72 C5 F3 1C 97 AA FB 04 2D B2
+		0A 17 12 82 4A 84 43 8A A4 90 09 80 48 03 13 05
+		87 02 D7 05 00 00 FB CD 78 E2 FC 07 17 EA 39 CD
+		1D 18 15 08 80 ED 35 03 76 05 A7 01 CE 07 32 00
+		9E 01 EE 05 5C 05 1C 03 D4 05 0E 02 BD 03 9D 02
+		C6 05 48 00 39 00 42 00 44 64 45 00 49 00 40 08
+		40 00 44 00 44 00 3B 10 3F 10 3F 00 53 28 54 48
+		57 58 62 0D 43 00 48 00 52 08 54 00 43 00 47 00
+		49 10 59 10 51 00 5F 20 75 40 49 58 56 0F 5D 00
+		4C 08 31 10 D8 08 FC 20 54 FC 6D 03 67 0D C7 1C
+		62 23 C5 45 4B 52 63 18 0F 02 AC 05 A9 03 72 12
+		3F 0A 6B 20 93 04 89 03 20 05 BE 1C 3C 03 C0 05
+		85 02 77 18 A0 03 51 04 9A 02 6A 00 35 22 4D 05
+		7A 02 EB 05 FB 1C AF 03 82 04 0B 02 86 18 17 03
+		59 05 23 03 8A 00 92 00 C0 00 FA 00 F0 21 00 00
+	];
+
+	/* SOC algorithm configuration, matching the vendor FG node. */
+	qcom,fg-cutoff-voltage = <3400>;
+	qcom,fg-cutoff-current = <200>;
+	qcom,fg-sys-term-current = <(-500)>;
+	qcom,fg-empty-voltage = <3100>;
+	qcom,ki-coeff-low-chg = <315>;
+	qcom,ki-coeff-med-chg = <183>;
+	qcom,ki-coeff-chg-low-med-thresh-ma = <500>;
+	qcom,ki-coeff-chg-med-hi-thresh-ma = <1000>;
+	qcom,fg-esr-pulse-thresh-ma = <47>;
+	qcom,fg-delta-soc-thr = <5>;
+};
+
+/*
+ * The PM8150B TYPEC/PD block never reports a CC attach on nabu (it only ever
+ * raises the PD-PHY "tx_sig" interrupt), so leave the TCPM out of the role
+ * decision; the SMB5 charger owns CC here.  PD negotiation was never working
+ * on this port anyway - charging is APSD/HVDCP through the SMB5.
+ */
+&pm8150b_typec {
+	status = "disabled";
+};
+
+&usb_1_dwc3 {
+	/*
+	 * Dual role, but the role is decided by the charger driver, not by the
+	 * PM8150B TCPM: on this board CC is sampled by the SMB5 charger and the
+	 * TYPEC block never reports an attach, so the TCPM would latch the port
+	 * to host/source and the gadget would never enumerate.  The charger
+	 * polls TYPE_C_STATUS_4 and pushes USB_ROLE_{NONE,DEVICE,HOST} here.
+	 */
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+
+	/*
+	 * VBUS from the charger, not from the Type-C block: the charger's cable
+	 * IRQ lives on the always-on SPMI bus, so it is the only source that can
+	 * still tell the controller a cable appeared while it is suspended.
+	 */
+	extcon = <&pm8150b_charger>;
+};
+
+/*
+ * Let dwc3 runtime-suspend the port while nothing is plugged in.  The glue
+ * driver only enables autosuspend for ports marked this way, and the charger's
+ * extcon resumes the controller when a cable goes in.
+ */
+&usb_1 {
+	wakeup-source;
+};
+
+&pm8150b_vbus {
+	regulator-min-microamp = <500000>;
+	regulator-max-microamp = <3000000>;
+	status = "okay";
+};

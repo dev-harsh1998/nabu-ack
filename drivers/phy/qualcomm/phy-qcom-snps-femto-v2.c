@@ -14,6 +14,8 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/regulator/driver.h>
+#include <linux/regulator/machine.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
 
@@ -133,6 +135,13 @@ struct qcom_snps_hsphy {
 	struct reset_control *phy_reset;
 	struct regulator_bulk_data vregs[SNPS_HS_NUM_VREGS];
 
+	/* Optional DPDM helper: exposes a "dpdm" regulator that places the
+	 * PHY in UTMI non-driving mode so a PMIC charger can drive Dp/Dm for
+	 * charger-type (APSD/QC) detection. */
+	struct regulator_desc dpdm_rdesc;
+	struct regulator_dev *dpdm_rdev;
+	bool dpdm_enabled;
+
 	bool phy_initialized;
 	enum phy_mode mode;
 	struct phy_override_seq update_seq_cfg[NUM_HSPHY_TUNING_PARAMS];
@@ -233,6 +242,125 @@ static int qcom_snps_hsphy_set_mode(struct phy *phy, enum phy_mode mode,
 
 	hsphy->mode = mode;
 	return 0;
+}
+
+static int qcom_snps_hsphy_dpdm_enable(struct regulator_dev *rdev)
+{
+	struct qcom_snps_hsphy *hsphy = rdev_get_drvdata(rdev);
+	int ret;
+
+	if (hsphy->dpdm_enabled)
+		return 0;
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(hsphy->vregs), hsphy->vregs);
+	if (ret)
+		return ret;
+
+	ret = clk_bulk_prepare_enable(hsphy->num_clks, hsphy->clks);
+	if (ret)
+		goto err_disable_vregs;
+
+	ret = reset_control_assert(hsphy->phy_reset);
+	if (ret)
+		goto err_disable_clks;
+	usleep_range(100, 150);
+	reset_control_deassert(hsphy->phy_reset);
+
+	/*
+	 * For PMIC charger detection, place the PHY in UTMI non-driving mode
+	 * so Dp/Dm are left high-Z and the charger can drive them itself.
+	 */
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_HS_PHY_CTRL2,
+				   USB2_SUSPEND_N_SEL | USB2_SUSPEND_N,
+				   USB2_SUSPEND_N_SEL | USB2_SUSPEND_N);
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_UTMI_CTRL0,
+				   OPMODE_MASK, OPMODE_NONDRIVING);
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_CFG0,
+				   UTMI_PHY_DATAPATH_CTRL_OVERRIDE_EN,
+				   UTMI_PHY_DATAPATH_CTRL_OVERRIDE_EN);
+
+	clk_bulk_disable_unprepare(hsphy->num_clks, hsphy->clks);
+	hsphy->dpdm_enabled = true;
+
+	return 0;
+
+err_disable_clks:
+	clk_bulk_disable_unprepare(hsphy->num_clks, hsphy->clks);
+err_disable_vregs:
+	regulator_bulk_disable(ARRAY_SIZE(hsphy->vregs), hsphy->vregs);
+
+	return ret;
+}
+
+static int qcom_snps_hsphy_dpdm_disable(struct regulator_dev *rdev)
+{
+	struct qcom_snps_hsphy *hsphy = rdev_get_drvdata(rdev);
+
+	if (!hsphy->dpdm_enabled)
+		return 0;
+
+	/*
+	 * Nabu: put the PHY back into normal driving mode.  Upstream only drops
+	 * the bookkeeping flag here, so after the charger has borrowed Dp/Dm
+	 * once (APSD/QC detection) the UTMI overrides set by dpdm_enable() stay
+	 * in place and the PHY keeps Dp/Dm high-Z for ever - the port then
+	 * reports "power" but never "connect", which is exactly why Type-C host
+	 * mode could not see a device.
+	 */
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_UTMI_CTRL0,
+				   OPMODE_MASK, OPMODE_NORMAL);
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_CFG0,
+				   UTMI_PHY_DATAPATH_CTRL_OVERRIDE_EN, 0);
+
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_HS_PHY_CTRL2,
+				   USB2_SUSPEND_N_SEL | USB2_SUSPEND_N, 0);
+
+	if (!hsphy->phy_initialized) {
+		reset_control_assert(hsphy->phy_reset);
+		regulator_bulk_disable(ARRAY_SIZE(hsphy->vregs), hsphy->vregs);
+	}
+
+	hsphy->dpdm_enabled = false;
+	return 0;
+}
+
+static int qcom_snps_hsphy_dpdm_is_enabled(struct regulator_dev *rdev)
+{
+	struct qcom_snps_hsphy *hsphy = rdev_get_drvdata(rdev);
+
+	return hsphy->dpdm_enabled;
+}
+
+static const struct regulator_ops qcom_snps_hsphy_dpdm_ops = {
+	.enable		= qcom_snps_hsphy_dpdm_enable,
+	.disable	= qcom_snps_hsphy_dpdm_disable,
+	.is_enabled	= qcom_snps_hsphy_dpdm_is_enabled,
+};
+
+static int qcom_snps_hsphy_regulator_init(struct qcom_snps_hsphy *hsphy)
+{
+	struct device *dev = hsphy->dev;
+	struct regulator_config cfg = {};
+	struct regulator_init_data *init_data;
+
+	init_data = devm_kzalloc(dev, sizeof(*init_data), GFP_KERNEL);
+	if (!init_data)
+		return -ENOMEM;
+
+	init_data->constraints.valid_ops_mask |= REGULATOR_CHANGE_STATUS;
+	hsphy->dpdm_rdesc.owner = THIS_MODULE;
+	hsphy->dpdm_rdesc.type = REGULATOR_VOLTAGE;
+	hsphy->dpdm_rdesc.ops = &qcom_snps_hsphy_dpdm_ops;
+	hsphy->dpdm_rdesc.name = kbasename(dev->of_node->full_name);
+
+	cfg.dev = dev;
+	cfg.init_data = init_data;
+	cfg.driver_data = hsphy;
+	cfg.of_node = dev->of_node;
+
+	hsphy->dpdm_rdev = devm_regulator_register(dev, &hsphy->dpdm_rdesc,
+						   &cfg);
+	return PTR_ERR_OR_ZERO(hsphy->dpdm_rdev);
 }
 
 static const struct override_param hs_disconnect_sc7280[] = {
@@ -427,6 +555,20 @@ static int qcom_snps_hsphy_init(struct phy *phy)
 					PLLBTUNE, PLLBTUNE);
 	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_REFCLK_CTRL,
 					REFCLK_SEL_DEFAULT, REFCLK_SEL_MASK);
+
+	/*
+	 * The charger borrows Dp/Dm for APSD/QC detection through the "dpdm"
+	 * regulator, and that can happen before this PHY is powered (so the
+	 * matching clear in dpdm_disable() writes into a PHY that is not
+	 * clocked yet).  Re-apply normal mode every time the PHY is brought
+	 * up, otherwise the port reports "power" but never "connect" and host
+	 * mode sees no device.
+	 */
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_UTMI_CTRL0,
+				   OPMODE_MASK, OPMODE_NORMAL);
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_CFG0,
+				   UTMI_PHY_DATAPATH_CTRL_OVERRIDE_EN, 0);
+
 	qcom_snps_hsphy_write_mask(hsphy->base,
 					USB2_PHY_USB_PHY_HS_PHY_CTRL_COMMON1,
 					VBUSVLDEXTSEL0, VBUSVLDEXTSEL0);
@@ -618,6 +760,11 @@ static int qcom_snps_hsphy_probe(struct platform_device *pdev)
 	dev_set_drvdata(dev, hsphy);
 	phy_set_drvdata(generic_phy, hsphy);
 	qcom_snps_hsphy_read_override_param_seq(dev);
+
+	ret = qcom_snps_hsphy_regulator_init(hsphy);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to register dpdm regulator\n");
 
 	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
 	if (!IS_ERR(phy_provider))
