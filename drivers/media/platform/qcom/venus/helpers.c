@@ -1604,8 +1604,13 @@ int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
 	}
 
 	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
-	    vb2_plane_size(vb, 0) < out_buf_size)
+	    vb2_plane_size(vb, 0) < out_buf_size) {
+		dev_err(inst->core->dev,
+			"SQ2 capture prep: plane %u < out %u planes=%u state=%d\n",
+			(unsigned int)vb2_plane_size(vb, 0), out_buf_size,
+			vb->num_planes, vb->state);
 		return -EINVAL;
+	}
 	if (vb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
 	    vb2_plane_size(vb, 0) < inst->input_buf_size)
 		return -EINVAL;
