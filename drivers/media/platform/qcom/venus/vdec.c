@@ -440,7 +440,7 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 		inst->ycbcr_enc = pixmp->ycbcr_enc;
 		inst->quantization = pixmp->quantization;
 		inst->xfer_func = pixmp->xfer_func;
-		inst->input_buf_size = pixmp->plane_fmt[0].sizeimage;
+		inst->input_buf_size = min_t(u32, pixmp->plane_fmt[0].sizeimage, SZ_8M);
 	}
 
 	memset(&format, 0, sizeof(format));
@@ -1082,6 +1082,7 @@ static int vdec_queue_setup(struct vb2_queue *q,
 						    inst->out_width,
 						    inst->out_height);
 		sizes[0] = max(sizes[0], inst->input_buf_size);
+		sizes[0] = min_t(u32, sizes[0], SZ_8M);
 		inst->input_buf_size = sizes[0];
 		*num_buffers = max(*num_buffers, in_num);
 		inst->num_input_bufs = *num_buffers;
