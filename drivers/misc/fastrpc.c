@@ -269,6 +269,7 @@ struct fastrpc_map {
 	u32 attr;
 	/* One process-lifetime reference for unanswered mapping requests. */
 	bool retained;
+	bool is_dma_handle;
 	struct kref refcount;
 };
 
@@ -482,7 +483,7 @@ static int fastrpc_map_get(struct fastrpc_map *map)
 
 
 static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
-			    struct fastrpc_map **ppmap, bool take_ref)
+			      struct fastrpc_map **ppmap)
 {
 	struct fastrpc_map *map = NULL;
 	struct dma_buf *buf;
@@ -497,14 +498,11 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
 		if (map->fd != fd || map->buf != buf)
 			continue;
 
-		if (take_ref) {
-			ret = fastrpc_map_get(map);
-			if (ret)
-				break;
-		}
+		ret = fastrpc_map_get(map);
+		if (ret)
+			break;
 
 		*ppmap = map;
-		ret = 0;
 		break;
 	}
 	spin_unlock(&fl->lock);
@@ -512,6 +510,32 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
 	dma_buf_put(buf);
 
 	return ret;
+}
+
+static struct fastrpc_map *fastrpc_map_claim_dma_handle(struct fastrpc_user *fl,
+							int fd)
+{
+	struct fastrpc_map *map, *found = NULL;
+	struct dma_buf *buf;
+
+	buf = dma_buf_get(fd);
+	if (IS_ERR(buf))
+		return NULL;
+
+	spin_lock(&fl->lock);
+	list_for_each_entry(map, &fl->maps, node) {
+		if (map->fd != fd || map->buf != buf || !map->is_dma_handle)
+			continue;
+
+		map->is_dma_handle = false;
+		found = map;
+		break;
+	}
+	spin_unlock(&fl->lock);
+
+	dma_buf_put(buf);
+
+	return found;
 }
 
 static void fastrpc_buf_unmap_sdsp_alias(struct fastrpc_buf *buf)
@@ -1188,7 +1212,7 @@ get_err:
 static int fastrpc_map_create(struct fastrpc_user *fl, int fd,
 			      u64 len, u32 attr, struct fastrpc_map **ppmap)
 {
-	if (!fastrpc_map_lookup(fl, fd, ppmap, true))
+	if (!fastrpc_map_lookup(fl, fd, ppmap))
 		return 0;
 
 	return fastrpc_map_attach(fl, fd, len, attr, ppmap);
@@ -1464,10 +1488,14 @@ static int fastrpc_put_args(struct fastrpc_invoke_ctx *ctx,
 cleanup_fdlist:
 	/* Clean up fdlist which is updated by DSP */
 	for (i = 0; i < FASTRPC_MAX_FDLIST; i++) {
-		if (!fdlist[i])
+		u64 fd = READ_ONCE(fdlist[i]);
+
+		if (!fd)
 			break;
-		if (!fastrpc_map_lookup(fl, (int)fdlist[i], &mmap, false))
-			fastrpc_map_put(mmap);
+		if (fd > INT_MAX)
+			continue;
+		mmap = fastrpc_map_claim_dma_handle(fl, (int)fd);
+		fastrpc_map_put(mmap);
 	}
 
 	return ret;
@@ -1505,10 +1533,21 @@ static int fastrpc_invoke_send(struct fastrpc_invoke_ctx *ctx, u32 kernel)
 	atomic_set_release(&ctx->rsp_pending, 1);
 
 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
-	if (!ret)
+	if (!ret) {
+		int i;
+
 		WRITE_ONCE(fl->has_sent, true);
-	else if (fastrpc_context_claim_response(ctx))
+		/* No fdlist may claim a handle still subject to send unwind. */
+		if (ctx->nbufs < ctx->nscalars) {
+			spin_lock(&fl->lock);
+			for (i = ctx->nbufs; i < ctx->nscalars; i++)
+				if (ctx->maps[i])
+					ctx->maps[i]->is_dma_handle = true;
+			spin_unlock(&fl->lock);
+		}
+	} else if (fastrpc_context_claim_response(ctx)) {
 		fastrpc_context_put(ctx);
+	}
 
 	return ret;
 }
