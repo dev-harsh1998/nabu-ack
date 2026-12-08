@@ -3,11 +3,15 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/pm_opp.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/soc/qcom/llcc-qcom.h>
 
 #include "iris_core.h"
+#include "iris_firmware.h"
 #include "iris_vpu_common.h"
 #include "iris_vpu_register_defines.h"
 
@@ -58,10 +62,17 @@
 #define WRAPPER_IRIS_CPU_NOC_LPI_CONTROL	(WRAPPER_BASE_OFFS + 0x5C)
 #define WRAPPER_IRIS_CPU_NOC_LPI_STATUS		(WRAPPER_BASE_OFFS + 0x60)
 
+#define WRAPPER_VCODEC0_MMCC_POWER_STATUS	(WRAPPER_BASE_OFFS + 0x90)
+#define WRAPPER_VCODEC0_MMCC_POWER_CONTROL	(WRAPPER_BASE_OFFS + 0x94)
+
 #define WRAPPER_TZ_CPU_STATUS			(WRAPPER_TZ_BASE_OFFS + 0x10)
 #define WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG		(WRAPPER_TZ_BASE_OFFS + 0x14)
 #define CTL_AXI_CLK_HALT			BIT(0)
 #define CTL_CLK_HALT				BIT(1)
+
+/* SM8150 VPU5 exposes the firmware WFI bit in the main wrapper window. */
+#define VPU5_WRAPPER_CPU_STATUS			(VPU5_WRAPPER_BASE_OFFS + 0x2014)
+#define VPU5_CPU_STATUS_WFI			BIT(0)
 
 #define WRAPPER_TZ_QNS4PDXFIFO_RESET		(WRAPPER_TZ_BASE_OFFS + 0x18)
 #define RESET_HIGH				BIT(0)
@@ -71,57 +82,148 @@
 
 #define AON_WRAPPER_MVP_NOC_LPI_STATUS		(AON_BASE_OFFS + 0x4)
 
+/* Legacy VPU5 register layout used by SM8150. */
+#define VPU5_CPU_CS_BASE_OFFS			0x000D2000
+#define VPU5_CTRL_STATUS			(VPU5_CPU_CS_BASE_OFFS + 0x4C)
+#define VPU5_CPU_IC_BASE_OFFS			0x000DF000
+#define VPU5_WRAPPER_BASE_OFFS			0x000E0000
+
+static bool iris_vpu_uses_legacy_vpu5(struct iris_core *core)
+{
+	return core->iris_platform_data->legacy_vpu5;
+}
+
+static u32 iris_vpu_cpu_cs_base(struct iris_core *core)
+{
+	if (iris_vpu_uses_legacy_vpu5(core))
+		return VPU5_CPU_CS_BASE_OFFS;
+
+	return CPU_CS_BASE_OFFS;
+}
+
+static u32 iris_vpu_wrapper_base(struct iris_core *core)
+{
+	if (iris_vpu_uses_legacy_vpu5(core))
+		return VPU5_WRAPPER_BASE_OFFS;
+
+	return WRAPPER_BASE_OFFS;
+}
+
 static void iris_vpu_interrupt_init(struct iris_core *core)
 {
+	u32 wrapper_base = iris_vpu_wrapper_base(core);
 	u32 mask_val;
 
-	mask_val = readl(core->reg_base + WRAPPER_INTR_MASK);
-	mask_val &= ~(WRAPPER_INTR_MASK_A2HWD_BMSK |
-		      WRAPPER_INTR_MASK_A2HCPU_BMSK);
-	writel(mask_val, core->reg_base + WRAPPER_INTR_MASK);
+	if (iris_vpu_uses_legacy_vpu5(core)) {
+		/*
+		 * Iris1 comes out of reset with reserved interrupt sources
+		 * masked.  Keep the firmware watchdog (BIT(4)) masked for this
+		 * diagnostic and only unmask the normal A2H CPU interrupt.  The
+		 * previous CTRL_INIT-only tests consistently stalled one host
+		 * CPU at the firmware watchdog interval, which is characteristic
+		 * of an uncleared level interrupt.
+		 */
+		mask_val = readl(core->reg_base + wrapper_base + 0x10);
+		dev_dbg(core->dev,
+			 "Iris1 interrupt mask before unmask: %#x\n",
+			 mask_val);
+		mask_val |= BIT(4);
+		mask_val &= ~BIT(2);
+	} else {
+		mask_val = readl(core->reg_base + wrapper_base + 0x10);
+		mask_val &= ~(BIT(3) | BIT(2));
+	}
+	writel(mask_val, core->reg_base + wrapper_base + 0x10);
+	if (iris_vpu_uses_legacy_vpu5(core))
+		dev_dbg(core->dev,
+			 "Iris1 interrupt mask after unmask: %#x\n",
+			 mask_val);
 }
 
 static void iris_vpu_setup_ucregion_memory_map(struct iris_core *core)
 {
-	u32 queue_size, value;
-	const struct vpu_ops *vpu_ops = core->iris_platform_data->vpu_ops;
+	u32 cpu_cs_base = iris_vpu_cpu_cs_base(core);
+	u32 queue_size, region_size, value;
+	u32 queue_table_size;
 
 	/* Iris hardware requires 4K queue alignment */
-	queue_size = ALIGN(sizeof(struct iris_hfi_queue_table_header) +
-		(IFACEQ_QUEUE_SIZE * IFACEQ_NUMQ), SZ_4K);
+	queue_table_size = iris_hfi_queue_table_size(core);
+	queue_size = ALIGN(queue_table_size +
+			  (IFACEQ_QUEUE_SIZE * IFACEQ_NUMQ), SZ_4K);
 
 	value = (u32)core->iface_q_table_daddr;
-	writel(value, core->reg_base + UC_REGION_ADDR);
+	dev_dbg(core->dev, "HFI registers: writing UC_REGION_ADDR %#x to %#x\n",
+		 value, cpu_cs_base + 0x64);
+	writel(value, core->reg_base + cpu_cs_base + 0x64);
+	dev_dbg(core->dev, "HFI registers: UC_REGION_ADDR write complete\n");
 
 	/* Iris hardware requires 1M queue alignment */
-	value = ALIGN(SFR_SIZE + queue_size, SZ_1M);
-	writel(value, core->reg_base + UC_REGION_SIZE);
+	region_size = ALIGN(SFR_SIZE + queue_size, SZ_1M);
+	dev_dbg(core->dev, "HFI registers: writing UC_REGION_SIZE %#x to %#x\n",
+		 region_size, cpu_cs_base + 0x68);
+	writel(region_size, core->reg_base + cpu_cs_base + 0x68);
+	dev_dbg(core->dev, "HFI registers: UC_REGION_SIZE write complete\n");
 
 	value = (u32)core->iface_q_table_daddr;
-	writel(value, core->reg_base + QTBL_ADDR);
+	dev_dbg(core->dev, "HFI registers: writing QTBL_ADDR %#x to %#x\n",
+		 value, cpu_cs_base + 0x54);
+	writel(value, core->reg_base + cpu_cs_base + 0x54);
+	dev_dbg(core->dev, "HFI registers: QTBL_ADDR write complete\n");
 
-	writel(QTBL_ENABLE, core->reg_base + QTBL_INFO);
+	dev_dbg(core->dev, "HFI registers: enabling QTBL at %#x\n",
+		 cpu_cs_base + 0x50);
+	writel(QTBL_ENABLE, core->reg_base + cpu_cs_base + 0x50);
+	dev_dbg(core->dev, "HFI registers: QTBL enable complete\n");
+
+	if (iris_vpu_uses_legacy_vpu5(core)) {
+		/*
+		 * Iris1 has a second HFI queue view for its DSP.  Qualcomm's
+		 * downstream SM8150 driver initializes it with the CPU queues
+		 * by default even when CVP is unused.
+		 */
+		value = (u32)core->iface_q_table_daddr;
+		dev_dbg(core->dev,
+			 "HFI registers: writing DSP QTBL/UC region %#x size %#x\n",
+			 value, region_size);
+		writel(value, core->reg_base + cpu_cs_base + 0x34);
+		writel(value, core->reg_base + cpu_cs_base + 0x38);
+		writel(region_size, core->reg_base + cpu_cs_base + 0x3c);
+		dev_dbg(core->dev,
+			 "HFI registers: DSP QTBL/UC region writes complete\n");
+	}
+
+	if (!iris_vpu_uses_legacy_vpu5(core)) {
+		const struct vpu_ops *vpu_ops = core->iris_platform_data->vpu_ops;
+
+		if (vpu_ops->program_bootup_registers)
+			vpu_ops->program_bootup_registers(core);
+	}
 
 	if (core->sfr_daddr) {
 		value = (u32)core->sfr_daddr + core->iris_platform_data->core_arch;
-		writel(value, core->reg_base + SFR_ADDR);
+		dev_dbg(core->dev, "HFI registers: writing SFR_ADDR %#x to %#x\n",
+			 value, cpu_cs_base + 0x5c);
+		writel(value, core->reg_base + cpu_cs_base + 0x5c);
+		dev_dbg(core->dev, "HFI registers: SFR_ADDR write complete\n");
 	}
-
-	if (vpu_ops->program_bootup_registers)
-		vpu_ops->program_bootup_registers(core);
 }
 
 int iris_vpu_boot_firmware(struct iris_core *core)
 {
+	u32 cpu_cs_base = iris_vpu_cpu_cs_base(core);
 	u32 ctrl_init = BIT(0), ctrl_status = 0, count = 0, max_tries = 1000;
 
 	iris_vpu_setup_ucregion_memory_map(core);
 
-	writel(ctrl_init, core->reg_base + CTRL_INIT);
-	writel(0x1, core->reg_base + CPU_CS_SCIACMDARG3);
+	dev_dbg(core->dev, "HFI registers: writing CTRL_INIT to %#x\n",
+		 cpu_cs_base + 0x48);
+	writel(ctrl_init, core->reg_base + cpu_cs_base + 0x48);
+	dev_dbg(core->dev, "HFI registers: CTRL_INIT write complete\n");
 
+	dev_dbg(core->dev, "HFI registers: polling CTRL_STATUS at %#x\n",
+		 cpu_cs_base + 0x4c);
 	while (!ctrl_status && count < max_tries) {
-		ctrl_status = readl(core->reg_base + CTRL_STATUS);
+		ctrl_status = readl(core->reg_base + cpu_cs_base + 0x4c);
 		if ((ctrl_status & CTRL_ERROR_STATUS__M) == 0x4) {
 			dev_err(core->dev, "invalid setting for uc_region\n");
 			break;
@@ -130,13 +232,28 @@ int iris_vpu_boot_firmware(struct iris_core *core)
 		usleep_range(50, 100);
 		count++;
 	}
+	dev_dbg(core->dev, "HFI registers: CTRL_STATUS %#x after %u polls\n",
+		 ctrl_status, count);
 
 	if (count >= max_tries) {
 		dev_err(core->dev, "error booting up iris firmware\n");
 		return -ETIME;
 	}
 
-	writel(HOST2XTENSA_INTR_ENABLE, core->reg_base + CPU_CS_H2XSOFTINTEN);
+	/*
+	 * The SM8150 VPU5 downstream driver stops here.  H2XSOFTINTEN and
+	 * X2RPMH belong to the newer Iris register layout and must not be
+	 * programmed through the VPU5 CPU_CS window.
+	 */
+	if (iris_vpu_uses_legacy_vpu5(core)) {
+		dev_dbg(core->dev,
+			 "Iris1 firmware booted; leaving Iris2-only controls untouched\n");
+		return 0;
+	}
+
+	writel(0x1, core->reg_base + cpu_cs_base + 0x58);
+	writel(HOST2XTENSA_INTR_ENABLE,
+	       core->reg_base + CPU_CS_H2XSOFTINTEN);
 	writel(0x0, core->reg_base + CPU_CS_X2RPMH);
 
 	return 0;
@@ -144,27 +261,44 @@ int iris_vpu_boot_firmware(struct iris_core *core)
 
 void iris_vpu_raise_interrupt(struct iris_core *core)
 {
-	writel(1 << CPU_IC_SOFTINT_H2A_SHFT, core->reg_base + CPU_IC_SOFTINT);
+	if (iris_vpu_uses_legacy_vpu5(core)) {
+		dev_dbg(core->dev,
+			 "HFI doorbell: writing BIT(15) to VPU5 CPU_IC %#x\n",
+			 VPU5_CPU_IC_BASE_OFFS + 0x18);
+		writel(BIT(15), core->reg_base + VPU5_CPU_IC_BASE_OFFS + 0x18);
+		dev_dbg(core->dev, "HFI doorbell: write returned\n");
+	} else {
+		writel(BIT(CPU_IC_SOFTINT_H2A_SHFT),
+		       core->reg_base + CPU_IC_SOFTINT);
+	}
 }
 
 void iris_vpu_clear_interrupt(struct iris_core *core)
 {
+	u32 cpu_cs_base = iris_vpu_cpu_cs_base(core);
+	u32 wrapper_base = iris_vpu_wrapper_base(core);
 	u32 intr_status, mask;
 
-	intr_status = readl(core->reg_base + WRAPPER_INTR_STATUS);
-	mask = (WRAPPER_INTR_STATUS_A2H_BMSK |
-		WRAPPER_INTR_STATUS_A2HWD_BMSK |
-		CTRL_INIT_IDLE_MSG_BMSK);
+	intr_status = readl(core->reg_base + wrapper_base + 0x0c);
+	mask = BIT(2) | CTRL_INIT_IDLE_MSG_BMSK;
+	if (iris_vpu_uses_legacy_vpu5(core))
+		mask |= BIT(4);
+	else
+		mask |= BIT(3);
 
 	if (intr_status & mask)
 		core->intr_status |= intr_status;
 
-	writel(CLEAR_XTENSA2HOST_INTR, core->reg_base + CPU_CS_A2HSOFTINTCLR);
+	writel(CLEAR_XTENSA2HOST_INTR, core->reg_base + cpu_cs_base + 0x1c);
+	if (iris_vpu_uses_legacy_vpu5(core))
+		writel(intr_status, core->reg_base + wrapper_base + 0x14);
 }
 
 int iris_vpu_watchdog(struct iris_core *core, u32 intr_status)
 {
-	if (intr_status & WRAPPER_INTR_STATUS_A2HWD_BMSK) {
+	u32 watchdog_mask = iris_vpu_uses_legacy_vpu5(core) ? BIT(4) : BIT(3);
+
+	if (intr_status & watchdog_mask) {
 		dev_err(core->dev, "received watchdog interrupt\n");
 		return -ETIME;
 	}
@@ -172,11 +306,61 @@ int iris_vpu_watchdog(struct iris_core *core, u32 intr_status)
 	return 0;
 }
 
+static bool iris_vpu5_cpu_idle_and_pc_ready(struct iris_core *core)
+{
+	u32 ctrl_status = readl(core->reg_base + VPU5_CTRL_STATUS);
+	u32 cpu_status = readl(core->reg_base + VPU5_WRAPPER_CPU_STATUS);
+
+	return (cpu_status & VPU5_CPU_STATUS_WFI) &&
+	       (ctrl_status & CTRL_STATUS_PC_READY);
+}
+
+static int iris_vpu5_prepare_pc(struct iris_core *core)
+{
+	u32 ctrl_status, cpu_status;
+	bool val;
+	int ret;
+
+	ctrl_status = readl(core->reg_base + VPU5_CTRL_STATUS);
+	cpu_status = readl(core->reg_base + VPU5_WRAPPER_CPU_STATUS);
+	dev_dbg(core->dev, "power collapse: ctrl=%#x cpu=%#x\n",
+		ctrl_status, cpu_status);
+
+	if (ctrl_status & CTRL_STATUS_PC_READY)
+		return 0;
+
+	/*
+	 * Only collapse when the firmware CPU is in WFI with the video core
+	 * idle; otherwise skip.  The caller holds core->lock, so polling an
+	 * unavailable state here would stall every other path, including the
+	 * threaded IRQ the firmware needs to reach idle.
+	 */
+	if (!(cpu_status & VPU5_CPU_STATUS_WFI) ||
+	    !(ctrl_status & CTRL_INIT_IDLE_MSG_BMSK)) {
+		dev_dbg(core->dev, "power collapse: cpu not idle, skip\n");
+		return -EBUSY;
+	}
+
+	ret = core->hfi_ops->sys_pc_prep(core);
+	if (ret)
+		return ret;
+
+	ret = readx_poll_timeout(iris_vpu5_cpu_idle_and_pc_ready, core, val,
+				 val, 1000, 150000);
+	if (ret)
+		dev_warn(core->dev, "power collapse: not ready (%d)\n", ret);
+
+	return ret;
+}
+
 int iris_vpu_prepare_pc(struct iris_core *core)
 {
 	u32 wfi_status, idle_status, pc_ready;
 	u32 ctrl_status, val = 0;
 	int ret;
+
+	if (iris_vpu_uses_legacy_vpu5(core))
+		return iris_vpu5_prepare_pc(core);
 
 	ctrl_status = readl(core->reg_base + CTRL_STATUS);
 	pc_ready = ctrl_status & CTRL_STATUS_PC_READY;
@@ -217,8 +401,20 @@ skip_power_off:
 
 int iris_vpu_power_off_controller(struct iris_core *core)
 {
+	struct device *pd_dev =
+		core->pmdomain_tbl->pd_devs[IRIS_CTRL_POWER_DOMAIN];
 	u32 val = 0;
 	int ret;
+
+	if (iris_vpu_uses_legacy_vpu5(core)) {
+		iris_disable_unprepare_clock(core, IRIS_CTRL_CLK);
+		iris_disable_unprepare_clock(core, IRIS_AXI_CLK);
+		if (core->iris_platform_data->defer_vcodec_power)
+			iris_disable_unprepare_clock(core, IRIS_BUS_CLK);
+		pm_runtime_put_sync(pd_dev);
+
+		return 0;
+	}
 
 	writel(MSK_SIGNAL_FROM_TENSILICA | MSK_CORE_POWER_ON, core->reg_base + CPU_CS_X2RPMH);
 
@@ -252,20 +448,108 @@ int iris_vpu_power_off_controller(struct iris_core *core)
 disable_power:
 	iris_disable_unprepare_clock(core, IRIS_CTRL_CLK);
 	iris_disable_unprepare_clock(core, IRIS_AXI_CLK);
-	iris_disable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_CTRL_POWER_DOMAIN]);
+	if (core->iris_platform_data->defer_vcodec_power)
+		iris_disable_unprepare_clock(core, IRIS_BUS_CLK);
+	iris_disable_power_domains(core, pd_dev);
 
 	return 0;
 }
 
+static int iris_vpu_set_vcodec_hw_control(struct iris_core *core, bool enable)
+{
+	u32 val;
+
+	writel(enable ? 0 : 1,
+	       core->reg_base + WRAPPER_VCODEC0_MMCC_POWER_CONTROL);
+
+	return readl_poll_timeout(core->reg_base +
+				  WRAPPER_VCODEC0_MMCC_POWER_STATUS,
+				  val,
+				  enable ? (val & BIT(1)) : !(val & BIT(1)),
+				  1, 100);
+}
+
 void iris_vpu_power_off_hw(struct iris_core *core)
 {
-	dev_pm_genpd_set_hwmode(core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN], false);
-	iris_disable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN]);
-	iris_disable_unprepare_clock(core, IRIS_HW_CLK);
+	struct device *pd_dev =
+		core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN];
+	struct device *aux_pd_dev = NULL;
+
+	if (core->iris_platform_data->defer_vcodec_power &&
+	    core->iris_platform_data->pmdomain_tbl_size >
+		    IRIS_AUX_HW_POWER_DOMAIN)
+		aux_pd_dev =
+			core->pmdomain_tbl->pd_devs[IRIS_AUX_HW_POWER_DOMAIN];
+
+	if (core->iris_platform_data->use_vcodec_hw_control &&
+	    !core->iris_platform_data->defer_vcodec_power) {
+		if (iris_vpu_set_vcodec_hw_control(core, true))
+			dev_warn(core->dev,
+				 "failed to take vcodec power control\n");
+
+		iris_disable_unprepare_clock(core, IRIS_HW_CLK);
+
+		if (iris_vpu_set_vcodec_hw_control(core, false))
+			dev_warn(core->dev,
+				 "failed to release vcodec power control\n");
+	} else if (core->iris_platform_data->defer_vcodec_power) {
+		/*
+		 * SM8150 VideoCC uses HW_CTRL_TRIGGER, so pm_runtime_get()
+		 * leaves both MVS GDSCs in software mode.  Keep them there for
+		 * now: touching the legacy wrapper handoff registers wedges
+		 * nabu before the codec clocks are running.
+		 */
+		if (aux_pd_dev)
+			iris_disable_unprepare_clock(core, IRIS_AUX_HW_CLK);
+		iris_disable_unprepare_clock(core, IRIS_HW_CLK);
+		if (aux_pd_dev)
+			iris_disable_unprepare_clock(core, IRIS_AUX_HW_AXI_CLK);
+		iris_disable_unprepare_clock(core, IRIS_HW_AXI_CLK);
+	} else {
+		dev_pm_genpd_set_hwmode(pd_dev, false);
+		iris_disable_unprepare_clock(core, IRIS_HW_CLK);
+	}
+
+	if (core->iris_platform_data->defer_vcodec_power) {
+		if (aux_pd_dev)
+			pm_runtime_put_sync(aux_pd_dev);
+		pm_runtime_put_sync(pd_dev);
+	} else {
+		iris_disable_power_domains(core, pd_dev);
+	}
 }
 
 void iris_vpu_power_off(struct iris_core *core)
 {
+	int i;
+
+	/*
+	 * Nabu: powering the VPU off twice unbalances the MVS genpds and their
+	 * clocks -- the second pass reports "already disabled" and "Runtime PM
+	 * usage count underflow!", and that underflow then makes every later
+	 * power-on fail with -EINVAL (pm_runtime_resume_and_get() reports it),
+	 * which is what ends up wedging suspend.  The last-instance close
+	 * (iris_core_deinit()) and the PM paths both call this, so make it
+	 * idempotent.  Note this is deliberately independent of vpu_suspended:
+	 * that flag is about firmware power-collapse semantics, and reusing it
+	 * made the resume path try a firmware re-boot that SM8150 cannot do.
+	 */
+	if (!core->vpu_powered) {
+		dev_dbg(core->dev, "vpu power: already off, nothing to do\n");
+		return;
+	}
+	core->vpu_powered = false;
+
+	if (core->llcc_active) {
+		for (i = ARRAY_SIZE(core->llcc_slices) - 1; i >= 0; i--) {
+			llcc_slice_deactivate(core->llcc_slices[i]);
+			llcc_slice_putd(core->llcc_slices[i]);
+			core->llcc_slices[i] = NULL;
+		}
+		core->llcc_active = false;
+		core->syscache_set = false;
+	}
+
 	dev_pm_opp_set_rate(core->dev, 0);
 	core->iris_platform_data->vpu_ops->power_off_hw(core);
 	core->iris_platform_data->vpu_ops->power_off_controller(core);
@@ -278,56 +562,201 @@ void iris_vpu_power_off(struct iris_core *core)
 int iris_vpu_power_on_controller(struct iris_core *core)
 {
 	u32 rst_tbl_size = core->iris_platform_data->clk_rst_tbl_size;
+	struct device *pd_dev =
+		core->pmdomain_tbl->pd_devs[IRIS_CTRL_POWER_DOMAIN];
+	u32 i;
 	int ret;
 
-	ret = iris_enable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_CTRL_POWER_DOMAIN]);
-	if (ret)
+	dev_dbg(core->dev, "vpu controller: enabling power domain\n");
+	if (core->iris_platform_data->defer_vcodec_power)
+		ret = pm_runtime_resume_and_get(pd_dev);
+	else
+		ret = iris_enable_power_domains(core, pd_dev);
+	if (ret < 0)
 		return ret;
 
-	ret = reset_control_bulk_reset(rst_tbl_size, core->resets);
-	if (ret)
-		goto err_disable_power;
+	dev_dbg(core->dev, "vpu controller: resetting clocks\n");
+	if (core->iris_platform_data->defer_vcodec_power) {
+		for (i = 0; i < rst_tbl_size; i++) {
+			dev_dbg(core->dev, "vpu controller: reset %u (%s): assert begin\n",
+				 i, core->resets[i].id);
+			ret = reset_control_assert(core->resets[i].rstc);
+			if (ret)
+				goto err_disable_power;
+			dev_dbg(core->dev, "vpu controller: reset %u (%s): assert done\n",
+				 i, core->resets[i].id);
 
+			usleep_range(150, 250);
+
+			dev_dbg(core->dev, "vpu controller: reset %u (%s): deassert begin\n",
+				 i, core->resets[i].id);
+			ret = reset_control_deassert(core->resets[i].rstc);
+			if (ret)
+				goto err_disable_power;
+			dev_dbg(core->dev, "vpu controller: reset %u (%s): deassert done\n",
+				 i, core->resets[i].id);
+		}
+	} else {
+		ret = reset_control_bulk_reset(rst_tbl_size, core->resets);
+		if (ret)
+			goto err_disable_power;
+	}
+
+	if (core->iris_platform_data->defer_vcodec_power) {
+		dev_dbg(core->dev, "vpu controller: enabling bus clock\n");
+		ret = iris_prepare_enable_clock(core, IRIS_BUS_CLK);
+		if (ret)
+			goto err_disable_power;
+	}
+
+	dev_dbg(core->dev, "vpu controller: enabling AXI clock\n");
 	ret = iris_prepare_enable_clock(core, IRIS_AXI_CLK);
 	if (ret)
-		goto err_disable_power;
+		goto err_disable_bus_clock;
 
+	dev_dbg(core->dev, "vpu controller: enabling core clock\n");
 	ret = iris_prepare_enable_clock(core, IRIS_CTRL_CLK);
 	if (ret)
 		goto err_disable_clock;
 
+	dev_dbg(core->dev, "vpu controller: power-on complete\n");
 	return 0;
 
 err_disable_clock:
 	iris_disable_unprepare_clock(core, IRIS_AXI_CLK);
+err_disable_bus_clock:
+	if (core->iris_platform_data->defer_vcodec_power)
+		iris_disable_unprepare_clock(core, IRIS_BUS_CLK);
 err_disable_power:
-	iris_disable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_CTRL_POWER_DOMAIN]);
+	if (core->iris_platform_data->defer_vcodec_power)
+		pm_runtime_put_sync(pd_dev);
+	else
+		iris_disable_power_domains(core, pd_dev);
 
 	return ret;
 }
 
 int iris_vpu_power_on_hw(struct iris_core *core)
 {
+	struct device *pd_dev =
+		core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN];
+	struct device *aux_pd_dev = NULL;
 	int ret;
 
-	ret = iris_enable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN]);
+	if (core->iris_platform_data->defer_vcodec_power &&
+	    core->iris_platform_data->pmdomain_tbl_size >
+		    IRIS_AUX_HW_POWER_DOMAIN)
+		aux_pd_dev =
+			core->pmdomain_tbl->pd_devs[IRIS_AUX_HW_POWER_DOMAIN];
+
+	/*
+	 * The deferred SM8150 sequence has already raised the CX OPP before
+	 * reaching this point.  Do not call iris_enable_power_domains() here:
+	 * it repeats dev_pm_opp_set_rate(ULONG_MAX), which can wedge the RPMh
+	 * TCS while VideoCC/MMCX is active.  The legacy Venus driver likewise
+	 * acquires the vcodec GDSC directly at this stage.
+	 */
+	if (core->iris_platform_data->defer_vcodec_power) {
+		dev_dbg(core->dev,
+			 "vcodec power: enabling GDSC without duplicate OPP vote\n");
+		ret = pm_runtime_resume_and_get(pd_dev);
+		dev_dbg(core->dev, "vcodec power: GDSC enable returned %d\n", ret);
+	} else {
+		ret = iris_enable_power_domains(core, pd_dev);
+	}
 	if (ret)
 		return ret;
 
+	if (aux_pd_dev) {
+		dev_dbg(core->dev,
+			 "vcodec power: enabling auxiliary GDSC\n");
+		ret = pm_runtime_resume_and_get(aux_pd_dev);
+		dev_dbg(core->dev,
+			 "vcodec power: auxiliary GDSC enable returned %d\n",
+			 ret);
+		if (ret)
+			goto err_disable_power;
+	}
+
+	if (core->iris_platform_data->defer_vcodec_power) {
+		dev_dbg(core->dev, "vcodec power: enabling codec0 AXI clock\n");
+		ret = iris_prepare_enable_clock(core, IRIS_HW_AXI_CLK);
+		if (ret)
+			goto err_disable_aux_power;
+		dev_dbg(core->dev, "vcodec power: enabling codec1 AXI clock\n");
+		ret = iris_prepare_enable_clock(core, IRIS_AUX_HW_AXI_CLK);
+		if (ret)
+			goto err_disable_hw_axi_clock;
+	}
+
+	if (core->iris_platform_data->use_vcodec_hw_control &&
+	    !core->iris_platform_data->defer_vcodec_power) {
+		dev_dbg(core->dev, "vcodec power: requesting software control\n");
+		ret = iris_vpu_set_vcodec_hw_control(core, true);
+		if (ret)
+			goto err_disable_aux_hw_axi_clock;
+		dev_dbg(core->dev, "vcodec power: software control acquired\n");
+	}
+
+	dev_dbg(core->dev, "vcodec power: enabling core clock\n");
 	ret = iris_prepare_enable_clock(core, IRIS_HW_CLK);
 	if (ret)
-		goto err_disable_power;
+		goto err_disable_aux_hw_axi_clock;
+	dev_dbg(core->dev, "vcodec power: core clock enabled\n");
 
-	ret = dev_pm_genpd_set_hwmode(core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN], true);
+	if (aux_pd_dev) {
+		dev_dbg(core->dev,
+			 "vcodec power: enabling auxiliary core clock\n");
+		ret = iris_prepare_enable_clock(core, IRIS_AUX_HW_CLK);
+		if (ret)
+			goto err_disable_clock;
+		dev_dbg(core->dev,
+			 "vcodec power: auxiliary core clock enabled\n");
+	}
+
+	if (core->iris_platform_data->use_vcodec_hw_control &&
+	    !core->iris_platform_data->defer_vcodec_power) {
+		dev_dbg(core->dev, "vcodec power: releasing software control\n");
+		ret = iris_vpu_set_vcodec_hw_control(core, false);
+	} else if (core->iris_platform_data->defer_vcodec_power) {
+		/*
+		 * Keep vcodec0 software-powered for the first SM8150 bring-up.
+		 * This deliberately trades power collapse for a stable decode
+		 * path and avoids the inaccessible legacy wrapper registers.
+		 */
+		dev_dbg(core->dev,
+			 "vcodec power: keeping both GDSCs in software mode\n");
+		ret = 0;
+	} else {
+		ret = dev_pm_genpd_set_hwmode(pd_dev, true);
+	}
 	if (ret)
 		goto err_disable_clock;
+	dev_dbg(core->dev, "vcodec power: hardware ready\n");
 
 	return 0;
 
 err_disable_clock:
+	if (aux_pd_dev)
+		iris_disable_unprepare_clock(core, IRIS_AUX_HW_CLK);
 	iris_disable_unprepare_clock(core, IRIS_HW_CLK);
+err_disable_aux_hw_axi_clock:
+	if (core->iris_platform_data->defer_vcodec_power)
+		iris_disable_unprepare_clock(core, IRIS_AUX_HW_AXI_CLK);
+err_disable_hw_axi_clock:
+	if (core->iris_platform_data->defer_vcodec_power)
+		iris_disable_unprepare_clock(core, IRIS_HW_AXI_CLK);
+err_disable_aux_power:
+	if (aux_pd_dev)
+		pm_runtime_put_sync(aux_pd_dev);
+	if (core->iris_platform_data->use_vcodec_hw_control &&
+	    !core->iris_platform_data->defer_vcodec_power)
+		iris_vpu_set_vcodec_hw_control(core, false);
 err_disable_power:
-	iris_disable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN]);
+	if (core->iris_platform_data->defer_vcodec_power)
+		pm_runtime_put_sync(pd_dev);
+	else
+		iris_disable_power_domains(core, pd_dev);
 
 	return ret;
 }
@@ -337,31 +766,63 @@ int iris_vpu_power_on(struct iris_core *core)
 	u32 freq;
 	int ret;
 
+	/*
+	 * Nabu: account for the attempt before touching anything, so that a
+	 * partly successful power-on is still undone by iris_vpu_power_off().
+	 */
+	core->vpu_powered = true;
+
+	dev_dbg(core->dev, "vpu power: voting interconnect\n");
 	ret = iris_set_icc_bw(core, INT_MAX);
 	if (ret)
 		goto err;
+	if (core->iris_platform_data->legacy_vpu5)
+		dev_dbg(core->dev,
+			 "Iris1: booting at maximum OPP, runtime scaling follows\n");
 
+	dev_dbg(core->dev, "vpu power: enabling controller domain and clocks\n");
 	ret = core->iris_platform_data->vpu_ops->power_on_controller(core);
 	if (ret)
 		goto err_unvote_icc;
 
-	ret = core->iris_platform_data->vpu_ops->power_on_hw(core);
-	if (ret)
-		goto err_power_off_ctrl;
+	if (!core->iris_platform_data->defer_vcodec_power) {
+		dev_dbg(core->dev, "vpu power: enabling codec domain and clock\n");
+		ret = core->iris_platform_data->vpu_ops->power_on_hw(core);
+		if (ret)
+			goto err_power_off_ctrl;
+	} else {
+		dev_dbg(core->dev,
+			 "vpu power: codec domain deferred until after OPP vote\n");
+	}
 
 	freq = core->power.clk_freq ? core->power.clk_freq :
 				      (u32)ULONG_MAX;
 
-	dev_pm_opp_set_rate(core->dev, freq);
+	dev_dbg(core->dev, "vpu power: setting OPP rate\n");
+	ret = dev_pm_opp_set_rate(core->dev, freq);
+	if (ret)
+		goto err_power_off_ctrl;
 
+	if (core->iris_platform_data->defer_vcodec_power) {
+		dev_dbg(core->dev,
+			 "vpu power: enabling codec domain after OPP vote\n");
+		ret = core->iris_platform_data->vpu_ops->power_on_hw(core);
+		if (ret)
+			goto err_clear_opp;
+	}
+
+	dev_dbg(core->dev, "vpu power: programming preset registers\n");
 	core->iris_platform_data->set_preset_registers(core);
 
+	dev_dbg(core->dev, "vpu power: enabling interrupt\n");
 	iris_vpu_interrupt_init(core);
 	core->intr_status = 0;
 	enable_irq(core->irq);
 
 	return 0;
 
+err_clear_opp:
+	dev_pm_opp_set_rate(core->dev, 0);
 err_power_off_ctrl:
 	core->iris_platform_data->vpu_ops->power_off_controller(core);
 err_unvote_icc:

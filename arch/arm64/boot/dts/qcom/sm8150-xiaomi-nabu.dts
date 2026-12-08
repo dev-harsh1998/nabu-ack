@@ -1461,6 +1461,7 @@
 #include "sm8150-xiaomi-nabu-camera.dtsi"
 #include "sm8150-xiaomi-nabu-sensors.dtsi"
 #include "sm8150-xiaomi-nabu-power.dtsi"
+#include "sm8150-xiaomi-nabu-iris.dtsi"
 
 &crypto {
 	status = "disabled";

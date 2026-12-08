@@ -17,6 +17,8 @@
 #define BITRATE_PEAK_DEFAULT	(BITRATE_DEFAULT * 2)
 #define BITRATE_STEP		100
 
+#define SM8150_MAX_CORE_MBPS	(((3840 * 2176) / 256) * 120)
+
 static struct platform_inst_fw_cap inst_fw_cap_sm8250_dec[] = {
 	{
 		.cap_id = PIPE,
@@ -24,6 +26,27 @@ static struct platform_inst_fw_cap inst_fw_cap_sm8250_dec[] = {
 		.max = PIPE_4,
 		.step_or_mask = 1,
 		.value = PIPE_4,
+		.hfi_id = HFI_PROPERTY_PARAM_WORK_ROUTE,
+		.set = iris_set_pipe,
+	},
+	{
+		.cap_id = STAGE,
+		.min = STAGE_1,
+		.max = STAGE_2,
+		.step_or_mask = 1,
+		.value = STAGE_2,
+		.hfi_id = HFI_PROPERTY_PARAM_WORK_MODE,
+		.set = iris_set_stage,
+	},
+};
+
+static struct platform_inst_fw_cap inst_fw_cap_sm8150_dec[] = {
+	{
+		.cap_id = PIPE,
+		.min = PIPE_1,
+		.max = PIPE_2,
+		.step_or_mask = 1,
+		.value = PIPE_2,
 		.hfi_id = HFI_PROPERTY_PARAM_WORK_ROUTE,
 		.set = iris_set_pipe,
 	},
@@ -177,7 +200,8 @@ static struct platform_inst_fw_cap inst_fw_cap_sm8250_enc[] = {
 		.max = (1 << 16) - 1,
 		.step_or_mask = 1,
 		.value = 30,
-		.set = iris_set_u32
+		.hfi_id = HFI_PROPERTY_CONFIG_VENC_INTRA_PERIOD,
+		.set = iris_set_gop_size_gen1,
 	},
 	{
 		.cap_id = ENTROPY_MODE,
@@ -244,9 +268,33 @@ static struct platform_inst_caps platform_inst_cap_sm8250 = {
 	.max_operating_rate = MAXIMUM_FPS,
 };
 
+static struct platform_inst_caps platform_inst_cap_sm8150 = {
+	/* Iris1 uses the HFI 4xx (Venus v4) decoder allocation limits. */
+	.min_frame_width = 96,
+	.max_frame_width = 8192,
+	.min_frame_height = 96,
+	.max_frame_height = 8192,
+	.max_mbpf = 138240,
+	.mb_cycles_vsp = 10,
+	.mb_cycles_vpp = 200,
+	.max_frame_rate = MAXIMUM_FPS,
+	.max_operating_rate = MAXIMUM_FPS,
+};
+
 static void iris_set_sm8250_preset_registers(struct iris_core *core)
 {
 	writel(0x0, core->reg_base + 0xB0088);
+}
+
+static void iris_set_sm8150_preset_registers(struct iris_core *core)
+{
+	/*
+	 * Iris1 requires both controller clock-gating registers to be cleared
+	 * after the clocks are enabled.  This is the sequence used by the
+	 * Qualcomm SM8150 downstream driver and the legacy Venus driver.
+	 */
+	writel(0, core->reg_base + 0xE2010);
+	writel(0, core->reg_base + 0xE2000);
 }
 
 static const struct icc_info sm8250_icc_table[] = {
@@ -255,6 +303,9 @@ static const struct icc_info sm8250_icc_table[] = {
 };
 
 static const char * const sm8250_clk_reset_table[] = { "bus", "core" };
+static const char * const sm8150_clk_reset_table[] = {
+	"bus", "core", "vcodec0_bus", "vcodec1_bus"
+};
 
 static const struct bw_info sm8250_bw_table_dec[] = {
 	{ ((4096 * 2160) / 256) * 60, 2403000 },
@@ -264,13 +315,27 @@ static const struct bw_info sm8250_bw_table_dec[] = {
 };
 
 static const char * const sm8250_pmdomain_table[] = { "venus", "vcodec0" };
+static const char * const sm8150_pmdomain_table[] = {
+	"venus", "vcodec0", "vcodec1"
+};
 
-static const char * const sm8250_opp_pd_table[] = { "mx" };
+static const char * const sm8250_opp_pd_table[] = { "mx", "mmcx" };
+static const char * const sm8150_opp_pd_table[] = { "cx" };
 
 static const struct platform_clk_data sm8250_clk_table[] = {
 	{IRIS_AXI_CLK,  "iface"        },
 	{IRIS_CTRL_CLK, "core"         },
 	{IRIS_HW_CLK,   "vcodec0_core" },
+};
+
+static const struct platform_clk_data sm8150_clk_table[] = {
+	{IRIS_AXI_CLK,  "iface"        },
+	{IRIS_BUS_CLK,  "bus"          },
+	{IRIS_CTRL_CLK, "core"         },
+	{IRIS_HW_AXI_CLK, "vcodec0_bus" },
+	{IRIS_HW_CLK,   "vcodec0_core" },
+	{IRIS_AUX_HW_AXI_CLK, "vcodec1_bus" },
+	{IRIS_AUX_HW_CLK, "vcodec1_core" },
 };
 
 static struct tz_cp_config tz_cp_config_sm8250 = {
@@ -361,6 +426,62 @@ struct iris_platform_data sm8250_data = {
 	.dec_op_int_buf_tbl = sm8250_dec_op_int_buf_tbl,
 	.dec_op_int_buf_tbl_size = ARRAY_SIZE(sm8250_dec_op_int_buf_tbl),
 
+	.enc_ip_int_buf_tbl = sm8250_enc_ip_int_buf_tbl,
+	.enc_ip_int_buf_tbl_size = ARRAY_SIZE(sm8250_enc_ip_int_buf_tbl),
+};
+
+/*
+ * SM8150 uses HFI Gen1 with the legacy VPU5 register layout, has two VPP
+ * pipes and votes the CX performance domain.  The nabu DT supplies its
+ * board firmware path through firmware-name.
+ */
+struct iris_platform_data sm8150_data = {
+	.get_instance = iris_hfi_gen1_get_instance,
+	.init_hfi_command_ops = &iris_hfi_gen1_command_ops_init,
+	.init_hfi_response_ops = iris_hfi_gen1_response_ops_init,
+	.get_vpu_buffer_size = iris_vpu_buf_size,
+	.vpu_ops = &iris_vpu2_ops,
+	.set_preset_registers = iris_set_sm8150_preset_registers,
+	.icc_tbl = sm8250_icc_table,
+	.icc_tbl_size = ARRAY_SIZE(sm8250_icc_table),
+	.clk_rst_tbl = sm8150_clk_reset_table,
+	.clk_rst_tbl_size = ARRAY_SIZE(sm8150_clk_reset_table),
+	.bw_tbl_dec = sm8250_bw_table_dec,
+	.bw_tbl_dec_size = ARRAY_SIZE(sm8250_bw_table_dec),
+	.pmdomain_tbl = sm8150_pmdomain_table,
+	.pmdomain_tbl_size = ARRAY_SIZE(sm8150_pmdomain_table),
+	.opp_pd_tbl = sm8150_opp_pd_table,
+	.opp_pd_tbl_size = ARRAY_SIZE(sm8150_opp_pd_table),
+	.clk_tbl = sm8150_clk_table,
+	.clk_tbl_size = ARRAY_SIZE(sm8150_clk_table),
+	.dma_mask = 0xe0000000 - 1,
+	.fwname = "qcom/sm8150/xiaomi/nabu/venus.mbn",
+	.pas_id = IRIS_PAS_ID,
+	.inst_caps = &platform_inst_cap_sm8150,
+	.inst_fw_caps_dec = inst_fw_cap_sm8150_dec,
+	.inst_fw_caps_dec_size = ARRAY_SIZE(inst_fw_cap_sm8150_dec),
+	.inst_fw_caps_enc = inst_fw_cap_sm8250_enc,
+	.inst_fw_caps_enc_size = ARRAY_SIZE(inst_fw_cap_sm8250_enc),
+	.tz_cp_config_data = &tz_cp_config_sm8250,
+	.use_vcodec_hw_control = true,
+	.defer_vcodec_power = true,
+	.legacy_vpu5 = true,
+	.hw_response_timeout = HW_RESPONSE_TIMEOUT_VALUE,
+	.num_vpp_pipe = 2,
+	.max_session_count = 16,
+	.max_core_mbpf = NUM_MBS_8K,
+	.max_core_mbps = SM8150_MAX_CORE_MBPS,
+	.dec_input_config_params_default =
+		sm8250_vdec_input_config_param_default,
+	.dec_input_config_params_default_size =
+		ARRAY_SIZE(sm8250_vdec_input_config_param_default),
+	.enc_input_config_params = sm8250_venc_input_config_param,
+	.enc_input_config_params_size =
+		ARRAY_SIZE(sm8250_venc_input_config_param),
+	.dec_ip_int_buf_tbl = sm8250_dec_ip_int_buf_tbl,
+	.dec_ip_int_buf_tbl_size = ARRAY_SIZE(sm8250_dec_ip_int_buf_tbl),
+	.dec_op_int_buf_tbl = sm8250_dec_op_int_buf_tbl,
+	.dec_op_int_buf_tbl_size = ARRAY_SIZE(sm8250_dec_op_int_buf_tbl),
 	.enc_ip_int_buf_tbl = sm8250_enc_ip_int_buf_tbl,
 	.enc_ip_int_buf_tbl_size = ARRAY_SIZE(sm8250_enc_ip_int_buf_tbl),
 };
