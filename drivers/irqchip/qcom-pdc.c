@@ -3,11 +3,14 @@
  * Copyright (c) 2017-2019, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
+#include <linux/nabu-pdc.h>
 #include <linux/irq.h>
 #include <linux/irqchip.h>
+#include <linux/syscore_ops.h>
 #include <linux/irqdomain.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
@@ -54,6 +57,12 @@ static int pdc_region_cnt;
 static unsigned int pdc_version;
 static bool pdc_x1e_quirk;
 
+/* nabu: virq of each PDC pin, so the mem suspend driver can dispatch the
+ * chained SPMI summary line itself (it runs with interrupts off) */
+#define NABU_PDC_MAX_PIN	256
+static unsigned int nabu_pdc_pin_virq[NABU_PDC_MAX_PIN];
+
+
 static void pdc_base_reg_write(void __iomem *base, int reg, u32 i, u32 val)
 {
 	writel_relaxed(val, base + reg + i * sizeof(u32));
@@ -68,6 +77,94 @@ static u32 pdc_reg_read(int reg, u32 i)
 {
 	return readl_relaxed(pdc_base + reg + i * sizeof(u32));
 }
+
+/*
+ * nabu: the PDC configuration is lost when the always-on domain is power
+ * collapsed, exactly like on the vendor kernel (CONFIG_QTI_PDC_SAVE_RESTORE).
+ * The vendor saves the enable banks at suspend and restores the per pin
+ * configuration and the enables at resume; without that the second deep
+ * sleep can no longer be woken by a PMIC interrupt.
+ */
+#define NABU_PDC_ENABLE_REGS	(NABU_PDC_MAX_PIN / 32)
+/*
+ * Software shadow of the enable banks: the registers cannot be read in the
+ * syscore phase, the PDC clock/power domain is already off there and the
+ * MMIO access stalls the bus (measured).  __pdc_enable_intr() mirrors every
+ * write here instead.
+ */
+static u32 nabu_pdc_enabled[NABU_PDC_ENABLE_REGS];
+static u32 nabu_pdc_cfg[NABU_PDC_MAX_PIN];
+static bool nabu_pdc_cfg_set[NABU_PDC_MAX_PIN];
+static bool nabu_pdc_saved;
+
+static void nabu_pdc_save(void)
+{
+	nabu_pdc_saved = true;
+}
+
+void nabu_pdc_restore(void)
+{
+	int i;
+
+	if (!nabu_pdc_saved)
+		return;
+
+	for (i = 0; i < NABU_PDC_MAX_PIN; i++) {
+		u32 cfg;
+
+		if (!nabu_pdc_cfg_set[i])
+			continue;
+
+		pdc_reg_write(IRQ_i_CFG, i, nabu_pdc_cfg[i]);
+		cfg = pdc_reg_read(IRQ_i_CFG, i);
+		if (cfg != nabu_pdc_cfg[i])
+			pr_warn("nabu: PDC pin %d config did not stick\n", i);
+	}
+
+	for (i = 0; i < NABU_PDC_ENABLE_REGS; i++) {
+		/*
+		 * nabu: the enable banks also contain bits the firmware set
+		 * for wake sources this driver never touched, so only restore
+		 * them on HW where the per-pin enable really lives there.
+		 * From 3.2 on the enable bit is part of IRQ_i_CFG above.
+		 */
+		if (pdc_version < PDC_VERSION_3_2)
+			pdc_reg_write(IRQ_ENABLE_BANK, i, nabu_pdc_enabled[i]);
+	}
+}
+EXPORT_SYMBOL_GPL(nabu_pdc_restore);
+
+static int nabu_pdc_syscore_suspend(void)
+{
+	nabu_pdc_save();
+	return 0;
+}
+
+static void nabu_pdc_syscore_resume(void)
+{
+	nabu_pdc_restore();
+}
+
+static struct syscore_ops nabu_pdc_syscore_ops = {
+	.suspend = nabu_pdc_syscore_suspend,
+	.resume = nabu_pdc_syscore_resume,
+};
+
+static int __init nabu_pdc_syscore_init(void)
+{
+	/*
+	 * nabu: the PDC configuration lives in the always-on domain and is
+	 * lost when it is power collapsed, exactly like on the vendor kernel.
+	 * Without a restore a later deep sleep can no longer be woken by the
+	 * PMIC interrupt (measured: the system stays in AOSS until the 15 s
+	 * power-button reset).  Only the pins this driver programmed are
+	 * restored, and on >= 3.2 the enable bit is part of that config, so
+	 * nothing the firmware set up is clobbered.
+	 */
+	register_syscore_ops(&nabu_pdc_syscore_ops);
+	return 0;
+}
+arch_initcall(nabu_pdc_syscore_init);
 
 static void pdc_x1e_irq_enable_write(u32 bank, u32 enable)
 {
@@ -114,10 +211,20 @@ static void __pdc_enable_intr(int pin_out, bool on)
 			pdc_x1e_irq_enable_write(index, enable);
 		else
 			pdc_reg_write(IRQ_ENABLE_BANK, index, enable);
+
+		/* nabu: mirror for the suspend restore */
+		if (index < NABU_PDC_ENABLE_REGS)
+			nabu_pdc_enabled[index] = enable;
 	} else {
 		enable = pdc_reg_read(IRQ_i_CFG, pin_out);
 		__assign_bit(IRQ_i_CFG_IRQ_ENABLE, &enable, on);
 		pdc_reg_write(IRQ_i_CFG, pin_out, enable);
+
+		/* nabu: here the enable bit lives in the config register */
+		if (pin_out < NABU_PDC_MAX_PIN) {
+			nabu_pdc_cfg[pin_out] = enable;
+			nabu_pdc_cfg_set[pin_out] = true;
+		}
 	}
 }
 
@@ -129,6 +236,69 @@ static void pdc_enable_intr(struct irq_data *d, bool on)
 	__pdc_enable_intr(d->hwirq, on);
 	raw_spin_unlock_irqrestore(&pdc_lock, flags);
 }
+
+/*
+ * nabu: the SPMI arbiter summary interrupt is a chained PDC pin and is never
+ * (re)enabled as a wake source by the IRQ core.  Allow the platform suspend
+ * driver to force its PDC enable so a PMIC interrupt can wake the deep state.
+ */
+void nabu_pdc_enable_pin(int pin)
+{
+	unsigned long flags;
+
+	if (pin < 0 || pin >= NABU_PDC_MAX_PIN)
+		return;
+
+	raw_spin_lock_irqsave(&pdc_lock, flags);
+	__pdc_enable_intr(pin, true);
+	raw_spin_unlock_irqrestore(&pdc_lock, flags);
+}
+EXPORT_SYMBOL_GPL(nabu_pdc_enable_pin);
+
+/* undo nabu_pdc_enable_pin() once the mem entry is over */
+void nabu_pdc_disable_pin(int pin)
+{
+	unsigned long flags;
+
+	if (pin < 0 || pin >= NABU_PDC_MAX_PIN)
+		return;
+
+	raw_spin_lock_irqsave(&pdc_lock, flags);
+	__pdc_enable_intr(pin, false);
+	raw_spin_unlock_irqrestore(&pdc_lock, flags);
+}
+EXPORT_SYMBOL_GPL(nabu_pdc_disable_pin);
+
+/*
+ * nabu_pdc_pin_irq - virq mapped to a PDC pin, 0 if the pin is unused.
+ *
+ * The mem suspend driver dispatches the chained SPMI summary interrupt by
+ * hand to clear a latched PMIC event while interrupts are off.
+ */
+u32 nabu_pdc_pin_cfg(int pin)
+{
+	return (pin >= 0 && pin < NABU_PDC_MAX_PIN) ? nabu_pdc_cfg[pin] : 0;
+}
+EXPORT_SYMBOL_GPL(nabu_pdc_pin_cfg);
+
+u32 nabu_pdc_pin_enabled(int pin)
+{
+	if (pin < 0 || pin >= NABU_PDC_MAX_PIN)
+		return 0;
+	if (pdc_version < PDC_VERSION_3_2)
+		return !!(nabu_pdc_enabled[pin / 32] & BIT(pin % 32));
+	return !!(nabu_pdc_cfg[pin] & BIT(IRQ_i_CFG_IRQ_ENABLE));
+}
+EXPORT_SYMBOL_GPL(nabu_pdc_pin_enabled);
+
+unsigned int nabu_pdc_pin_irq(int pin)
+{
+	if (pin < 0 || pin >= NABU_PDC_MAX_PIN)
+		return 0;
+
+	return nabu_pdc_pin_virq[pin];
+}
+EXPORT_SYMBOL_GPL(nabu_pdc_pin_irq);
 
 static void qcom_pdc_gic_disable(struct irq_data *d)
 {
@@ -210,6 +380,35 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
 	pdc_type |= (old_pdc_type & ~IRQ_i_CFG_TYPE_MASK);
 	pdc_reg_write(IRQ_i_CFG, d->hwirq, pdc_type);
 
+	/*
+	 * nabu: the PDC type register does not always latch immediately; the
+	 * vendor driver polls here too.  If the write is lost the pin keeps
+	 * its previous type, and a level-triggered wake source such as the
+	 * SPMI summary on pin 1 then never fires.
+	 */
+	{
+		u32 cfg = 0;
+		int i;
+
+		for (i = 0; i < 200; i++) {
+			cfg = pdc_reg_read(IRQ_i_CFG, d->hwirq);
+			if ((cfg & IRQ_i_CFG_TYPE_MASK) ==
+			    (pdc_type & IRQ_i_CFG_TYPE_MASK))
+				break;
+			udelay(5);
+		}
+		if (i == 200)
+			pr_warn("nabu: PDC pin %lu type %#x did not stick (%#x)\n",
+				d->hwirq,
+				(u32)(pdc_type & IRQ_i_CFG_TYPE_MASK), cfg);
+	}
+
+	/* nabu: remember the programmed config, it does not survive the state */
+	if (d->hwirq < NABU_PDC_MAX_PIN) {
+		nabu_pdc_cfg[d->hwirq] = pdc_type;
+		nabu_pdc_cfg_set[d->hwirq] = true;
+	}
+
 	ret = irq_chip_set_type_parent(d, type);
 	if (ret)
 		return ret;
@@ -282,6 +481,9 @@ static int qcom_pdc_alloc(struct irq_domain *domain, unsigned int virq,
 					    &qcom_pdc_gic_chip, NULL);
 	if (ret)
 		return ret;
+
+	if (hwirq < NABU_PDC_MAX_PIN)	/* nabu: see nabu_pdc_pin_irq() */
+		nabu_pdc_pin_virq[hwirq] = virq;
 
 	region = get_pin_region(hwirq);
 	if (!region)
