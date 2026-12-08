@@ -30,6 +30,8 @@
 #include <linux/nabu-pdc.h>
 #include <linux/nabu-pwrkey.h>
 #include <linux/psci.h>
+#include <linux/rcupdate.h>
+#include <linux/sched/signal.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
 #include <clocksource/arm_arch_timer.h>
@@ -148,12 +150,50 @@ static struct syscore_ops nabu_syscore_ops = {
 	.resume = nabu_syscore_resume,
 };
 
+/*
+ * The FastRPC servers keep /dev/fastrpc-* open while the AP is awake.  The
+ * SLPI sensor process and the ADSP root PD crash inside their FastRPC path
+ * if that session is still live when the AP enters AOSS.  The kernel cannot
+ * tear those userspace sessions down itself; signal hexagonrpcd, whose
+ * handler closes the fd before the device suspend phase and reattaches after
+ * resume.  The DSPs themselves stay running.
+ */
+static void nabu_signal_hexagonrpcd(int sig)
+{
+	struct task_struct *p;
+	unsigned int n = 0;
+
+	rcu_read_lock();
+	for_each_process(p) {
+		if (strcmp(p->comm, "hexagonrpcd") &&
+		    strcmp(p->comm, "nabuhexagonrpcd"))
+			continue;
+		if (!send_sig(sig, p, 1))
+			n++;
+	}
+	rcu_read_unlock();
+
+	pr_info("nabu: sent signal %d to %u hexagonrpcd task(s)\n", sig, n);
+}
+
 /* phase marker, written from the PM notifier (healthy SPMI bus) */
 static int nabu_pm_notify(struct notifier_block *nb, unsigned long action,
 			  void *data)
 {
-	if (action == PM_SUSPEND_PREPARE)
+	if (action == PM_SUSPEND_PREPARE) {
 		nabu_suspend_mark(0x08);
+
+		nabu_signal_hexagonrpcd(SIGUSR1);
+		/*
+		 * The daemon closes its FastRPC fd in the signal handler.
+		 * Give the SLPI/ADSP glink teardown time to settle before
+		 * the freezer; stopping the session at the last moment
+		 * leaves an in-flight glink SSR that blocks the suspend.
+		 */
+		msleep(2500);
+	} else if (action == PM_POST_SUSPEND) {
+		nabu_signal_hexagonrpcd(SIGUSR2);
+	}
 
 	return NOTIFY_DONE;
 }
