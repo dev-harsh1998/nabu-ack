@@ -1652,17 +1652,30 @@ static int fastrpc_put_args(struct fastrpc_invoke_ctx *ctx,
 
 	for (i = inbufs; i < ctx->nbufs; ++i) {
 		if (!ctx->maps[i]) {
-			void *src = (void *)(uintptr_t)rpra[i].buf.pv;
+			u64 src = READ_ONCE(rpra[i].buf.pv);
 			void *dst = (void *)(uintptr_t)ctx->args[i].ptr;
-			u64 len = rpra[i].buf.len;
+			u64 len = READ_ONCE(rpra[i].buf.len);
+			u64 buf_virt = (uintptr_t)ctx->buf->virt;
+			u64 buf_start = buf_virt + fastrpc_get_meta_size(ctx);
+			u64 buf_end = buf_virt + ctx->buf->size;
+
+			if (len > ctx->args[i].length ||
+			    (ctx->handle == FASTRPC_INIT_HANDLE && !ctx->retval &&
+			     len != ctx->args[i].length) ||
+			    (len && (src < buf_start || src > buf_end || len > buf_end - src))) {
+				ret = -EINVAL;
+				goto cleanup_fdlist;
+			}
+			if (!len)
+				continue;
 
 			if (!kernel) {
-				if (copy_to_user((void __user *)dst, src, len)) {
+				if (copy_to_user((void __user *)dst, (void *)(uintptr_t)src, len)) {
 					ret = -EFAULT;
 					goto cleanup_fdlist;
 				}
 			} else {
-				memcpy(dst, src, len);
+				memcpy(dst, (void *)(uintptr_t)src, len);
 			}
 		}
 	}
@@ -1913,6 +1926,9 @@ wait:
 	dma_rmb();
 	/* populate all the output buffers with results */
 	err = fastrpc_put_args(ctx, kernel);
+	/* A successful map with an unusable address still owns its pages. */
+	if (err && unanswered && !ctx->retval)
+		*unanswered = true;
 	if (!err && !ctx->is_polled)
 		err = ctx->retval;
 
