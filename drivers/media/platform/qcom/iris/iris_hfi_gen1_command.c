@@ -374,18 +374,23 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 				 V4L2_TYPE_IS_OUTPUT(plane) ? "OUTPUT" : "CAPTURE",
 				 flush_type, ret, inst->flush_responses_pending);
 		} else if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
-			reinit_completion(&inst->completion);
-			iris_hfi_gen1_packet_session_cmd(inst, &pkt, HFI_CMD_SESSION_STOP);
-			ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
-			if (!ret)
-				ret = iris_wait_for_session_response(inst, false);
+			if (inst->state != IRIS_INST_ERROR) {
+				reinit_completion(&inst->completion);
+				iris_hfi_gen1_packet_session_cmd(inst, &pkt, HFI_CMD_SESSION_STOP);
+				ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
+				if (!ret)
+					ret = iris_wait_for_session_response(inst, false);
 
-			reinit_completion(&inst->completion);
-			iris_hfi_gen1_packet_session_cmd(inst, &pkt,
-							 HFI_CMD_SESSION_RELEASE_RESOURCES);
-			ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
-			if (!ret)
-				ret = iris_wait_for_session_response(inst, false);
+				if (!ret) {
+					reinit_completion(&inst->completion);
+					iris_hfi_gen1_packet_session_cmd(
+						inst, &pkt, HFI_CMD_SESSION_RELEASE_RESOURCES);
+					ret = iris_hfi_queue_cmd_write(core, &pkt,
+							       pkt.shdr.hdr.size);
+					if (!ret)
+						ret = iris_wait_for_session_response(inst, false);
+				}
+			}
 
 			iris_inst_change_sub_state(inst, IRIS_INST_SUB_LOAD_RESOURCES, 0);
 
