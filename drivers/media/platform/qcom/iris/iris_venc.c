@@ -382,10 +382,15 @@ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 		goto reset_rate;
 	}
 
-	if (is_frame_rate)
+	if (is_frame_rate) {
 		inst->frame_rate = (u32)fps;
-	else
+	} else {
 		inst->operating_rate = (u32)fps;
+		/* C2 sets the encoder rate on OUTPUT; the HFI frame-rate
+		 * property reads frame_rate, so keep both in sync.
+		 */
+		inst->frame_rate = (u32)fps;
+	}
 
 	if ((s_parm->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && vb2_is_streaming(src_q)) ||
 	    (s_parm->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && vb2_is_streaming(dst_q))) {

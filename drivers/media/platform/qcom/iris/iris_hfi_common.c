@@ -242,6 +242,9 @@ void iris_pc_schedule(struct iris_core *core)
 	if (!core->iris_platform_data->legacy_vpu5 || !power_collapse)
 		return;
 
+	if (READ_ONCE(core->state) == IRIS_CORE_DEINIT)
+		return;
+
 	if (!list_empty(&core->instances))
 		return;
 
@@ -256,12 +259,15 @@ void iris_pc_handler(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&core->lock);
+	if (READ_ONCE(core->state) == IRIS_CORE_DEINIT)
+		goto unlock;
 	if (!core->vpu_suspended && list_empty(&core->instances)) {
 		ret = iris_pc_enter(core);
 		if (ret)
 			dev_warn(core->dev,
 				 "skip VPU power collapse (%d)\n", ret);
 	}
+unlock:
 	mutex_unlock(&core->lock);
 
 	if (!core->vpu_suspended)

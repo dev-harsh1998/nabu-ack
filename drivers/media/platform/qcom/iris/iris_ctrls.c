@@ -52,6 +52,10 @@ static enum platform_inst_fw_cap_type iris_get_cap_id(u32 id)
 		return FRAME_RC_ENABLE;
 	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
 		return GOP_SIZE;
+	case V4L2_CID_MPEG_VIDEO_B_FRAMES:
+		return B_FRAMES;
+	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
+		return FORCE_KEY_FRAME;
 	case V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE:
 		return ENTROPY_MODE;
 	case V4L2_CID_MPEG_VIDEO_H264_MIN_QP:
@@ -139,6 +143,10 @@ static u32 iris_get_v4l2_id(enum platform_inst_fw_cap_type cap_id)
 		return V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE;
 	case GOP_SIZE:
 		return V4L2_CID_MPEG_VIDEO_GOP_SIZE;
+	case B_FRAMES:
+		return V4L2_CID_MPEG_VIDEO_B_FRAMES;
+	case FORCE_KEY_FRAME:
+		return V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME;
 	case ENTROPY_MODE:
 		return V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE;
 	case MIN_FRAME_QP_H264:
@@ -600,8 +608,7 @@ int iris_set_bitrate(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_
 
 	if (inst->codec == V4L2_PIX_FMT_HEVC)
 		max_bitrate = CABAC_MAX_BITRATE;
-
-	if (entropy_mode == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC)
+	else if (entropy_mode == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC)
 		max_bitrate = CABAC_MAX_BITRATE;
 	else
 		max_bitrate = CAVLC_MAX_BITRATE;
@@ -615,13 +622,43 @@ int iris_set_bitrate(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_
 				     &bitrate, sizeof(u32));
 }
 
+int iris_set_b_frames_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
+{
+	const struct iris_hfi_command_ops *hfi_ops = inst->core->hfi_ops;
+	struct hfi_max_num_b_frames bframes = {
+		.max_num_b_frames = inst->fw_caps[cap_id].value,
+	};
+
+	if (!bframes.max_num_b_frames)
+		return 0;
+
+	return hfi_ops->session_set_property(inst, HFI_PROPERTY_PARAM_VENC_MAX_NUM_B_FRAMES,
+					     HFI_HOST_FLAGS_NONE,
+					     iris_get_port_info(inst, cap_id),
+					     HFI_PAYLOAD_U32, &bframes, sizeof(bframes));
+}
+
+int iris_set_force_key_frame_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
+{
+	const struct iris_hfi_command_ops *hfi_ops = inst->core->hfi_ops;
+	struct vb2_queue *q = v4l2_m2m_get_src_vq(inst->m2m_ctx);
+
+	if (!vb2_is_streaming(q))
+		return 0;
+
+	return hfi_ops->session_set_property(inst, HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME,
+					     HFI_HOST_FLAGS_NONE,
+					     iris_get_port_info(inst, cap_id),
+					     HFI_PAYLOAD_NONE, NULL, 0);
+}
+
 int iris_set_gop_size_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
 {
 	const struct iris_hfi_command_ops *hfi_ops = inst->core->hfi_ops;
 	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
 	u32 gop_size = inst->fw_caps[cap_id].value;
 	struct hfi_intra_period period = {
-		.pframes = gop_size ? gop_size - 1 : 0,
+		.pframes = gop_size ? gop_size - 1 : (1 << 16) - 1,
 		.bframes = 0,
 	};
 

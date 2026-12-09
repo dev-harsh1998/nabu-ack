@@ -166,6 +166,7 @@
 #define HFI_PROPERTY_PARAM_VENC_MAX_NUM_B_FRAMES		0x2005020
 #define HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE			0x2006001
 #define HFI_PROPERTY_CONFIG_VENC_INTRA_PERIOD			0x2006003
+#define HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME		0x2006004
 #define HFI_PROPERTY_CONFIG_VENC_SYNC_FRAME_SEQUENCE_HEADER	0x2006008
 
 struct hfi_pkt_hdr {
@@ -485,6 +486,10 @@ struct hfi_bitrate {
 struct hfi_intra_period {
 	u32 pframes;
 	u32 bframes;
+};
+
+struct hfi_max_num_b_frames {
+	u32 max_num_b_frames;
 };
 
 #define HFI_H264_CABAC_MODEL_0			0x1

@@ -149,7 +149,7 @@ static void iris_vpu_setup_ucregion_memory_map(struct iris_core *core)
 	/* Iris hardware requires 4K queue alignment */
 	queue_table_size = iris_hfi_queue_table_size(core);
 	queue_size = ALIGN(queue_table_size +
-			  (IFACEQ_QUEUE_SIZE * IFACEQ_NUMQ), SZ_4K);
+			  (iris_hfi_queue_size(core) * IFACEQ_NUMQ), SZ_4K);
 
 	value = (u32)core->iface_q_table_daddr;
 	dev_dbg(core->dev, "HFI registers: writing UC_REGION_ADDR %#x to %#x\n",
@@ -220,6 +220,9 @@ int iris_vpu_boot_firmware(struct iris_core *core)
 	writel(ctrl_init, core->reg_base + cpu_cs_base + 0x48);
 	dev_dbg(core->dev, "HFI registers: CTRL_INIT write complete\n");
 
+	if (!iris_vpu_uses_legacy_vpu5(core))
+		writel(0x1, core->reg_base + cpu_cs_base + 0x58);
+
 	dev_dbg(core->dev, "HFI registers: polling CTRL_STATUS at %#x\n",
 		 cpu_cs_base + 0x4c);
 	while (!ctrl_status && count < max_tries) {
@@ -251,7 +254,6 @@ int iris_vpu_boot_firmware(struct iris_core *core)
 		return 0;
 	}
 
-	writel(0x1, core->reg_base + cpu_cs_base + 0x58);
 	writel(HOST2XTENSA_INTR_ENABLE,
 	       core->reg_base + CPU_CS_H2XSOFTINTEN);
 	writel(0x0, core->reg_base + CPU_CS_X2RPMH);

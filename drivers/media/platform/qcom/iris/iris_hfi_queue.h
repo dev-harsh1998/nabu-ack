@@ -10,12 +10,12 @@ struct iris_core;
 
 /*
  * The SM8150 VPU5 HFI Gen1 firmware uses the legacy Venus queue ABI:
- * 50 buffers per session.  Using the newer Iris value of 64 expands the
- * advertised UC region from 3 MiB to 4 MiB, beyond the memory actually
- * allocated for the three queues, and can lock up the multimedia
- * interconnect as soon as the firmware CPU starts touching the queues.
+ * 50 buffers per session.  The newer Iris platforms keep 64.  The queue
+ * size is selected at runtime so the legacy 3 MiB UC region is not expanded
+ * to the newer 4 MiB layout.
  */
-#define IFACEQ_MAX_BUF_COUNT		50
+#define IFACEQ_MAX_BUF_COUNT		64
+#define IFACEQ_LEGACY_MAX_BUF_COUNT	50
 /*
  * Max session supported are 16.
  * this value is used to calcualte the size of
@@ -34,6 +34,8 @@ struct iris_core;
 
 #define IFACEQ_QUEUE_SIZE		(IFACEQ_MAX_PKT_SIZE * \
 					 IFACEQ_MAX_BUF_COUNT * IFACE_MAX_PARALLEL_SESSIONS)
+#define IFACEQ_LEGACY_QUEUE_SIZE	(IFACEQ_MAX_PKT_SIZE * \
+					 IFACEQ_LEGACY_MAX_BUF_COUNT * IFACE_MAX_PARALLEL_SESSIONS)
 
 /*
  * Memory layout of the shared queues:
@@ -187,8 +189,10 @@ struct iris_iface_q_info {
 	struct iris_hfi_queue_header *qhdr;
 	dma_addr_t	device_addr;
 	void		*kernel_vaddr;
+	u32		queue_size;
 };
 
+u32 iris_hfi_queue_size(struct iris_core *core);
 u32 iris_hfi_queue_table_size(struct iris_core *core);
 int iris_hfi_queues_init(struct iris_core *core);
 void iris_hfi_queues_deinit(struct iris_core *core);

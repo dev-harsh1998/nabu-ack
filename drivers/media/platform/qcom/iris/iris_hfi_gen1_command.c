@@ -468,7 +468,8 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 		uncom_ip_pkt.time_stamp_hi = upper_32_bits(buf->timestamp);
 		uncom_ip_pkt.time_stamp_lo = lower_32_bits(buf->timestamp);
 		uncom_ip_pkt.view_id = 0;
-		uncom_ip_pkt.flags = buf->flags;
+		/* Do not leak C2/V4L2 buffer flags into HFI firmware flags. */
+		uncom_ip_pkt.flags = 0;
 		uncom_ip_pkt.mark_target = 0;
 		uncom_ip_pkt.mark_data = 0;
 		uncom_ip_pkt.offset = buf->data_offset;
@@ -819,6 +820,16 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		packet->shdr.hdr.size += sizeof(u32) + sizeof(*period);
 		break;
 	}
+	case HFI_PROPERTY_PARAM_VENC_MAX_NUM_B_FRAMES: {
+		struct hfi_max_num_b_frames *in = pdata, *bframes = prop_data;
+
+		bframes->max_num_b_frames = in->max_num_b_frames;
+		packet->shdr.hdr.size += sizeof(u32) + sizeof(*bframes);
+		break;
+	}
+	case HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME:
+		packet->shdr.hdr.size += sizeof(u32);
+		break;
 	case HFI_PROPERTY_PARAM_VENC_RATE_CONTROL: {
 		u32 *in = pdata;
 

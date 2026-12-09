@@ -19,12 +19,20 @@ u32 iris_hfi_queue_table_size(struct iris_core *core)
 	return sizeof(struct iris_hfi_queue_table_header);
 }
 
+u32 iris_hfi_queue_size(struct iris_core *core)
+{
+	if (core->iris_platform_data->legacy_vpu5)
+		return IFACEQ_LEGACY_QUEUE_SIZE;
+
+	return IFACEQ_QUEUE_SIZE;
+}
+
 static u32 iris_hfi_queue_alloc_size(struct iris_core *core)
 {
 	u32 queue_size;
 
 	queue_size = ALIGN(iris_hfi_queue_table_size(core) +
-			   (IFACEQ_QUEUE_SIZE * IFACEQ_NUMQ), SZ_4K);
+			   (iris_hfi_queue_size(core) * IFACEQ_NUMQ), SZ_4K);
 
 	/*
 	 * VPU5 firmware is given a 1 MiB-aligned UC region size.  Unlike the
@@ -42,6 +50,7 @@ static u32 iris_hfi_queue_alloc_size(struct iris_core *core)
 static int iris_hfi_queue_write(struct iris_iface_q_info *qinfo, void *packet, u32 packet_size)
 {
 	struct iris_hfi_queue_header *queue = qinfo->qhdr;
+	u32 queue_size = qinfo->queue_size;
 	u32 write_idx = queue->write_idx * sizeof(u32);
 	u32 read_idx = queue->read_idx * sizeof(u32);
 	u32 empty_space, new_write_idx, residue;
@@ -50,7 +59,7 @@ static int iris_hfi_queue_write(struct iris_iface_q_info *qinfo, void *packet, u
 	if (write_idx < read_idx)
 		empty_space = read_idx - write_idx;
 	else
-		empty_space = IFACEQ_QUEUE_SIZE - (write_idx -  read_idx);
+		empty_space = queue_size - (write_idx -  read_idx);
 	if (empty_space < packet_size)
 		return -ENOSPC;
 
@@ -61,13 +70,13 @@ static int iris_hfi_queue_write(struct iris_iface_q_info *qinfo, void *packet, u
 
 	if (write_ptr < (u32 *)qinfo->kernel_vaddr ||
 	    write_ptr > (u32 *)(qinfo->kernel_vaddr +
-	    IFACEQ_QUEUE_SIZE))
+	    queue_size))
 		return -EINVAL;
 
-	if (new_write_idx < IFACEQ_QUEUE_SIZE) {
+	if (new_write_idx < queue_size) {
 		memcpy(write_ptr, packet, packet_size);
 	} else {
-		residue = new_write_idx - IFACEQ_QUEUE_SIZE;
+		residue = new_write_idx - queue_size;
 		memcpy(write_ptr, packet, (packet_size - residue));
 		memcpy(qinfo->kernel_vaddr,
 		       packet + (packet_size - residue), residue);
@@ -87,6 +96,7 @@ static int iris_hfi_queue_write(struct iris_iface_q_info *qinfo, void *packet, u
 static int iris_hfi_queue_read(struct iris_iface_q_info *qinfo, void *packet)
 {
 	struct iris_hfi_queue_header *queue = qinfo->qhdr;
+	u32 queue_size = qinfo->queue_size;
 	u32 write_idx = queue->write_idx * sizeof(u32);
 	u32 read_idx = queue->read_idx * sizeof(u32);
 	u32 packet_size, receive_request = 0;
@@ -107,7 +117,7 @@ static int iris_hfi_queue_read(struct iris_iface_q_info *qinfo, void *packet)
 	read_ptr = qinfo->kernel_vaddr + read_idx;
 	if (read_ptr < (u32 *)qinfo->kernel_vaddr ||
 	    read_ptr > (u32 *)(qinfo->kernel_vaddr +
-	    IFACEQ_QUEUE_SIZE - sizeof(*read_ptr)))
+	    queue_size - sizeof(*read_ptr)))
 		return -ENODATA;
 
 	packet_size = *read_ptr;
@@ -116,10 +126,10 @@ static int iris_hfi_queue_read(struct iris_iface_q_info *qinfo, void *packet)
 
 	new_read_idx = read_idx + packet_size;
 	if (packet_size <= IFACEQ_CORE_PKT_SIZE) {
-		if (new_read_idx < IFACEQ_QUEUE_SIZE) {
+		if (new_read_idx < queue_size) {
 			memcpy(packet, read_ptr, packet_size);
 		} else {
-			residue = new_read_idx - IFACEQ_QUEUE_SIZE;
+			residue = new_read_idx - queue_size;
 			memcpy(packet, read_ptr, (packet_size - residue));
 			memcpy((packet + (packet_size - residue)),
 			       qinfo->kernel_vaddr, residue);
@@ -245,7 +255,7 @@ static void iris_hfi_queue_set_header(struct iris_core *core, u32 queue_id,
 	iface_q->qhdr->start_addr = iface_q->device_addr;
 	iface_q->qhdr->header_type = IFACEQ_DFLT_QHDR;
 	iface_q->qhdr->queue_type = queue_id;
-	iface_q->qhdr->q_size = IFACEQ_QUEUE_SIZE / sizeof(u32);
+	iface_q->qhdr->q_size = iface_q->queue_size / sizeof(u32);
 	iface_q->qhdr->pkt_size = 0; /* variable packet size */
 	iface_q->qhdr->rx_wm = 0x1;
 	iface_q->qhdr->tx_wm = 0x1;
@@ -270,9 +280,10 @@ iris_hfi_queue_init(struct iris_core *core, u32 queue_id, struct iris_iface_q_in
 	struct iris_hfi_queue_table_header *q_tbl_hdr = core->iface_q_table_vaddr;
 	struct iris_hfi_legacy_queue_table_header *legacy_tbl_hdr =
 		core->iface_q_table_vaddr;
-	u32 offset = iris_hfi_queue_table_size(core) +
-		     (queue_id * IFACEQ_QUEUE_SIZE);
+	u32 queue_size = iris_hfi_queue_size(core);
+	u32 offset = iris_hfi_queue_table_size(core) + (queue_id * queue_size);
 
+	iface_q->queue_size = queue_size;
 	iface_q->device_addr = core->iface_q_table_daddr + offset;
 	iface_q->kernel_vaddr =
 			(void *)((char *)core->iface_q_table_vaddr + offset);
@@ -289,6 +300,7 @@ static void iris_hfi_queue_deinit(struct iris_iface_q_info *iface_q)
 	iface_q->qhdr = NULL;
 	iface_q->kernel_vaddr = NULL;
 	iface_q->device_addr = 0;
+	iface_q->queue_size = 0;
 }
 
 int iris_hfi_queues_init(struct iris_core *core)
@@ -301,7 +313,7 @@ int iris_hfi_queues_init(struct iris_core *core)
 
 	/* Iris hardware requires 4K queue alignment */
 	queue_used = ALIGN(iris_hfi_queue_table_size(core) +
-			   (IFACEQ_QUEUE_SIZE * IFACEQ_NUMQ), SZ_4K);
+			   (iris_hfi_queue_size(core) * IFACEQ_NUMQ), SZ_4K);
 	queue_size = iris_hfi_queue_alloc_size(core);
 	dev_dbg(core->dev,
 		 "HFI queues: allocating %u-byte queue region (%u bytes used)\n",
