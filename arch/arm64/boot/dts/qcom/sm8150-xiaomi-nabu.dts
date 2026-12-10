@@ -1463,14 +1463,16 @@
 #include "sm8150-xiaomi-nabu-power.dtsi"
 #include "sm8150-xiaomi-nabu-iris.dtsi"
 
+/*
+ * UFS ICE is the inline crypto engine used by fscrypt for hardware-backed
+ * FBE. Keep the base SoC qcom,ice link so ufs-qcom can initialize the
+ * blk-crypto profile. QCE (&crypto) is a separate accelerator, not part of
+ * the FBE path, and remains disabled until its driver is enabled separately.
+ */
 &crypto {
 	status = "disabled";
 };
 
-&ufs_mem_hc {
-	/delete-property/ qcom,ice;
-};
-
 &ice {
-	status = "disabled";
+	status = "okay";
 };
