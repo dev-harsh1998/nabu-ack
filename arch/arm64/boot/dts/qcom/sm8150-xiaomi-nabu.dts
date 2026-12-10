@@ -1466,11 +1466,11 @@
 /*
  * UFS ICE is the inline crypto engine used by fscrypt for hardware-backed
  * FBE. Keep the base SoC qcom,ice link so ufs-qcom can initialize the
- * blk-crypto profile. QCE (&crypto) is a separate accelerator, not part of
- * the FBE path, and remains disabled until its driver is enabled separately.
+ * blk-crypto profile. QCE (&crypto) is a separate accelerator and is
+ * enabled independently for kernel crypto offload.
  */
 &crypto {
-	status = "disabled";
+	status = "okay";
 };
 
 &ice {
