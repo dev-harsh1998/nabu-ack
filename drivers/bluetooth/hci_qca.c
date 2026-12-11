@@ -2247,7 +2247,16 @@ static void qca_power_shutdown(struct hci_uart *hu)
 	case QCA_WCN3998:
 		host_set_baudrate(hu, 2400);
 		qca_send_power_pulse(hu, false);
-		qca_regulator_disable(qcadev);
+		/*
+		 * nabu: keep the WCN399x rails enabled after the power-off
+		 * pulse.  Disabling them makes the next HCI open take the
+		 * cold close/reopen plus regulator-enable path, where the
+		 * QCA power-on pulse does not wake the controller (the
+		 * second open times out on QCA_READ_VERSION).  The pulse
+		 * above already puts the controller in its low-power state;
+		 * the rails stay on and the next open's power-on pulse wakes
+		 * it using the same path as the working first open.
+		 */
 		break;
 
 	case QCA_WCN6750:
@@ -2554,12 +2563,24 @@ static void qca_serdev_remove(struct serdev_device *serdev)
 	case QCA_WCN3990:
 	case QCA_WCN3991:
 	case QCA_WCN3998:
+		if (power->vregs_on) {
+			qca_power_shutdown(&qcadev->serdev_hu);
+			/*
+			 * qca_power_shutdown() keeps the WCN399x rails on
+			 * for the HCI close path.  A driver remove must
+			 * still release them.
+			 */
+			qca_regulator_disable(qcadev);
+		}
+		break;
+
 	case QCA_WCN6750:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
 		if (power->vregs_on)
 			qca_power_shutdown(&qcadev->serdev_hu);
 		break;
+
 	default:
 		break;
 	}
