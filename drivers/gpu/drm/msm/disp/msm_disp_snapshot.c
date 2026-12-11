@@ -91,6 +91,9 @@ void msm_disp_snapshot_state(struct drm_device *drm_dev)
 	priv = drm_dev->dev_private;
 	kms = priv->kms;
 
+	if (!kms || kms->suspended)
+		return;
+
 	kthread_queue_work(kms->dump_worker, &kms->dump_work);
 }
 
@@ -98,6 +101,7 @@ int msm_disp_snapshot_init(struct drm_device *drm_dev)
 {
 	struct msm_drm_private *priv;
 	struct msm_kms *kms;
+	int ret;
 
 	if (!drm_dev) {
 		DRM_ERROR("invalid params\n");
@@ -110,8 +114,13 @@ int msm_disp_snapshot_init(struct drm_device *drm_dev)
 	mutex_init(&kms->dump_mutex);
 
 	kms->dump_worker = kthread_run_worker(0, "%s", "disp_snapshot");
-	if (IS_ERR(kms->dump_worker))
+	if (IS_ERR(kms->dump_worker)) {
+		ret = PTR_ERR(kms->dump_worker);
+		kms->dump_worker = NULL;
 		DRM_ERROR("failed to create disp state task\n");
+		mutex_destroy(&kms->dump_mutex);
+		return ret;
+	}
 
 	kthread_init_work(&kms->dump_work, _msm_disp_snapshot_work);
 
@@ -131,8 +140,8 @@ void msm_disp_snapshot_destroy(struct drm_device *drm_dev)
 	priv = drm_dev->dev_private;
 	kms = priv->kms;
 
-	if (kms->dump_worker)
+	if (kms->dump_worker) {
 		kthread_destroy_worker(kms->dump_worker);
-
-	mutex_destroy(&kms->dump_mutex);
+		mutex_destroy(&kms->dump_mutex);
+	}
 }

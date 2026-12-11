@@ -152,6 +152,9 @@ struct msm_kms {
 	/* rate limit the snapshot capture to once per attach */
 	atomic_t fault_snapshot_capture;
 
+	/* system suspend in progress: do not capture display snapshots */
+	bool suspended;
+
 	/* mapper-id used to request GEM buffer mapped for scanout: */
 	struct drm_gpuvm *vm;
 
