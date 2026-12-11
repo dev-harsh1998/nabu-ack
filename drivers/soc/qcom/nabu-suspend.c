@@ -40,6 +40,7 @@
 
 #define NABU_SETTLE_MS	2000	/* longer than this: a real wakeup */
 #define NABU_WINDOW_MS	1500	/* only retry inside this window */
+#define NABU_FASTRPC_QUIESCE_MS	2000	/* FastRPC/glink settle window */
 
 /* PDC pin the SPMI arbiter summary (and so every PMIC interrupt) arrives on */
 #define NABU_PDC_SPMI_PIN	1
@@ -176,23 +177,53 @@ static void nabu_signal_hexagonrpcd(int sig)
 	pr_info("nabu: sent signal %d to %u hexagonrpcd task(s)\n", sig, n);
 }
 
+static bool nabu_fastrpc_signaled;
+
 /* phase marker, written from the PM notifier (healthy SPMI bus) */
 static int nabu_pm_notify(struct notifier_block *nb, unsigned long action,
 			  void *data)
 {
 	if (action == PM_SUSPEND_PREPARE) {
+		unsigned int i;
+
 		nabu_suspend_mark(0x08);
 
-		nabu_signal_hexagonrpcd(SIGUSR1);
 		/*
-		 * The daemon closes its FastRPC fd in the signal handler.
-		 * Give the SLPI/ADSP glink teardown time to settle before
-		 * the freezer; stopping the session at the last moment
-		 * leaves an in-flight glink SSR that blocks the suspend.
+		 * A userspace wakelock acquired before the notifier runs has
+		 * already aborted this suspend.  Do not signal the daemon or
+		 * let the freezer race it; tell the PM core to abort now and
+		 * let system_suspend's normal retry path deal with it.
 		 */
-		msleep(2500);
+		if (pm_wakeup_pending()) {
+			pr_info_ratelimited("nabu: suspend abort: pending wakeup\n");
+			return NOTIFY_BAD;
+		}
+
+		nabu_signal_hexagonrpcd(SIGUSR1);
+		nabu_fastrpc_signaled = true;
+
+		/*
+		 * The daemon closes its FastRPC fd from the signal handler.
+		 * Give the SLPI/ADSP glink teardown time to settle, but do
+		 * not let the sleep turn into a freezer abort: a userspace
+		 * wakelock can appear in this window, and the kernel would
+		 * then abort at the freeze step after the daemon has already
+		 * been quiesced.  Check every 10 ms and abort cleanly.
+		 */
+		for (i = 0; i < NABU_FASTRPC_QUIESCE_MS / 10; i++) {
+			usleep_range(10000, 11000);
+			if (pm_wakeup_pending()) {
+				pr_info_ratelimited("nabu: suspend abort: FastRPC quiesce wakeup\n");
+				nabu_signal_hexagonrpcd(SIGUSR2);
+				nabu_fastrpc_signaled = false;
+				return NOTIFY_BAD;
+			}
+		}
 	} else if (action == PM_POST_SUSPEND) {
-		nabu_signal_hexagonrpcd(SIGUSR2);
+		if (nabu_fastrpc_signaled) {
+			nabu_signal_hexagonrpcd(SIGUSR2);
+			nabu_fastrpc_signaled = false;
+		}
 	}
 
 	return NOTIFY_DONE;
