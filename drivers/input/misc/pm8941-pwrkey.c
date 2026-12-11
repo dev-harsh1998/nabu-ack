@@ -454,15 +454,15 @@ static int pm8941_pwrkey_resume(struct device *dev)
 	 * by the time resume_device_irqs() runs, so neither the IRQ handler
 	 * nor PON_RT_STS sees it.  The compositor then never gets the
 	 * activity event that unblanks the panel and keeps the backlight off
-	 * (measured: only plugging the charger lit it).  A platform mem entry
-	 * can only end on a wakeup, so report KEY_WAKEUP once for every such
-	 * resume: the compositor treats any key as activity and shows the
-	 * lock screen, while logind and gsd only act on KEY_POWER and
-	 * therefore cannot re-suspend the tablet because of it.
+	 * (measured: only plugging the charger lit it).  For a platform mem
+	 * entry, report KEY_WAKEUP only when the pwrkey IRQ itself caused the
+	 * resume; an RTC alarm, Wi-Fi, USB or hall wake must not unblank the
+	 * panel.  logind and gsd only act on KEY_POWER and therefore cannot
+	 * re-suspend the tablet because of it.
 	 */
 	if (pwrkey->mem_suspend) {
 		pwrkey->mem_suspend = false;
-		report_wake = true;
+		report_wake = report_wake || (pm_wakeup_irq() == pwrkey->irq);
 	}
 
 	if (!report_wake && !regmap_read(pwrkey->regmap,
