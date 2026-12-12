@@ -398,6 +398,12 @@ static int pm8xxx_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
 	if (rc)
 		return rc;
 
+	/* Drop a status bit left latched by a previous alarm. */
+	rc = regmap_write_bits(rtc_dd->regmap, regs->alarm_ctrl2,
+			       PM8xxx_RTC_ALARM_CLEAR, PM8xxx_RTC_ALARM_CLEAR);
+	if (rc)
+		return rc;
+
 	rc = regmap_bulk_write(rtc_dd->regmap, regs->alarm_rw, value,
 			       sizeof(value));
 	if (rc)
@@ -462,10 +468,19 @@ static int pm8xxx_rtc_alarm_irq_enable(struct device *dev, unsigned int enable)
 	if (rc)
 		return rc;
 
-	/* Clear alarm register */
+	/*
+	 * Clear the alarm time and any latched alarm status when the alarm is
+	 * disabled.  PM8xxx_RTC_ALARM_CLEAR is write-1-to-clear.
+	 */
 	if (!enable) {
 		rc = regmap_bulk_write(rtc_dd->regmap, regs->alarm_rw, value,
 				       sizeof(value));
+		if (rc)
+			return rc;
+
+		rc = regmap_write_bits(rtc_dd->regmap, regs->alarm_ctrl2,
+				       PM8xxx_RTC_ALARM_CLEAR,
+				       PM8xxx_RTC_ALARM_CLEAR);
 		if (rc)
 			return rc;
 	}
@@ -495,9 +510,14 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 	if (rc)
 		return IRQ_NONE;
 
-	/* Clear alarm status */
-	rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl2,
-				PM8xxx_RTC_ALARM_CLEAR, 0);
+	/*
+	 * Clear the alarm status.  PM8xxx_RTC_ALARM_CLEAR is write-1-to-clear;
+	 * writing zero leaves the latched status asserted, so the next suspend
+	 * would take an immediate RTC alarm wake interrupt.
+	 */
+	rc = regmap_write_bits(rtc_dd->regmap, regs->alarm_ctrl2,
+			       PM8xxx_RTC_ALARM_CLEAR,
+			       PM8xxx_RTC_ALARM_CLEAR);
 	if (rc)
 		return IRQ_NONE;
 
@@ -641,6 +661,18 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	rtc_dd->rtc->range_max = U32_MAX;
 
 	if (rtc_dd->alarm_irq) {
+		/*
+		 * A bootloader or a previous boot can leave the PMIC alarm
+		 * enabled with a status bit latched.  Clear both before the
+		 * alarm IRQ is registered as a wakeup source, otherwise the
+		 * first suspend wakes immediately.
+		 */
+		regmap_update_bits(rtc_dd->regmap, rtc_dd->regs->alarm_ctrl,
+				   rtc_dd->regs->alarm_en, 0);
+		regmap_write_bits(rtc_dd->regmap, rtc_dd->regs->alarm_ctrl2,
+				  PM8xxx_RTC_ALARM_CLEAR,
+				  PM8xxx_RTC_ALARM_CLEAR);
+
 		rc = devm_request_any_context_irq(&pdev->dev, rtc_dd->alarm_irq,
 						  pm8xxx_alarm_trigger,
 						  IRQF_TRIGGER_RISING,
