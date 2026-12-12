@@ -5,6 +5,7 @@
 
 #include <media/v4l2-mem2mem.h>
 
+#include "iris_buffer.h"
 #include "iris_common.h"
 #include "iris_instance.h"
 
@@ -48,6 +49,14 @@ static bool iris_allow_inst_state_change(struct iris_inst *inst,
 int iris_inst_change_state(struct iris_inst *inst,
 			   enum iris_inst_state request_state)
 {
+	/*
+	 * A dead instance must fail QBUF/DQBUF.  Otherwise userspace sees
+	 * successful QBUF calls while the driver silently completes the
+	 * buffers with ERROR and can spin on the dead session forever.
+	 */
+	if (request_state == IRIS_INST_ERROR)
+		iris_vb2_queue_error(inst);
+
 	if (inst->state == IRIS_INST_ERROR)
 		return 0;
 

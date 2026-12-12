@@ -444,8 +444,16 @@ int iris_close(struct file *filp)
 	struct iris_core *core = inst->core;
 
 	mutex_lock(&inst->lock);
+	WRITE_ONCE(inst->m2m_ctx_released, true);
 	iris_surface_fence_signal_all(inst);
 	mutex_unlock(&inst->lock);
+
+	/*
+	 * Wait for any in-flight sys-error walk on core->instances to finish
+	 * before v4l2_m2m_ctx_release() frees the m2m queues.
+	 */
+	mutex_lock(&core->lock);
+	mutex_unlock(&core->lock);
 
 	v4l2_ctrl_handler_free(&inst->ctrl_handler);
 	v4l2_m2m_ctx_release(inst->m2m_ctx);

@@ -438,7 +438,6 @@ iris_hfi_gen1_event_session_error(struct iris_inst *inst, struct hfi_msg_event_n
 			"session error for command: %x, event id:%x, session id:%x\n",
 			pkt->event_data2, pkt->event_data1,
 			pkt->shdr.session_id);
-		iris_vb2_queue_error(inst);
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		iris_request_core_recovery(inst);
 		break;
@@ -563,7 +562,6 @@ static void iris_hfi_gen1_session_etb_done(struct iris_inst *inst, void *packet)
 			&inst->codec, pkt->input_tag, pkt->shdr.error_type,
 			inst->fmt_src->fmt.pix_mp.width, inst->fmt_src->fmt.pix_mp.height);
 		buf->flags = V4L2_BUF_FLAG_ERROR;
-		iris_vb2_queue_error(inst);
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		iris_request_core_recovery(inst);
 	}
