@@ -93,6 +93,7 @@ static u32 pdc_reg_read(int reg, u32 i)
  * write here instead.
  */
 static u32 nabu_pdc_enabled[NABU_PDC_ENABLE_REGS];
+static bool nabu_pdc_bank_touched[NABU_PDC_ENABLE_REGS];
 static u32 nabu_pdc_cfg[NABU_PDC_MAX_PIN];
 static bool nabu_pdc_cfg_set[NABU_PDC_MAX_PIN];
 static bool nabu_pdc_saved;
@@ -111,13 +112,20 @@ void nabu_pdc_restore(void)
 
 	for (i = 0; i < NABU_PDC_MAX_PIN; i++) {
 		u32 cfg;
+		int j;
 
 		if (!nabu_pdc_cfg_set[i])
 			continue;
 
 		pdc_reg_write(IRQ_i_CFG, i, nabu_pdc_cfg[i]);
-		cfg = pdc_reg_read(IRQ_i_CFG, i);
-		if (cfg != nabu_pdc_cfg[i])
+		cfg = 0;
+		for (j = 0; j < 200; j++) {
+			cfg = pdc_reg_read(IRQ_i_CFG, i);
+			if (cfg == nabu_pdc_cfg[i])
+				break;
+			udelay(5);
+		}
+		if (j == 200)
 			pr_warn("nabu: PDC pin %d config did not stick\n", i);
 	}
 
@@ -125,10 +133,11 @@ void nabu_pdc_restore(void)
 		/*
 		 * nabu: the enable banks also contain bits the firmware set
 		 * for wake sources this driver never touched, so only restore
-		 * them on HW where the per-pin enable really lives there.
-		 * From 3.2 on the enable bit is part of IRQ_i_CFG above.
+		 * banks this driver actually wrote.  From 3.2 on the per-pin
+		 * enable bit is part of IRQ_i_CFG above.
 		 */
-		if (pdc_version < PDC_VERSION_3_2)
+		if (pdc_version < PDC_VERSION_3_2 &&
+		    nabu_pdc_bank_touched[i])
 			pdc_reg_write(IRQ_ENABLE_BANK, i, nabu_pdc_enabled[i]);
 	}
 }
@@ -213,8 +222,10 @@ static void __pdc_enable_intr(int pin_out, bool on)
 			pdc_reg_write(IRQ_ENABLE_BANK, index, enable);
 
 		/* nabu: mirror for the suspend restore */
-		if (index < NABU_PDC_ENABLE_REGS)
+		if (index < NABU_PDC_ENABLE_REGS) {
 			nabu_pdc_enabled[index] = enable;
+			nabu_pdc_bank_touched[index] = true;
+		}
 	} else {
 		enable = pdc_reg_read(IRQ_i_CFG, pin_out);
 		__assign_bit(IRQ_i_CFG_IRQ_ENABLE, &enable, on);

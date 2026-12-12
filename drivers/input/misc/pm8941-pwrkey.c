@@ -477,12 +477,18 @@ static int pm8941_pwrkey_resume(struct device *dev)
 	}
 
 
+	/*
+	 * Clear this unconditionally: a PM_SUSPEND_MEM abort can return here
+	 * before syscore_resume() runs nabu_pwrkey_allow_wake(), and leaving
+	 * the flag set would make the next key press get swallowed.
+	 */
+	pwrkey->suspended = false;
+
 	if (pwrkey->suspend_mask_ms) {
 		timer_delete_sync(&pwrkey->unmask_timer);
 		if (pwrkey->irq_masked)
 			pm8941_pwrkey_mask(pwrkey, false);
 
-		pwrkey->suspended = false;
 		pwrkey->swallow_release = pwrkey->last_status;
 		pwrkey->drop_until = ktime_add_ms(ktime_get(), 500);
 	}

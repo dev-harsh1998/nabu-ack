@@ -957,6 +957,34 @@ static int rpmh_rsc_pd_attach(struct rsc_drv *drv, struct device *dev)
 	return ret;
 }
 
+/*
+ * nabu: platform mem suspend runs on CPU0 after dpm_suspend_noirq() has
+ * already suspended apps_rsc, while CPU_PD0 keeps cluster_pd->sd_count
+ * non-zero.  dev_pm_genpd_suspend() therefore only double-increments
+ * suspended_count and never fires GENPD_NOTIFY_PRE_OFF.  Flush the sleep/wake
+ * TCS directly instead.
+ */
+int rpmh_rsc_suspend_flush(struct device *dev)
+{
+	struct rsc_drv *drv = dev_get_drvdata(dev);
+	u32 solver;
+
+	if (!drv)
+		return -ENODEV;
+
+	solver = readl_relaxed(drv->base + drv->regs[DRV_SOLVER_CONFIG]);
+	solver = (solver >> DRV_HW_SOLVER_SHIFT) & DRV_HW_SOLVER_MASK;
+	pr_info_once("nabu: apps_rsc HW solver=%u\n", solver);
+	if (solver)
+		return 0;
+
+	if (rpmh_rsc_ctrlr_is_busy(drv))
+		return -EBUSY;
+
+	return rpmh_flush(&drv->client);
+}
+EXPORT_SYMBOL_GPL(rpmh_rsc_suspend_flush);
+
 static int rpmh_probe_tcs_config(struct platform_device *pdev, struct rsc_drv *drv)
 {
 	struct tcs_type_config {

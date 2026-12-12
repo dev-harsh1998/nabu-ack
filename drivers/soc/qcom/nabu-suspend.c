@@ -32,13 +32,14 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
-#include <linux/pm_domain.h>
 #include <linux/psci.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/signal.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
 #include <clocksource/arm_arch_timer.h>
+
+#include "rpmh-internal.h"
 
 #define NABU_PSCI_SUSPEND_STATE	0x4100c244
 
@@ -96,23 +97,25 @@ static int nabu_suspend_enter(suspend_state_t state)
 	}
 
 	/*
-	 * apps_rsc is attached to cluster_pd.  rpmh-rsc registered its genpd
-	 * notifier because power-domains is present, so the CPU_PM notifier
-	 * alone will not flush the sleep/wake TCS.  Suspending the RSC device's
-	 * cluster_pd invokes GENPD_NOTIFY_PRE_OFF -> rpmh_rsc_pd_callback ->
-	 * rpmh_flush() before PSCI powers the cluster down.
+	 * apps_rsc is attached to cluster_pd, but CPU0 keeps its child CPU_PD0
+	 * active and dpm_suspend_noirq() already suspended apps_rsc.  The
+	 * genpd path can neither power cluster_pd off nor run its PRE_OFF
+	 * notifier here, so flush the sleep/wake TCS directly.
 	 */
-	if (nabu_rsc_pdev)
-		dev_pm_genpd_suspend(&nabu_rsc_pdev->dev);
+	ret = rpmh_rsc_suspend_flush(&nabu_rsc_pdev->dev);
+	if (ret) {
+		pr_warn_ratelimited("nabu: RPMh flush failed (%d), aborting AOSS\n",
+				    ret);
+		cpu_cluster_pm_exit();
+		cpu_pm_exit();
+		return ret;
+	}
 
 	t = arch_timer_read_counter();
 	ret = psci_cpu_suspend_enter(NABU_PSCI_SUSPEND_STATE);
 	nabu_last_aoss_ms = (arch_timer_read_counter() - t) * 1000 /
 			    arch_timer_get_rate();
 	nabu_last_psci_ret = ret;
-
-	if (nabu_rsc_pdev)
-		dev_pm_genpd_resume(&nabu_rsc_pdev->dev);
 
 	cpu_cluster_pm_exit();
 	cpu_pm_exit();
