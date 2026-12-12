@@ -398,14 +398,18 @@ static int pm8xxx_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
 	if (rc)
 		return rc;
 
-	/* Drop a status bit left latched by a previous alarm. */
-	rc = regmap_write_bits(rtc_dd->regmap, regs->alarm_ctrl2,
-			       PM8xxx_RTC_ALARM_CLEAR, PM8xxx_RTC_ALARM_CLEAR);
+	rc = regmap_bulk_write(rtc_dd->regmap, regs->alarm_rw, value,
+			       sizeof(value));
 	if (rc)
 		return rc;
 
-	rc = regmap_bulk_write(rtc_dd->regmap, regs->alarm_rw, value,
-			       sizeof(value));
+	/*
+	 * Drop a status bit left latched by a previous alarm.  Do this after
+	 * the new (future) alarm time is written: clearing while the old past
+	 * time is still in alarm_rw lets the PMIC re-latch immediately.
+	 */
+	rc = regmap_write_bits(rtc_dd->regmap, regs->alarm_ctrl2,
+			       PM8xxx_RTC_ALARM_CLEAR, PM8xxx_RTC_ALARM_CLEAR);
 	if (rc)
 		return rc;
 
@@ -454,7 +458,12 @@ static int pm8xxx_rtc_alarm_irq_enable(struct device *dev, unsigned int enable)
 {
 	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
-	u8 value[NUM_8_BIT_RTC_REGS] = {0};
+	/*
+	 * Never zero the alarm time when disabling: a zero/raw-zero alarm is a
+	 * time in the past, and this PMIC keeps asserting the alarm wake from
+	 * it.  Park the alarm far in the future instead.
+	 */
+	u8 value[NUM_8_BIT_RTC_REGS] = {0xff, 0xff, 0xff, 0xff};
 	unsigned int val;
 	int rc;
 
@@ -500,6 +509,7 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 {
 	struct pm8xxx_rtc *rtc_dd = dev_id;
 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
+	u8 value[NUM_8_BIT_RTC_REGS] = {0xff, 0xff, 0xff, 0xff};
 	int rc;
 
 	rtc_update_irq(rtc_dd->rtc, 1, RTC_IRQF | RTC_AF);
@@ -507,6 +517,12 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 	/* Disable alarm */
 	rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl,
 				regs->alarm_en, 0);
+	if (rc)
+		return IRQ_NONE;
+
+	/* Park the fired alarm time in the future before clearing status. */
+	rc = regmap_bulk_write(rtc_dd->regmap, regs->alarm_rw, value,
+			       sizeof(value));
 	if (rc)
 		return IRQ_NONE;
 
@@ -661,12 +677,17 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	rtc_dd->rtc->range_max = U32_MAX;
 
 	if (rtc_dd->alarm_irq) {
+		u8 value[NUM_8_BIT_RTC_REGS] = {0xff, 0xff, 0xff, 0xff};
+
 		/*
 		 * A bootloader or a previous boot can leave the PMIC alarm
-		 * enabled with a status bit latched.  Clear both before the
-		 * alarm IRQ is registered as a wakeup source, otherwise the
-		 * first suspend wakes immediately.
+		 * enabled with a past alarm time and a status bit latched.
+		 * Park the time in the future and clear both before the alarm
+		 * IRQ is registered as a wakeup source, otherwise the first
+		 * suspend wakes immediately.
 		 */
+		regmap_bulk_write(rtc_dd->regmap, rtc_dd->regs->alarm_rw,
+				  value, sizeof(value));
 		regmap_update_bits(rtc_dd->regmap, rtc_dd->regs->alarm_ctrl,
 				   rtc_dd->regs->alarm_en, 0);
 		regmap_write_bits(rtc_dd->regmap, rtc_dd->regs->alarm_ctrl2,
