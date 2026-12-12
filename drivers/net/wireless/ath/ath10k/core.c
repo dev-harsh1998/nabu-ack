@@ -57,7 +57,7 @@ module_param_named(frame_mode, ath10k_frame_mode, uint, 0644);
 module_param_named(coredump_mask, ath10k_coredump_mask, ulong, 0444);
 
 char *ath10k_macaddr_param;
-module_param_named(macaddr, ath10k_macaddr_param, charp, 0444);
+module_param_named(macaddr, ath10k_macaddr_param, charp, 0644);
 MODULE_PARM_DESC(macaddr, "MAC address override, xx:xx:xx:xx:xx:xx");
 
 MODULE_PARM_DESC(debug_mask, "Debugging mask");
