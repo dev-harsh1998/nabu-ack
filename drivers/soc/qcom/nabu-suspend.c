@@ -25,7 +25,6 @@
  */
 #include <linux/delay.h>
 #include <linux/init.h>
-#include <linux/irqflags.h>
 #include <linux/kernel.h>
 #include <linux/nabu-pdc.h>
 #include <linux/nabu-pwrkey.h>
@@ -38,71 +37,38 @@
 
 #define NABU_PSCI_SUSPEND_STATE	0x4100c244
 
-#define NABU_SETTLE_MS	2000	/* longer than this: a real wakeup */
-#define NABU_WINDOW_MS	1500	/* only retry inside this window */
 #define NABU_FASTRPC_QUIESCE_MS	2000	/* FastRPC/glink settle window */
 
 /* PDC pin the SPMI arbiter summary (and so every PMIC interrupt) arrives on */
 #define NABU_PDC_SPMI_PIN	1
 
+static u64 nabu_last_aoss_ms;
+static int nabu_last_psci_ret;
+
 static int nabu_suspend_enter(suspend_state_t state)
 {
-	u64 settle, window, start;
-	int i;
+	u64 t;
+	int ret;
 
 	if (!psci_ops.cpu_suspend)
 		return -EOPNOTSUPP;
 
-	/* phase marker: about to hand the SoC to PSCI (SDAM black box) */
-	nabu_suspend_mark(0xe1);
+	if (pm_wakeup_pending())
+		return -EBUSY;
+
+	t = arch_timer_read_counter();
+	ret = psci_cpu_suspend_enter(NABU_PSCI_SUSPEND_STATE);
+	nabu_last_aoss_ms = (arch_timer_read_counter() - t) * 1000 /
+			    arch_timer_get_rate();
+	nabu_last_psci_ret = ret;
 
 	/*
-	 * PSCI returns immediately while any interrupt is pending at the GIC,
-	 * and the SPMI arbiter summary is a chained interrupt, so
-	 * suspend_device_irqs() never masks or synchronises it: a single
-	 * latched PMIC event (a power on key event from boot, an RTC alarm,
-	 * the key release of the press that requested the suspend) keeps the
-	 * line asserted and the AOSS state is never entered.
-	 *
-	 * Let the interrupt path run once before each attempt so the PMIC
-	 * latch and the arbiter status are acknowledged the normal way (the
-	 * generic chained flow, not a hand made EOI), and retry until the
-	 * state really sticks.  No PMIC/SDAM access is made here: the bus is
-	 * partly gated at this point and a transaction can stall.
+	 * Never enable local IRQs or retry here: if a PMIC/SPMI wakeup IRQ was
+	 * already pending at the GIC, PSCI returns immediately.  Let the PM
+	 * core run syscore_resume() -> arch_suspend_enable_irqs() ->
+	 * resume_device_irqs() so the IRQ is handled and re-armed cleanly.
 	 */
-	settle = (u64)arch_timer_get_rate() * NABU_SETTLE_MS / 1000;
-
-	/*
-	 * Acknowledge the pending event before every attempt - but only inside
-	 * the settle window.  The entry transient (the release of the key that
-	 * requested the suspend) latches a PMIC event that keeps the SPMI
-	 * summary asserted, and PSCI refuses to sleep while an interrupt is
-	 * pending.  Outside that window the interrupts are left alone, because
-	 * the pwrkey handler swallows events while suspended and a real wake
-	 * press would be lost (the tablet would sleep again with nothing left
-	 * to wake it).
-	 */
-	window = (u64)arch_timer_get_rate() * NABU_WINDOW_MS / 1000;
-	start = arch_timer_read_counter();
-
-	for (i = 0; i < 40; i++) {
-		u64 t;
-
-		local_irq_enable();
-		cpu_relax();
-		local_irq_disable();
-
-		t = arch_timer_read_counter();
-		psci_cpu_suspend_enter(NABU_PSCI_SUSPEND_STATE);
-
-		if (arch_timer_read_counter() - t > settle)
-			break;			/* real wakeup */
-		if (arch_timer_read_counter() - start > window)
-			break;			/* transient never settles */
-		mdelay(10);
-	}
-
-	return 0;
+	return ret;
 }
 
 /*
@@ -115,8 +81,8 @@ static int nabu_suspend_enter(suspend_state_t state)
  */
 static int nabu_suspend_prepare_late(void)
 {
-	/* phase marker: platform entry prepared, CPUs about to go down */
-	nabu_suspend_mark(0xe0);
+	nabu_last_aoss_ms = 0;
+	nabu_last_psci_ret = 0;
 	nabu_pdc_enable_pin(NABU_PDC_SPMI_PIN);
 	return 0;
 }
@@ -124,6 +90,8 @@ static int nabu_suspend_prepare_late(void)
 static void nabu_suspend_finish(void)
 {
 	nabu_pdc_disable_pin(NABU_PDC_SPMI_PIN);
+	pr_info("nabu: AOSS residency %llu ms (psci ret=%d)\n",
+		nabu_last_aoss_ms, nabu_last_psci_ret);
 }
 
 static const struct platform_suspend_ops nabu_suspend_ops = {
@@ -142,8 +110,6 @@ static const struct platform_suspend_ops nabu_suspend_ops = {
  */
 static void nabu_syscore_resume(void)
 {
-	/* phase marker: .enter() returned, the SoC really woke up */
-	nabu_suspend_mark(0xe2);
 	nabu_pwrkey_allow_wake();
 }
 
