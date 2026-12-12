@@ -23,11 +23,16 @@
  *
  * Details and measurements: nabu-linux-overlay/docs/port-6.18.md
  */
+#include <linux/cpu_pm.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/nabu-pdc.h>
 #include <linux/nabu-pwrkey.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/psci.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/signal.h>
@@ -44,6 +49,30 @@
 
 static u64 nabu_last_aoss_ms;
 static int nabu_last_psci_ret;
+static struct platform_device *nabu_rsc_pdev;
+
+static int nabu_find_rpmh_rsc(void)
+{
+	struct device_node *np;
+
+	if (nabu_rsc_pdev)
+		return 0;
+
+	np = of_find_node_by_path("/soc@0/rsc@18200000");
+	if (!np)
+		np = of_find_compatible_node(NULL, NULL, "qcom,rpmh-rsc");
+	if (!np)
+		return -ENODEV;
+
+	nabu_rsc_pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!nabu_rsc_pdev) {
+		pr_warn("nabu: RPMh apps_rsc device not found\n");
+		return -ENODEV;
+	}
+
+	return 0;
+}
 
 static int nabu_suspend_enter(suspend_state_t state)
 {
@@ -56,16 +85,42 @@ static int nabu_suspend_enter(suspend_state_t state)
 	if (pm_wakeup_pending())
 		return -EBUSY;
 
+	ret = cpu_pm_enter();
+	if (ret)
+		return ret;
+
+	ret = cpu_cluster_pm_enter();
+	if (ret) {
+		cpu_pm_exit();
+		return ret;
+	}
+
+	/*
+	 * apps_rsc is attached to cluster_pd.  rpmh-rsc registered its genpd
+	 * notifier because power-domains is present, so the CPU_PM notifier
+	 * alone will not flush the sleep/wake TCS.  Suspending the RSC device's
+	 * cluster_pd invokes GENPD_NOTIFY_PRE_OFF -> rpmh_rsc_pd_callback ->
+	 * rpmh_flush() before PSCI powers the cluster down.
+	 */
+	if (nabu_rsc_pdev)
+		dev_pm_genpd_suspend(&nabu_rsc_pdev->dev);
+
 	t = arch_timer_read_counter();
 	ret = psci_cpu_suspend_enter(NABU_PSCI_SUSPEND_STATE);
 	nabu_last_aoss_ms = (arch_timer_read_counter() - t) * 1000 /
 			    arch_timer_get_rate();
 	nabu_last_psci_ret = ret;
 
+	if (nabu_rsc_pdev)
+		dev_pm_genpd_resume(&nabu_rsc_pdev->dev);
+
+	cpu_cluster_pm_exit();
+	cpu_pm_exit();
+
 	/*
 	 * Never enable local IRQs or retry here: if a PMIC/SPMI wakeup IRQ was
-	 * already pending at the GIC, PSCI returns immediately.  Let the PM
-	 * core run syscore_resume() -> arch_suspend_enable_irqs() ->
+	 * already pending at the GIC, PSCI returns immediately.  The PM core
+	 * runs syscore_resume() -> arch_suspend_enable_irqs() ->
 	 * resume_device_irqs() so the IRQ is handled and re-armed cleanly.
 	 */
 	return ret;
@@ -81,6 +136,12 @@ static int nabu_suspend_enter(suspend_state_t state)
  */
 static int nabu_suspend_prepare_late(void)
 {
+	int ret;
+
+	ret = nabu_find_rpmh_rsc();
+	if (ret)
+		return ret;
+
 	nabu_last_aoss_ms = 0;
 	nabu_last_psci_ret = 0;
 	nabu_pdc_enable_pin(NABU_PDC_SPMI_PIN);
