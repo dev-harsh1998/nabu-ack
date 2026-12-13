@@ -2096,6 +2096,8 @@ out:
 		if (!qca_parse_bdaddr(qca_bdaddr_override, &bdaddr)) {
 			bacpy(&hdev->public_addr, &bdaddr);
 			hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
+			bt_dev_info(hdev, "BD address override %s",
+				    qca_bdaddr_override);
 		} else {
 			bt_dev_err(hdev, "invalid bdaddr override %s",
 				   qca_bdaddr_override);
