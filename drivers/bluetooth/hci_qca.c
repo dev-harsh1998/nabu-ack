@@ -31,12 +31,32 @@
 #include <linux/pwrseq/consumer.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
+#include <linux/sprintf.h>
 #include <linux/string_choices.h>
 #include <linux/mutex.h>
 #include <linux/unaligned.h>
 
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
+
+static char *qca_bdaddr_override;
+module_param_named(bdaddr, qca_bdaddr_override, charp, 0644);
+MODULE_PARM_DESC(bdaddr, "Override the BD address (xx:xx:xx:xx:xx:xx)");
+
+static int qca_parse_bdaddr(const char *str, bdaddr_t *bdaddr)
+{
+	unsigned int addr[6];
+	int i;
+
+	if (sscanf(str, "%2x:%2x:%2x:%2x:%2x:%2x",
+		   &addr[0], &addr[1], &addr[2], &addr[3], &addr[4], &addr[5]) != 6)
+		return -EINVAL;
+
+	for (i = 0; i < 6; i++)
+		bdaddr->b[5 - i] = addr[i];
+
+	return 0;
+}
 
 #include "hci_uart.h"
 #include "btqca.h"
@@ -2069,6 +2089,18 @@ out:
 		hu->hdev->set_bdaddr = qca_set_bdaddr_rome;
 	else
 		hu->hdev->set_bdaddr = qca_set_bdaddr;
+
+	if (qca_bdaddr_override) {
+		bdaddr_t bdaddr;
+
+		if (!qca_parse_bdaddr(qca_bdaddr_override, &bdaddr)) {
+			bacpy(&hdev->public_addr, &bdaddr);
+			hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
+		} else {
+			bt_dev_err(hdev, "invalid bdaddr override %s",
+				   qca_bdaddr_override);
+		}
+	}
 
 	if (soc_type == QCA_QCA2066)
 		qca_configure_hfp_offload(hdev);
