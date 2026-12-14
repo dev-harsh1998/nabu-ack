@@ -884,7 +884,14 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	if (txn->msg && txn->msg->wbuf)
 		memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
 
+	if (READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_DOWN)
+		return -ESHUTDOWN;
+
 	mutex_lock(&ctrl->tx_lock);
+	if (READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_DOWN) {
+		mutex_unlock(&ctrl->tx_lock);
+		return -ESHUTDOWN;
+	}
 	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
 	if (ret) {
 		mutex_unlock(&ctrl->tx_lock);
@@ -1475,7 +1482,7 @@ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 	case SERVREG_SERVICE_STATE_DOWN:
 		if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN) {
 			pm_runtime_get_noresume(ctrl->ctrl.dev);
-			ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
+			WRITE_ONCE(ctrl->state, QCOM_SLIM_NGD_CTRL_DOWN);
 			qcom_slim_ngd_down(ctrl);
 			qcom_slim_ngd_exit_dma(ctrl);
 		}
