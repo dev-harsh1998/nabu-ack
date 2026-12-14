@@ -496,7 +496,7 @@ struct wcd_slim_codec_dai_data {
 	struct list_head slim_ch_list;
 	struct slim_stream_config sconfig;
 	struct slim_stream_runtime *sruntime;
-	bool port_disabled;
+	bool stream_prepared;
 };
 
 static const struct regmap_range_cfg wcd934x_ifc_ranges[] = {
@@ -1691,6 +1691,34 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
 	return 0;
 }
 
+static void wcd934x_slim_stream_cleanup(struct wcd_slim_codec_dai_data *dai_data)
+{
+	/*
+	 * The stream config channels are reallocated by hw_params().  Free them
+	 * here so re-entry without hw_free() cannot leak the previous array.
+	 */
+	kfree(dai_data->sconfig.chs);
+	dai_data->sconfig.chs = NULL;
+
+	if (dai_data->sruntime == NULL || IS_ERR(dai_data->sruntime))
+		return;
+
+	/*
+	 * Only streams that actually reached trigger(START) have ports/channels
+	 * associated.  Skip disable/unprepare for a runtime that was allocated
+	 * by hw_params but never started; this avoids redundant Slimbus manager
+	 * reconfiguration messages on normal hw_free() paths.
+	 */
+	if (dai_data->stream_prepared) {
+		slim_stream_disable(dai_data->sruntime);
+		slim_stream_unprepare(dai_data->sruntime);
+		dai_data->stream_prepared = false;
+	}
+
+	slim_stream_free(dai_data->sruntime);
+	dai_data->sruntime = NULL;
+}
+
 static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 				      struct wcd_slim_codec_dai_data *dai_data,
 				      int direction)
@@ -1700,6 +1728,8 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 	struct wcd934x_slim_ch *ch;
 	u16 payload = 0;
 	int ret, i, port_id;
+
+	wcd934x_slim_stream_cleanup(dai_data);
 
 	cfg->ch_count = 0;
 	cfg->direction = direction;
@@ -1754,7 +1784,7 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 			if (ret < 0)
 				goto err;
 
-			/* configure the slave port for water mark and enable*/
+			/* configure the slave port for water mark and enable */
 			ret = regmap_write(wcd->if_regmap,
 					WCD934X_SLIM_PGD_TX_PORT_CFG(ch->port),
 					WCD934X_SLIM_WATER_MARK_VAL);
@@ -1764,8 +1794,13 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 		}
 	}
 
-	dai_data->port_disabled = false;
+	dai_data->stream_prepared = false;
 	dai_data->sruntime = slim_stream_allocate(wcd->sdev, "WCD934x-SLIM");
+	if (IS_ERR(dai_data->sruntime)) {
+		ret = PTR_ERR(dai_data->sruntime);
+		dai_data->sruntime = NULL;
+		goto err;
+	}
 
 	return 0;
 
@@ -1872,27 +1907,9 @@ static int wcd934x_hw_free(struct snd_pcm_substream *substream,
 
 	dai_data = &wcd->dai[dai->id];
 
-	kfree(dai_data->sconfig.chs);
+	wcd934x_slim_stream_cleanup(dai_data);
 
 	return 0;
-}
-
-static void wcd934x_slim_update_port(struct wcd934x_codec *wcd,
-				     struct wcd_slim_codec_dai_data *dai_data,
-				     bool enable)
-{
-	struct wcd934x_slim_ch *ch;
-	u16 val = enable ? WCD934X_SLIM_WATER_MARK_VAL : SLAVE_PORT_DISABLE;
-	u16 reg;
-
-	list_for_each_entry(ch, &dai_data->slim_ch_list, list) {
-		if (dai_data->sconfig.direction == SNDRV_PCM_STREAM_PLAYBACK)
-			reg = WCD934X_SLIM_PGD_RX_PORT_CFG(ch->port);
-		else
-			reg = WCD934X_SLIM_PGD_TX_PORT_CFG(ch->port);
-
-		regmap_write(wcd->if_regmap, reg, val);
-	}
 }
 
 static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
@@ -1901,6 +1918,7 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	struct wcd_slim_codec_dai_data *dai_data;
 	struct wcd934x_codec *wcd;
 	struct slim_stream_config *cfg;
+	int ret;
 
 	wcd = snd_soc_component_get_drvdata(dai->component);
 
@@ -1910,24 +1928,28 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		if (dai_data->sruntime == NULL || IS_ERR(dai_data->sruntime))
+			return -EINVAL;
 		cfg = &dai_data->sconfig;
-		slim_stream_prepare(dai_data->sruntime, cfg);
-		slim_stream_enable(dai_data->sruntime);
-		if (dai_data->sconfig.direction == SNDRV_PCM_STREAM_CAPTURE &&
-		    dai_data->port_disabled) {
-			wcd934x_slim_update_port(wcd, dai_data, true);
-			dai_data->port_disabled = false;
+		ret = slim_stream_prepare(dai_data->sruntime, cfg);
+		if (ret)
+			return ret;
+		ret = slim_stream_enable(dai_data->sruntime);
+		if (ret) {
+			slim_stream_unprepare(dai_data->sruntime);
+			return ret;
 		}
+		dai_data->stream_prepared = true;
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		if (dai_data->sconfig.direction == SNDRV_PCM_STREAM_CAPTURE) {
-			wcd934x_slim_update_port(wcd, dai_data, false);
-			dai_data->port_disabled = true;
+		if (dai_data->stream_prepared &&
+		    dai_data->sruntime != NULL && !IS_ERR(dai_data->sruntime)) {
+			slim_stream_disable(dai_data->sruntime);
+			slim_stream_unprepare(dai_data->sruntime);
+			dai_data->stream_prepared = false;
 		}
-		slim_stream_disable(dai_data->sruntime);
-		slim_stream_unprepare(dai_data->sruntime);
 		break;
 	default:
 		break;
