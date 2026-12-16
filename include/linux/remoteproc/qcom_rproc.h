@@ -1,6 +1,7 @@
 #ifndef __QCOM_RPROC_H__
 #define __QCOM_RPROC_H__
 
+struct device;
 struct notifier_block;
 
 /**
@@ -28,6 +29,7 @@ struct qcom_ssr_notify_data {
 
 void *qcom_register_ssr_notifier(const char *name, struct notifier_block *nb);
 int qcom_unregister_ssr_notifier(void *notify, struct notifier_block *nb);
+const char *qcom_rproc_ssr_name(struct device *dev);
 
 #else
 
@@ -41,6 +43,11 @@ static inline int qcom_unregister_ssr_notifier(void *notify,
 					       struct notifier_block *nb)
 {
 	return 0;
+}
+
+static inline const char *qcom_rproc_ssr_name(struct device *dev)
+{
+	return NULL;
 }
 
 #endif

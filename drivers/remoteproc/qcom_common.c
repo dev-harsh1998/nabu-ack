@@ -510,6 +510,34 @@ void qcom_add_ssr_subdev(struct rproc *rproc, struct qcom_rproc_ssr *ssr,
 EXPORT_SYMBOL_GPL(qcom_add_ssr_subdev);
 
 /**
+ * qcom_rproc_ssr_name() - SSR name of the remote processor of a device
+ * @dev:	device below a remoteproc, e.g. an rpmsg device of its glink edge
+ *
+ * The SSR name of a remote processor is defined by its remoteproc driver and
+ * may differ from the names of its other devices, such as its glink edge or
+ * the clients of its channels.
+ *
+ * Return: the name to pass to qcom_register_ssr_notifier() for the SSR events
+ * of the remote processor that @dev is a child of, or NULL if there is none.
+ */
+const char *qcom_rproc_ssr_name(struct device *dev)
+{
+	struct rproc_subdev *subdev;
+	struct rproc *rproc;
+
+	rproc = rproc_get_by_child(dev);
+	if (!rproc)
+		return NULL;
+
+	list_for_each_entry(subdev, &rproc->subdevs, node)
+		if (subdev->prepare == ssr_notify_prepare)
+			return to_ssr_subdev(subdev)->info->name;
+
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(qcom_rproc_ssr_name);
+
+/**
  * qcom_remove_ssr_subdev() - remove subdevice as restart notification source
  * @rproc:	rproc handle
  * @ssr:	SSR subdevice handle
