@@ -28,6 +28,7 @@
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <uapi/misc/fastrpc.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/remoteproc/qcom_rproc.h>
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/bitops.h>
@@ -290,6 +291,8 @@ struct fastrpc_invoke_ctx {
 	atomic_t rsp_pending;
 	struct kref refcount;
 	struct list_head node; /* list of ctxs */
+	/* in fastrpc_ssr.ctxs while the DSP-response put waits for shutdown */
+	struct list_head ssr_node;
 	struct completion work;
 	struct work_struct put_work;
 	struct fastrpc_msg msg;
@@ -331,6 +334,8 @@ struct fastrpc_channel_ctx {
 	struct kref refcount;
 	/* Flag if dsp attributes are cached */
 	bool valid_attributes;
+	/* subsystem restart state of the remote processor, see fastrpc_ssr */
+	struct fastrpc_ssr *ssr;
 	u32 dsp_attributes[FASTRPC_MAX_DSP_ATTRIBUTES];
 	struct fastrpc_device *secure_fdevice;
 	struct fastrpc_device *fdevice;
@@ -378,6 +383,30 @@ struct fastrpc_user {
 	/* Reference count */
 	struct kref refcount;
 };
+
+/*
+ * A channel is removed from rproc_stop_subdevices(), before the remote
+ * processor is powered off, and the DSP may still access the buffers of the
+ * invocations it was handling. The DSP-response reference of these contexts,
+ * which frees and unmaps their buffers, is therefore only dropped once the
+ * remote processor is down, on QCOM_SSR_AFTER_SHUTDOWN.
+ *
+ * There is one instance per remote processor, named after its SSR name and
+ * kept for as long as the module is loaded, as that event comes after the
+ * channel and its context are gone.
+ */
+struct fastrpc_ssr {
+	struct list_head node;
+	const char *name;
+	struct notifier_block nb;
+	void *notifier;
+	/* Protects ctxs */
+	spinlock_t lock;
+	struct list_head ctxs;
+};
+
+static LIST_HEAD(fastrpc_ssr_list);
+static DEFINE_MUTEX(fastrpc_ssr_mutex);
 
 static void fastrpc_free_map(struct kref *ref)
 {
@@ -843,6 +872,7 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 		return ERR_PTR(-ENOMEM);
 
 	INIT_LIST_HEAD(&ctx->node);
+	INIT_LIST_HEAD(&ctx->ssr_node);
 	ctx->fl = user;
 	ctx->nscalars = REMOTE_SCALARS_LENGTH(sc);
 	ctx->nbufs = REMOTE_SCALARS_INBUFS(sc) +
@@ -2808,14 +2838,119 @@ static void fastrpc_attach_pdr_release(struct fastrpc_channel_ctx *cctx)
 }
 #endif
 
+/* Drop the DSP-response references held until the remote processor stopped */
+static void fastrpc_ssr_release(struct fastrpc_ssr *ssr)
+{
+	struct fastrpc_invoke_ctx *ctx, *n;
+	unsigned long flags;
+	unsigned int count = 0;
+	LIST_HEAD(ctxs);
+
+	spin_lock_irqsave(&ssr->lock, flags);
+	list_splice_init(&ssr->ctxs, &ctxs);
+	spin_unlock_irqrestore(&ssr->lock, flags);
+
+	list_for_each_entry_safe(ctx, n, &ctxs, ssr_node) {
+		list_del_init(&ctx->ssr_node);
+		fastrpc_context_put(ctx);
+		count++;
+	}
+
+	if (count)
+		pr_debug("fastrpc: %s: released %u in-flight contexts\n",
+			 ssr->name, count);
+}
+
+static int fastrpc_ssr_notify(struct notifier_block *nb, unsigned long event,
+			      void *data)
+{
+	struct fastrpc_ssr *ssr = container_of(nb, struct fastrpc_ssr, nb);
+
+	if (event == QCOM_SSR_AFTER_SHUTDOWN)
+		fastrpc_ssr_release(ssr);
+
+	return NOTIFY_OK;
+}
+
+/*
+ * The SSR state of the remote processor of channel @rpdev. Without SSR events
+ * for it, the state is only looked up by the channel @label and gets no
+ * notifier.
+ */
+static struct fastrpc_ssr *fastrpc_ssr_get(struct rpmsg_device *rpdev,
+					   const char *label)
+{
+	const char *ssr_name = qcom_rproc_ssr_name(&rpdev->dev);
+	const char *name = ssr_name ?: label;
+	struct fastrpc_ssr *ssr;
+	void *notifier;
+
+	guard(mutex)(&fastrpc_ssr_mutex);
+
+	list_for_each_entry(ssr, &fastrpc_ssr_list, node)
+		if (!strcmp(ssr->name, name))
+			return ssr;
+
+	ssr = kzalloc_obj(*ssr);
+	if (!ssr)
+		return NULL;
+
+	ssr->name = kstrdup_const(name, GFP_KERNEL);
+	if (!ssr->name) {
+		kfree(ssr);
+		return NULL;
+	}
+	spin_lock_init(&ssr->lock);
+	INIT_LIST_HEAD(&ssr->ctxs);
+	ssr->nb.notifier_call = fastrpc_ssr_notify;
+
+	/*
+	 * Without a notifier, the references are dropped at module exit: for
+	 * the in-flight contexts of a channel, a leak is better than freeing
+	 * memory the DSP may write to.
+	 */
+	notifier = ssr_name ? qcom_register_ssr_notifier(ssr->name, &ssr->nb) :
+			      ERR_PTR(-ENODEV);
+	if (IS_ERR(notifier))
+		dev_warn(&rpdev->dev,
+			 "no SSR notifier for %s (%pe), deferred releases wait for module exit\n",
+			 ssr->name, notifier);
+	else
+		ssr->notifier = notifier;
+
+	list_add_tail(&ssr->node, &fastrpc_ssr_list);
+
+	return ssr;
+}
+
+static void fastrpc_ssr_destroy_all(void)
+{
+	struct fastrpc_ssr *ssr, *n;
+
+	list_for_each_entry_safe(ssr, n, &fastrpc_ssr_list, node) {
+		if (ssr->notifier)
+			qcom_unregister_ssr_notifier(ssr->notifier, &ssr->nb);
+		fastrpc_ssr_release(ssr);
+		list_del(&ssr->node);
+		kfree_const(ssr->name);
+		kfree(ssr);
+	}
+}
+
 static void fastrpc_cancel_invoke(struct fastrpc_invoke_ctx *ctx)
 {
+	struct fastrpc_ssr *ssr = ctx->cctx->ssr;
+
 	if (!fastrpc_context_claim_response(ctx))
 		return;
 
 	ctx->cancelled = true;
 	complete(&ctx->work);
-	queue_work(fastrpc_put_wq, &ctx->put_work);
+
+	/* The waiter can leave now, but the DSP can still access the maps. */
+	spin_lock(&ssr->lock);
+	list_add_tail(&ctx->ssr_node, &ssr->ctxs);
+	spin_unlock(&ssr->lock);
 }
 
 static void fastrpc_notify_users(struct fastrpc_user *user)
@@ -2936,6 +3071,12 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	err = fastrpc_attach_pdr_init(data, rdev->of_node);
 	if (err)
 		goto err_free_data;
+
+	data->ssr = fastrpc_ssr_get(rpdev, domain);
+	if (!data->ssr) {
+		err = -ENOMEM;
+		goto err_free_data;
+	}
 
 	kref_init(&data->refcount);
 	atomic_set(&data->ctx_seq, 0);
@@ -3084,6 +3225,14 @@ static struct rpmsg_driver fastrpc_driver = {
 	},
 };
 
+static void fastrpc_cleanup(void)
+{
+	destroy_workqueue(fastrpc_put_wq);
+	fastrpc_ssr_destroy_all();
+	/* Exported dma-bufs and open fastrpc files pin the module. */
+	device_for_each_child_reverse(&platform_bus, NULL, fastrpc_cb_device_destroy);
+}
+
 static int __init fastrpc_init(void)
 {
 	int ret;
@@ -3094,7 +3243,7 @@ static int __init fastrpc_init(void)
 
 	ret = register_rpmsg_driver(&fastrpc_driver);
 	if (ret)
-		destroy_workqueue(fastrpc_put_wq);
+		fastrpc_cleanup();
 	return ret;
 }
 module_init(fastrpc_init);
@@ -3102,9 +3251,7 @@ module_init(fastrpc_init);
 static void __exit fastrpc_exit(void)
 {
 	unregister_rpmsg_driver(&fastrpc_driver);
-	destroy_workqueue(fastrpc_put_wq);
-	/* Exported dma-bufs and open fastrpc files pin the module, none is left */
-	device_for_each_child_reverse(&platform_bus, NULL, fastrpc_cb_device_destroy);
+	fastrpc_cleanup();
 }
 module_exit(fastrpc_exit);
 

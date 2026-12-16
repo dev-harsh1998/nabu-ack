@@ -302,6 +302,7 @@ config QCOM_FASTRPC
 	tristate "Qualcomm FastRPC"
 	depends on ARCH_QCOM || COMPILE_TEST
 	depends on RPMSG
+	depends on QCOM_RPROC_COMMON || !QCOM_RPROC_COMMON
 	select DMA_SHARED_BUFFER
 	select QCOM_SCM
 	help
