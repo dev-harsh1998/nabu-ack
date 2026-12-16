@@ -336,6 +336,7 @@ int iris_open(struct file *filp)
 	inst->domain = session_type;
 	inst->session_id = hash32_ptr(inst);
 	inst->state = IRIS_INST_DEINIT;
+	inst->metadata_idx = ARRAY_SIZE(inst->tss) - 1;
 	INIT_LIST_HEAD(&inst->list);
 	INIT_LIST_HEAD(&inst->surface_fences);
 	inst->surface_fence_context = dma_fence_context_alloc(1);
