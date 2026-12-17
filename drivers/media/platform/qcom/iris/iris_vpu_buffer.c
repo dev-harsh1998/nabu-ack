@@ -1769,6 +1769,11 @@ u32 hfi_buffer_line_enc_vpu33(u32 frame_width, u32 frame_height, bool is_ten_bit
 					 frame_width_coded);
 }
 
+static bool iris_vpu_enc_is_ten_bit(struct iris_inst *inst)
+{
+	return iris_fmt_is_10bit(inst->fmt_src->fmt.pix_mp.pixelformat);
+}
+
 static u32 iris_vpu_enc_line_size(struct iris_inst *inst)
 {
 	u32 num_vpp_pipes = inst->core->iris_platform_data->num_vpp_pipe;
@@ -1778,12 +1783,12 @@ static u32 iris_vpu_enc_line_size(struct iris_inst *inst)
 
 	if (inst->codec == V4L2_PIX_FMT_HEVC) {
 		lcu_size = 32;
-		return hfi_buffer_line_enc(width, height, 0, num_vpp_pipes,
-					   lcu_size, HFI_CODEC_ENCODE_HEVC);
+		return hfi_buffer_line_enc(width, height, iris_vpu_enc_is_ten_bit(inst),
+					   num_vpp_pipes, lcu_size, HFI_CODEC_ENCODE_HEVC);
 	}
 
-	return hfi_buffer_line_enc(width, height, 0, num_vpp_pipes,
-				   lcu_size, HFI_CODEC_ENCODE_AVC);
+	return hfi_buffer_line_enc(width, height, iris_vpu_enc_is_ten_bit(inst),
+				   num_vpp_pipes, lcu_size, HFI_CODEC_ENCODE_AVC);
 }
 
 static u32 iris_vpu33_enc_line_size(struct iris_inst *inst)
@@ -1795,12 +1800,12 @@ static u32 iris_vpu33_enc_line_size(struct iris_inst *inst)
 
 	if (inst->codec == V4L2_PIX_FMT_HEVC) {
 		lcu_size = 32;
-		return hfi_buffer_line_enc_vpu33(width, height, 0, num_vpp_pipes,
-						 lcu_size, HFI_CODEC_ENCODE_HEVC);
+		return hfi_buffer_line_enc_vpu33(width, height, iris_vpu_enc_is_ten_bit(inst),
+						 num_vpp_pipes, lcu_size, HFI_CODEC_ENCODE_HEVC);
 	}
 
-	return hfi_buffer_line_enc_vpu33(width, height, 0, num_vpp_pipes,
-					 lcu_size, HFI_CODEC_ENCODE_AVC);
+	return hfi_buffer_line_enc_vpu33(width, height, iris_vpu_enc_is_ten_bit(inst),
+					 num_vpp_pipes, lcu_size, HFI_CODEC_ENCODE_AVC);
 }
 
 static inline
@@ -2051,7 +2056,8 @@ static u32 iris_vpu_enc_scratch1_size(struct iris_inst *inst)
 	}
 
 	return hfi_buffer_scratch1_enc(frame_width, frame_height, lcu_size,
-				       num_ref, false, num_vpp_pipes, is_h265);
+				       num_ref, iris_vpu_enc_is_ten_bit(inst), num_vpp_pipes,
+				       is_h265);
 }
 
 static inline u32 ubwc_metadata_plane_stride(u32 width,
@@ -2135,7 +2141,8 @@ static u32 iris_vpu_enc_scratch2_size(struct iris_inst *inst)
 	u32 frame_width = iris_vpu_enc_get_bitstream_width(inst);
 	u32 num_ref = hfi_buffer_get_recon_count(inst);
 
-	return hfi_buffer_scratch2_enc(frame_width, frame_height, num_ref, false);
+	return hfi_buffer_scratch2_enc(frame_width, frame_height, num_ref,
+				       iris_vpu_enc_is_ten_bit(inst));
 }
 
 static u32 iris_vpu_enc_vpss_size(struct iris_inst *inst)
@@ -2145,7 +2152,7 @@ static u32 iris_vpu_enc_vpss_size(struct iris_inst *inst)
 	u32 height = f->fmt.pix_mp.height;
 	u32 width = f->fmt.pix_mp.width;
 
-	return hfi_buffer_vpss_enc(width, height, ds_enable, 0, 0);
+	return hfi_buffer_vpss_enc(width, height, ds_enable, 0, iris_vpu_enc_is_ten_bit(inst));
 }
 
 static u32 iris_vpu_ar50lt_enc_vpss_size(struct iris_inst *inst)
@@ -2155,7 +2162,8 @@ static u32 iris_vpu_ar50lt_enc_vpss_size(struct iris_inst *inst)
 	u32 height = f->fmt.pix_mp.height;
 	u32 width = f->fmt.pix_mp.width;
 
-	return hfi_buffer_vpss_enc_ar50lt(width, height, ds_enable, 0, 0);
+	return hfi_buffer_vpss_enc_ar50lt(width, height, ds_enable, 0,
+					  iris_vpu_enc_is_ten_bit(inst));
 }
 
 static inline u32 size_dpb_opb(u32 height, u32 lcu_size)
@@ -2452,8 +2460,8 @@ static u32 iris_vpu4x_enc_line_size(struct iris_inst *inst)
 	u32 height = f->fmt.pix_mp.height;
 	u32 width = f->fmt.pix_mp.width;
 
-	return hfi_vpu4x_buffer_line_enc(width, height, 0, num_vpp_pipes,
-					 lcu_size, inst->codec);
+	return hfi_vpu4x_buffer_line_enc(width, height, iris_vpu_enc_is_ten_bit(inst),
+					 num_vpp_pipes, lcu_size, inst->codec);
 }
 
 static int output_min_count(struct iris_inst *inst)
