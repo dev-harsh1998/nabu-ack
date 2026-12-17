@@ -79,11 +79,13 @@ int iris_venc_inst_init(struct iris_inst *inst)
 
 static const u32 iris_venc_formats_out[] = {
 	V4L2_PIX_FMT_NV12,
+	V4L2_PIX_FMT_NV21,
 	V4L2_PIX_FMT_QC08C,
 };
 
 static const u32 iris_venc_formats_noubwc_out[] = {
 	V4L2_PIX_FMT_NV12,
+	V4L2_PIX_FMT_NV21,
 };
 
 static bool check_format(struct iris_inst *inst, u32 pixfmt, u32 type)
