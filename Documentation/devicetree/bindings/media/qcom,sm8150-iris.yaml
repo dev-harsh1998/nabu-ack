@@ -24,15 +24,24 @@ properties:
       - const: qcom,sm8150-iris
 
   clocks:
-    maxItems: 5
+    maxItems: 7
 
   clock-names:
-    items:
-      - const: iface
-      - const: iface1
-      - const: bus
-      - const: core
-      - const: vcodec0_core
+    oneOf:
+      - items:
+          - const: iface
+          - const: iface1
+          - const: bus
+          - const: core
+          - const: vcodec0_core
+      - items:
+          - const: core
+          - const: iface
+          - const: bus
+          - const: vcodec0_core
+          - const: vcodec0_bus
+          - const: vcodec1_core
+          - const: vcodec1_bus
 
   interconnects:
     maxItems: 2
@@ -53,20 +62,48 @@ properties:
     maxItems: 4
 
   power-domain-names:
-    items:
-      - const: venus
-      - const: vcodec0
-      - const: mx
-      - const: mmcx
+    oneOf:
+      - items:
+          - const: venus
+          - const: vcodec0
+          - const: mx
+          - const: mmcx
+      - items:
+          - const: venus
+          - const: vcodec0
+          - const: vcodec1
+          - const: cx
 
   resets:
-    maxItems: 3
+    maxItems: 4
 
   reset-names:
-    items:
-      - const: bus0
-      - const: bus1
-      - const: core
+    oneOf:
+      - items:
+          - const: bus0
+          - const: bus1
+          - const: core
+      - items:
+          - const: bus
+          - const: core
+          - const: vcodec0_bus
+          - const: vcodec1_bus
+
+  video-core0:
+    type: object
+    properties:
+      compatible:
+        const: venus-decoder
+    required:
+      - compatible
+
+  video-core1:
+    type: object
+    properties:
+      compatible:
+        const: venus-encoder
+    required:
+      - compatible
 
 required:
   - compatible

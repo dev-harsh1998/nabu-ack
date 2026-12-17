@@ -89,6 +89,10 @@ enum platform_clk_type {
 	IRIS_VPP1_HW_CLK,
 	IRIS_APV_HW_CLK,
 	IRIS_THROTTLE_CLK,
+	IRIS_BUS_CLK,
+	IRIS_HW_AXI_CLK,
+	IRIS_AUX_HW_AXI_CLK,
+	IRIS_AUX_HW_CLK,
 };
 
 struct platform_clk_data {
@@ -373,6 +377,9 @@ struct iris_platform_data {
 	u32 num_vpp_pipe;
 	bool no_aon;
 	bool no_rpmh;
+	bool use_vcodec_hw_control;
+	bool defer_vcodec_power;
+	bool legacy_vpu5;
 	u32 wd_intr_mask;
 	u32 icc_ib_multiplier;
 	u32 max_session_count;

@@ -14,11 +14,12 @@
 #include "iris_vpu_common.h"
 
 #define WRAPPER_INTR_STATUS_A2HWD_BMSK_VPU1	BIT(4)
+#define SM8150_MAX_CORE_MBPS	(((3840 * 2176) / 256) * 120)
 
 static const struct iris_firmware_desc iris_vpu10_p2_gen1_desc = {
 	.firmware_data = &iris_hfi_gen1_vpu1_data,
 	.get_vpu_buffer_size = iris_vpu1_buf_size,
-	.fwname = "qcom/venus-5.2/venus.mbn",
+	.fwname = "qcom/sm8150/xiaomi/nabu/venus.mbn",
 };
 
 static const struct bw_info sm8150_bw_table_dec[] = {
@@ -34,21 +35,26 @@ static const struct icc_info iris_icc_info_vpu1[] = {
 };
 
 static const char * const iris_clk_reset_table_vpu1[] = {
-	"bus0",
-	"bus1",
+	"bus",
 	"core",
+	"vcodec0_bus",
+	"vcodec1_bus",
 };
 
-static const char * const iris_pmdomain_table_vpu1[] = { "venus", "vcodec0" };
+static const char * const iris_pmdomain_table_vpu1[] = {
+	"venus", "vcodec0", "vcodec1"
+};
 
-static const char * const sm8150_opp_pd_table[] = { "mx", "mmcx" };
+static const char * const sm8150_opp_pd_table[] = { "cx" };
 
 static const struct platform_clk_data sm8150_clk_table[] = {
-	{ IRIS_AXI_CLK,  "iface"        },
-	{ IRIS_AXI1_CLK, "iface1"       },
-	{ IRIS_AHB_CLK,  "bus"          },
-	{ IRIS_CTRL_CLK, "core"         },
-	{ IRIS_HW_CLK,   "vcodec0_core" },
+	{ IRIS_AXI_CLK,       "iface"        },
+	{ IRIS_BUS_CLK,       "bus"          },
+	{ IRIS_CTRL_CLK,      "core"         },
+	{ IRIS_HW_AXI_CLK,    "vcodec0_bus"  },
+	{ IRIS_HW_CLK,        "vcodec0_core" },
+	{ IRIS_AUX_HW_AXI_CLK, "vcodec1_bus" },
+	{ IRIS_AUX_HW_CLK,    "vcodec1_core" },
 };
 
 static const char * const sm8150_opp_clk_table[] = {
@@ -71,7 +77,7 @@ static struct platform_inst_caps platform_inst_cap_vpu1 = {
 	.min_frame_height = 96,
 	.max_frame_height = 8192,
 	.max_mbpf = 138240,
-	.mb_cycles_vsp = 25,
+	.mb_cycles_vsp = 10,
 	.mb_cycles_vpp = 200,
 	.max_frame_rate = MAXIMUM_FPS,
 };
@@ -100,9 +106,12 @@ const struct iris_platform_data sm8150_data = {
 	.num_vpp_pipe = 2,
 	.no_aon = true,
 	.no_rpmh = true,
+	.use_vcodec_hw_control = true,
+	.defer_vcodec_power = true,
+	.legacy_vpu5 = true,
 	.wd_intr_mask = WRAPPER_INTR_STATUS_A2HWD_BMSK_VPU1,
 	.icc_ib_multiplier = 1,
 	.max_session_count = 16,
 	.max_core_mbpf = NUM_MBS_8K,
-	.max_core_mbps = ((7680 * 4320) / 256) * 30,
+	.max_core_mbps = SM8150_MAX_CORE_MBPS,
 };
