@@ -40,7 +40,7 @@ static void iris_v4l2_fh_deinit(struct iris_inst *inst, struct file *filp)
 	v4l2_fh_exit(&inst->fh);
 }
 
-static void iris_add_session(struct iris_inst *inst)
+static int iris_add_session(struct iris_inst *inst)
 {
 	struct iris_core *core = inst->core;
 	struct iris_inst *iter;
@@ -51,10 +51,15 @@ static void iris_add_session(struct iris_inst *inst)
 	list_for_each_entry(iter, &core->instances, list)
 		count++;
 
-	if (count < core->iris_platform_data->max_session_count)
-		list_add_tail(&inst->list, &core->instances);
+	if (count >= core->iris_platform_data->max_session_count) {
+		mutex_unlock(&core->lock);
+		return -EBUSY;
+	}
 
+	list_add_tail(&inst->list, &core->instances);
 	mutex_unlock(&core->lock);
+
+	return 0;
 }
 
 static void iris_remove_session(struct iris_inst *inst)
@@ -205,12 +210,16 @@ int iris_open(struct file *filp)
 	if (ret)
 		goto fail_free_fmt;
 
-	iris_add_session(inst);
+	ret = iris_add_session(inst);
+	if (ret)
+		goto fail_free_ctrls;
 
 	inst->fh.m2m_ctx = inst->m2m_ctx;
 
 	return 0;
 
+fail_free_ctrls:
+	v4l2_ctrl_handler_free(&inst->ctrl_handler);
 fail_free_fmt:
 	kfree(inst->fmt_src);
 	kfree(inst->fmt_dst);
