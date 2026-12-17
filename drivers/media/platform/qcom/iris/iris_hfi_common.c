@@ -3,7 +3,6 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
-#include <linux/irq.h>
 #include <linux/pm_runtime.h>
 
 #include "iris_firmware.h"
@@ -100,13 +99,12 @@ irqreturn_t iris_hfi_isr_handler(int irq, void *data)
 
 	mutex_lock(&core->lock);
 	/*
-	 * Power-on enables the IRQ and power-off disables it, both under
-	 * core->lock, so with core->lock held the IRQ is disabled only when
-	 * the VPU is powered off. This happens when the threaded handler was
-	 * queued and then blocked on core->lock while power-off was running.
-	 * Bail out without touching the registers of the powered-off VPU.
+	 * Power-on sets hw_powered and enables the IRQ, power-off clears
+	 * hw_powered, both under core->lock. A threaded handler that was
+	 * queued and then blocked on core->lock while power-off was running
+	 * must not touch the registers of the powered-off VPU.
 	 */
-	if (irqd_irq_disabled(irq_get_irq_data(irq))) {
+	if (!core->hw_powered) {
 		mutex_unlock(&core->lock);
 		return IRQ_HANDLED;
 	}
