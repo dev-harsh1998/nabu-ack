@@ -396,7 +396,7 @@ static void iris_hfi_gen1_event_seq_changed(struct iris_inst *inst,
 {
 	struct hfi_session_flush_pkt flush_pkt;
 	struct v4l2_pix_format_mplane old_op;
-	struct v4l2_rect old_crop;
+	struct iris_hfi_rect_desc old_crop;
 	u32 num_properties_changed;
 	int ret;
 
