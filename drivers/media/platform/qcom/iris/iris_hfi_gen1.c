@@ -616,6 +616,7 @@ static const u32 iris_hfi_gen1_vpu1_dec_fmts[] = {
 	V4L2_PIX_FMT_H264,
 	V4L2_PIX_FMT_HEVC,
 	V4L2_PIX_FMT_VP9,
+	V4L2_PIX_FMT_VP8,
 };
 
 static const u32 iris_hfi_gen1_vpu1_enc_fmts[] = {

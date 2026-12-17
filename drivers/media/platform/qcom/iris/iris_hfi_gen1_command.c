@@ -575,7 +575,8 @@ static int iris_hfi_gen1_queue_output_buffer(struct iris_inst *inst, struct iris
 	 * zero extradata size; point it at the byte after the buffer.
 	 */
 	if (inst->core->iris_platform_data->legacy_vpu5 &&
-	    inst->codec == V4L2_PIX_FMT_VP9)
+	    (inst->codec == V4L2_PIX_FMT_VP9 ||
+	     inst->codec == V4L2_PIX_FMT_VP8))
 		op_pkt.extradata_buffer =
 			(u32)(buf->device_addr + buf->buffer_size);
 
