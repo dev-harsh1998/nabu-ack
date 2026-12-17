@@ -613,11 +613,8 @@ int iris_vpu_power_on(struct iris_core *core)
 				      (u32)ULONG_MAX;
 
 	ret = iris_opp_set_rate(core->dev, freq);
-	if (ret) {
-		if (!defer_vcodec_power)
-			goto err_power_off_hw;
+	if (ret && defer_vcodec_power)
 		goto err_clear_opp;
-	}
 
 	if (defer_vcodec_power) {
 		ret = vpu_ops->power_on_hw(core);
@@ -634,8 +631,6 @@ int iris_vpu_power_on(struct iris_core *core)
 
 	return 0;
 
-err_power_off_hw:
-	vpu_ops->power_off_hw(core);
 err_clear_opp:
 	iris_opp_set_rate(core->dev, 0);
 err_power_off_ctrl:

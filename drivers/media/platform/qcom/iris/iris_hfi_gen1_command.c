@@ -3,6 +3,7 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/err.h>
 #include <linux/kconfig.h>
 #include <linux/soc/qcom/llcc-qcom.h>
 #include <media/v4l2-mem2mem.h>

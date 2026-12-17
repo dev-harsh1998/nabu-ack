@@ -5,6 +5,7 @@
 
 #include <linux/delay.h>
 #include <linux/pm_runtime.h>
+#include <linux/stddef.h>
 #include <linux/string.h>
 
 #include "iris_core.h"
