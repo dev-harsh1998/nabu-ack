@@ -160,8 +160,10 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
 	struct hfi_pic_struct *pic_struct;
 	struct hfi_framesize *frame_sz;
 	struct v4l2_ctrl *ctrl;
+	u32 luma_depth, chroma_depth;
 	u32 full_range, ptype, rem_bytes;
 	u32 size_read = 0;
+	bool ten_bit;
 
 	rem_bytes = pkt->shdr.hdr.size - sizeof(*pkt);
 
@@ -262,13 +264,36 @@ done:
 	/* pic_struct carries progressive_only: 0 means the content is interlaced */
 	inst->is_interlaced = !event.pic_struct;
 
+	luma_depth = FIELD_GET(HFI_BIT_DEPTH_LUMA, event.bit_depth);
+	chroma_depth = FIELD_GET(HFI_BIT_DEPTH_CHROMA, event.bit_depth);
+	ten_bit = luma_depth == HFI_BIT_DEPTH_10 || chroma_depth == HFI_BIT_DEPTH_10;
+
 	pixmp_ip->width = event.width;
 	pixmp_ip->height = event.height;
 
-	pixmp_op->width = ALIGN(event.width, 128);
-	pixmp_op->height = ALIGN(event.height, 32);
+	if (!ten_bit && !iris_fmt_is_8bit(pixmp_op->pixelformat))
+		pixmp_op->pixelformat = V4L2_PIX_FMT_NV12;
+	else if (ten_bit && !iris_fmt_is_10bit(pixmp_op->pixelformat))
+		pixmp_op->pixelformat = V4L2_PIX_FMT_P010;
+
+	switch (pixmp_op->pixelformat) {
+	case V4L2_PIX_FMT_P010:
+		pixmp_op->width = ALIGN(event.width, 128);
+		pixmp_op->height = ALIGN(event.height, 32);
+		pixmp_op->plane_fmt[0].bytesperline = ALIGN(event.width * 2, 256);
+		break;
+	case V4L2_PIX_FMT_QC10C:
+		pixmp_op->width = roundup(event.width, 192);
+		pixmp_op->height = ALIGN(event.height, 16);
+		pixmp_op->plane_fmt[0].bytesperline = ALIGN(pixmp_op->width * 4 / 3, 256);
+		break;
+	default:
+		pixmp_op->width = ALIGN(event.width, 128);
+		pixmp_op->height = ALIGN(event.height, 32);
+		pixmp_op->plane_fmt[0].bytesperline = ALIGN(event.width, 128);
+		break;
+	}
 	pixmp_op->field = inst->is_interlaced ? V4L2_FIELD_INTERLACED : V4L2_FIELD_NONE;
-	pixmp_op->plane_fmt[0].bytesperline = ALIGN(event.width, 128);
 	pixmp_op->plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_OUTPUT);
 
 	matrix_coeff =  FIELD_GET(GENMASK(7, 0), event.colour_space);
@@ -324,7 +349,8 @@ done:
 
 	iris_hfi_gen1_update_profile_level(inst, event.profile, event.level);
 
-	if (event.bit_depth ||
+	if ((luma_depth != HFI_BIT_DEPTH_8 && luma_depth != HFI_BIT_DEPTH_10) ||
+	    (chroma_depth != HFI_BIT_DEPTH_8 && chroma_depth != HFI_BIT_DEPTH_10) ||
 	    (inst->is_interlaced && inst->codec != V4L2_PIX_FMT_MPEG2 &&
 	     !(inst->codec == V4L2_PIX_FMT_H264 &&
 	       core->iris_firmware_data->h264_interlaced))) {
