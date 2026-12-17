@@ -261,6 +261,47 @@ static void iris_kill_session(struct iris_inst *inst)
 	iris_inst_change_state(inst, IRIS_INST_ERROR);
 }
 
+/*
+ * A fatal firmware session error can leave the VPU refusing every later
+ * SESSION_INIT until it is power-cycled. The firmware does not raise
+ * HFI_EVENT_SYS_ERROR in that case, so remember that recovery is needed and
+ * run it once the last session has gone away.
+ */
+void iris_request_core_recovery(struct iris_inst *inst)
+{
+	WRITE_ONCE(inst->core->recovery_pending, true);
+}
+
+void iris_run_pending_core_recovery(struct iris_core *core)
+{
+	struct iris_inst *instance;
+	bool busy = false;
+
+	mutex_lock(&core->lock);
+	if (!READ_ONCE(core->recovery_pending)) {
+		mutex_unlock(&core->lock);
+		return;
+	}
+
+	list_for_each_entry(instance, &core->instances, list) {
+		if (instance->state != IRIS_INST_DEINIT) {
+			busy = true;
+			break;
+		}
+	}
+
+	if (busy) {
+		mutex_unlock(&core->lock);
+		return;
+	}
+
+	WRITE_ONCE(core->recovery_pending, false);
+	mutex_unlock(&core->lock);
+
+	dev_dbg(core->dev, "power-cycling core after fatal session error\n");
+	iris_core_recover(core);
+}
+
 int iris_session_streamoff(struct iris_inst *inst, u32 plane)
 {
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;

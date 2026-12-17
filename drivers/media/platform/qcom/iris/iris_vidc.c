@@ -3,6 +3,7 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
@@ -22,6 +23,11 @@
 #define IRIS_BUS_NAME "platform:iris_icc"
 #define STEP_WIDTH 1
 #define STEP_HEIGHT 1
+
+static bool allow_fw_boot;
+module_param(allow_fw_boot, bool, 0644);
+MODULE_PARM_DESC(allow_fw_boot,
+		 "Allow opening legacy VPU5 video nodes to boot the Iris firmware");
 
 static void iris_v4l2_fh_init(struct iris_inst *inst, struct file *filp)
 {
@@ -158,6 +164,9 @@ int iris_open(struct file *filp)
 	u32 session_type;
 	int ret;
 
+	if (core->iris_platform_data->legacy_vpu5 && !READ_ONCE(allow_fw_boot))
+		return -EACCES;
+
 	vdev = video_devdata(filp);
 	if (strcmp(vdev->name, "qcom-iris-decoder") == 0)
 		session_type = DECODER;
@@ -178,7 +187,27 @@ int iris_open(struct file *filp)
 		return ret;
 	}
 
+	if (core->iris_platform_data->legacy_vpu5) {
+		ret = iris_pc_resume(core);
+		if (ret) {
+			dev_warn(core->dev,
+				 "failed to resume from power collapse; restarting the core\n");
+			WRITE_ONCE(core->recovery_pending, false);
+			ret = iris_core_recover(core);
+			if (ret)
+				dev_err(core->dev,
+					"restarting the core failed: %d\n", ret);
+		}
+	}
+
 	ret = iris_core_init(core);
+	if (ret && core->iris_platform_data->legacy_vpu5 &&
+	    core->state == IRIS_CORE_ERROR) {
+		dev_warn(core->dev,
+			 "core init failed (%d); power-cycling core\n", ret);
+		WRITE_ONCE(core->recovery_pending, false);
+		ret = iris_core_recover(core);
+	}
 	if (ret) {
 		dev_err(core->dev, "core init failed\n");
 		pm_runtime_put_sync(core->dev);
@@ -346,6 +375,10 @@ int iris_close(struct file *filp)
 	iris_check_num_queued_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	iris_remove_session(inst);
 	mutex_unlock(&inst->lock);
+	if (core->iris_platform_data->legacy_vpu5) {
+		iris_run_pending_core_recovery(core);
+		iris_pc_schedule(core);
+	}
 	v4l2_ctrl_handler_free(&inst->ctrl_handler);
 	v4l2_m2m_ctx_release(inst->m2m_ctx);
 	v4l2_m2m_release(inst->m2m_dev);

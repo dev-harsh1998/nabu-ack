@@ -35,6 +35,7 @@ enum domain_type {
 };
 
 struct qcom_ubwc_cfg_data;
+struct llcc_slice_desc;
 
 /**
  * struct iris_core - holds core parameters valid for all instances
@@ -81,6 +82,13 @@ struct qcom_ubwc_cfg_data;
  * @core_init_done: structure of signal completion for system response
  * @intr_status: interrupt status
  * @hw_powered: the hardware is powered up, its registers can be accessed
+ * @vpu_suspended: the firmware was power-collapsed and needs a re-boot
+ * @vpu_powered: the host power-on sequence ran and still needs undoing
+ * @recovery_pending: a fatal session error needs a core power-cycle
+ * @pc_work: delayed work that power-collapses an idle VPU5
+ * @llcc_slices: LLCC slice descriptors for the VPU5 system cache
+ * @llcc_active: the LLCC slices are active
+ * @syscache_set: the LLCC system cache resource was sent to firmware
  * @sys_error_handler: a delayed work for handling system fatal error
  * @instances: a list_head of all instances
  * @inst_fw_caps_dec: an array of supported instance capabilities by decoder
@@ -131,6 +139,13 @@ struct iris_core {
 	struct completion			core_init_done;
 	u32					intr_status;
 	bool					hw_powered;
+	bool					vpu_suspended;
+	bool					vpu_powered;
+	bool					recovery_pending;
+	struct delayed_work			pc_work;
+	struct llcc_slice_desc			*llcc_slices[2];
+	bool					llcc_active;
+	bool					syscache_set;
 	struct delayed_work			sys_error_handler;
 	struct list_head			instances;
 	/* encoder and decoder have overlapping caps, so two different arrays are required */
@@ -141,5 +156,6 @@ struct iris_core {
 
 int iris_core_init(struct iris_core *core);
 void iris_core_deinit(struct iris_core *core);
+int iris_core_recover(struct iris_core *core);
 
 #endif

@@ -6,6 +6,7 @@
 #include <linux/iopoll.h>
 #include <linux/pm_opp.h>
 #include <linux/reset.h>
+#include <linux/soc/qcom/llcc-qcom.h>
 
 #include "iris_core.h"
 #include "iris_instance.h"
@@ -271,6 +272,29 @@ void iris_vpu_power_off_hw(struct iris_core *core)
 
 void iris_vpu_power_off(struct iris_core *core)
 {
+	int i;
+
+	/*
+	 * SM8150: powering the VPU off twice unbalances the MVS genpds and
+	 * their clocks and makes every later power-on fail with -EINVAL.
+	 * The last-instance close and PM paths both call this, so make it
+	 * idempotent. Keep this distinct from vpu_suspended, which tracks
+	 * firmware power-collapse state.
+	 */
+	if (core->iris_platform_data->legacy_vpu5 && !core->vpu_powered)
+		return;
+	core->vpu_powered = false;
+
+	if (core->iris_platform_data->legacy_vpu5 && core->llcc_active) {
+		for (i = ARRAY_SIZE(core->llcc_slices) - 1; i >= 0; i--) {
+			llcc_slice_deactivate(core->llcc_slices[i]);
+			llcc_slice_putd(core->llcc_slices[i]);
+			core->llcc_slices[i] = NULL;
+		}
+		core->llcc_active = false;
+		core->syscache_set = false;
+	}
+
 	core->hw_powered = false;
 	iris_opp_set_rate(core->dev, 0);
 	core->iris_platform_data->vpu_ops->power_off_hw(core);
@@ -559,40 +583,68 @@ u64 iris_vpu3x_vpu4x_calculate_frequency(struct iris_inst *inst, size_t data_siz
 
 int iris_vpu_power_on(struct iris_core *core)
 {
+	bool defer_vcodec_power = core->iris_platform_data->defer_vcodec_power;
+	const struct vpu_ops *vpu_ops = core->iris_platform_data->vpu_ops;
 	u32 freq;
 	int ret;
+
+	/*
+	 * Account for the attempt before touching anything, so a partly
+	 * successful power-on is still undone by iris_vpu_power_off() and the
+	 * idempotence check stays consistent.
+	 */
+	core->vpu_powered = true;
 
 	ret = iris_set_icc_bw(core, INT_MAX);
 	if (ret)
 		goto err;
 
-	ret = core->iris_platform_data->vpu_ops->power_on_controller(core);
+	ret = vpu_ops->power_on_controller(core);
 	if (ret)
 		goto err_unvote_icc;
 
-	ret = core->iris_platform_data->vpu_ops->power_on_hw(core);
-	if (ret)
-		goto err_power_off_ctrl;
+	if (!defer_vcodec_power) {
+		ret = vpu_ops->power_on_hw(core);
+		if (ret)
+			goto err_power_off_ctrl;
+	}
 
 	freq = core->power.clk_freq ? core->power.clk_freq :
 				      (u32)ULONG_MAX;
 
-	iris_opp_set_rate(core->dev, freq);
+	ret = iris_opp_set_rate(core->dev, freq);
+	if (ret) {
+		if (!defer_vcodec_power)
+			goto err_power_off_hw;
+		goto err_clear_opp;
+	}
 
-	core->iris_platform_data->vpu_ops->set_preset_registers(core);
+	if (defer_vcodec_power) {
+		ret = vpu_ops->power_on_hw(core);
+		if (ret)
+			goto err_clear_opp;
+	}
 
-	core->iris_platform_data->vpu_ops->interrupt_init(core);
+	vpu_ops->set_preset_registers(core);
+
+	vpu_ops->interrupt_init(core);
 	core->intr_status = 0;
 	core->hw_powered = true;
 	enable_irq(core->irq);
 
 	return 0;
 
+err_power_off_hw:
+	vpu_ops->power_off_hw(core);
+err_clear_opp:
+	iris_opp_set_rate(core->dev, 0);
 err_power_off_ctrl:
-	core->iris_platform_data->vpu_ops->power_off_controller(core);
+	vpu_ops->power_off_controller(core);
 err_unvote_icc:
 	iris_unset_icc_bw(core);
 err:
+	core->vpu_powered = false;
+	core->hw_powered = false;
 	dev_err(core->dev, "power on failed\n");
 
 	return ret;

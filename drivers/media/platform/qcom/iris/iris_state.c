@@ -5,6 +5,7 @@
 
 #include <media/v4l2-mem2mem.h>
 
+#include "iris_common.h"
 #include "iris_instance.h"
 
 static bool iris_allow_inst_state_change(struct iris_inst *inst,
@@ -53,8 +54,11 @@ int iris_inst_change_state(struct iris_inst *inst,
 	if (inst->state == request_state)
 		return 0;
 
-	if (request_state == IRIS_INST_ERROR)
+	if (request_state == IRIS_INST_ERROR) {
+		if (inst->core->iris_platform_data->legacy_vpu5)
+			iris_request_core_recovery(inst);
 		goto change_state;
+	}
 
 	if (!iris_allow_inst_state_change(inst, request_state))
 		return -EINVAL;

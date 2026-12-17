@@ -319,6 +319,7 @@ static void iris_remove(struct platform_device *pdev)
 	up_write(&core->pm_ref_rwsem);
 
 	disable_delayed_work_sync(&core->sys_error_handler);
+	cancel_delayed_work_sync(&core->pc_work);
 
 	iris_core_deinit(core);
 
@@ -337,8 +338,8 @@ static void iris_sys_error_handler(struct work_struct *work)
 	struct iris_core *core =
 			container_of(work, struct iris_core, sys_error_handler.work);
 
-	iris_core_deinit(core);
-	iris_core_init(core);
+	iris_core_recover(core);
+	WRITE_ONCE(core->recovery_pending, false);
 }
 
 static int iris_probe(struct platform_device *pdev)
@@ -371,6 +372,7 @@ static int iris_probe(struct platform_device *pdev)
 
 	INIT_LIST_HEAD(&core->instances);
 	INIT_DELAYED_WORK(&core->sys_error_handler, iris_sys_error_handler);
+	INIT_DELAYED_WORK(&core->pc_work, iris_pc_handler);
 
 	core->reg_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(core->reg_base))
@@ -386,7 +388,9 @@ static int iris_probe(struct platform_device *pdev)
 	if (IS_ERR(core->ubwc_cfg))
 		return PTR_ERR(core->ubwc_cfg);
 
-	ret = devm_request_threaded_irq(core->dev, core->irq, NULL,
+	ret = devm_request_threaded_irq(core->dev, core->irq,
+					core->iris_platform_data->legacy_vpu5 ?
+						iris_hfi_isr : NULL,
 					iris_hfi_isr_handler,
 					IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN |
 					IRQF_ONESHOT,
@@ -431,6 +435,13 @@ static int iris_probe(struct platform_device *pdev)
 	pm_runtime_set_autosuspend_delay(core->dev, AUTOSUSPEND_DELAY_VALUE);
 	pm_runtime_use_autosuspend(core->dev);
 	pm_runtime_enable(core->dev);
+
+	/*
+	 * Legacy VPU5 power collapse is driven by pc_work (idle-triggered), so
+	 * runtime PM must not also try to suspend the core.
+	 */
+	if (core->iris_platform_data->legacy_vpu5)
+		pm_runtime_forbid(core->dev);
 
 	return 0;
 
@@ -503,6 +514,7 @@ static int iris_pm_freeze(struct device *dev)
 
 	/* Keep a system error from loading the firmware again */
 	disable_delayed_work_sync(&core->sys_error_handler);
+	cancel_delayed_work_sync(&core->pc_work);
 	iris_core_deinit(core);
 
 	ret = pm_runtime_force_suspend(dev);

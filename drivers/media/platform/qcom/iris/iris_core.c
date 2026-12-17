@@ -15,6 +15,15 @@ void iris_core_deinit(struct iris_core *core)
 {
 	int ret;
 
+	/*
+	 * The core starts in DEINIT and remains there while allow_fw_boot is
+	 * disabled. Do not resume power domains, issue PAS shutdown, or touch
+	 * VPU registers when no firmware/HFI state was ever initialized.
+	 */
+	if (core->iris_platform_data->legacy_vpu5 &&
+	    READ_ONCE(core->state) == IRIS_CORE_DEINIT)
+		return;
+
 	ret = pm_runtime_resume_and_get(core->dev);
 
 	mutex_lock(&core->lock);
@@ -25,12 +34,22 @@ void iris_core_deinit(struct iris_core *core)
 			iris_vpu_power_off(core);
 
 		iris_hfi_queues_deinit(core);
+		if (core->iris_platform_data->legacy_vpu5) {
+			cancel_delayed_work(&core->pc_work);
+			core->vpu_suspended = false;
+		}
 		core->state = IRIS_CORE_DEINIT;
 	}
 	mutex_unlock(&core->lock);
 
 	if (!ret)
 		pm_runtime_put_sync(core->dev);
+}
+
+int iris_core_recover(struct iris_core *core)
+{
+	iris_core_deinit(core);
+	return iris_core_init(core);
 }
 
 static int iris_wait_for_system_response(struct iris_core *core)
@@ -84,16 +103,33 @@ int iris_core_init(struct iris_core *core)
 	if (ret)
 		goto error_power_off;
 
+	/*
+	 * SM8150's secure VPU5 path needs the explicit remote-state resume used
+	 * by the legacy Venus driver after PAS authentication and before the
+	 * host programs HFI/CTRL_INIT.
+	 */
+	if (core->iris_platform_data->legacy_vpu5) {
+		ret = iris_set_hw_state(core, true);
+		if (ret) {
+			dev_err(core->dev,
+				"failed to resume secure VPU5 hardware state: %d\n",
+				ret);
+			goto error_unload_fw;
+		}
+	}
+
 	ret = iris_vpu_boot_firmware(core);
 	if (ret)
 		goto error_unload_fw;
 
-	ret = iris_vpu_switch_to_hwmode(core);
-	if (ret)
-		goto error_unload_fw;
+	if (!core->iris_platform_data->legacy_vpu5) {
+		ret = iris_vpu_switch_to_hwmode(core);
+		if (ret)
+			goto error_unload_fw;
 
-	if (vpu_ops->disable_arp)
-		vpu_ops->disable_arp(core);
+		if (vpu_ops->disable_arp)
+			vpu_ops->disable_arp(core);
+	}
 
 	core->iris_firmware_data->init_hfi_ops(core);
 	iris_session_init_caps(core);

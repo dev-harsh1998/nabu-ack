@@ -6,6 +6,7 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/sizes.h>
 
@@ -20,8 +21,6 @@
 #define WRAPPER_BASE_OFFS_VPU1				0x000e0000
 
 #define CPU_CS_A2HSOFTINTCLR_VPU1			(CPU_CS_BASE_OFFS_VPU1 + 0x1c)
-#define CPU_CS_VCICMD_VPU1				(CPU_CS_BASE_OFFS_VPU1 + 0x20)
-#define CPU_CS_VCICMD_ARP_OFF				BIT(0)
 
 #define CTRL_INIT_VPU1					(CPU_CS_BASE_OFFS_VPU1 + 0x48)
 #define CTRL_STATUS_VPU1				(CPU_CS_BASE_OFFS_VPU1 + 0x4c)
@@ -44,27 +43,18 @@
 
 #define WRAPPER_INTR_STATUS_VPU1			(WRAPPER_BASE_OFFS_VPU1 + 0x0c)
 #define WRAPPER_INTR_MASK_VPU1				(WRAPPER_BASE_OFFS_VPU1 + 0x10)
+#define WRAPPER_INTR_CLR_VPU1				(WRAPPER_BASE_OFFS_VPU1 + 0x14)
 #define WRAPPER_INTR_MASK_A2HWD_BMSK_VPU1		BIT(4)
 
-#define WRAPPER_VDEC_VENC_AHB_BRIDGE_SYNC_RESET_VPU1	(WRAPPER_BASE_OFFS_VPU1 + 0x64)
-
 #define WRAPPER_CPU_CLOCK_CONFIG_VPU1			(WRAPPER_BASE_OFFS_VPU1 + 0x2000)
-#define WRAPPER_CPU_AXI_HALT_VPU1			(WRAPPER_BASE_OFFS_VPU1 + 0x2008)
-#define WRAPPER_CPU_AXI_HALT_HALT			BIT(16)
-#define WRAPPER_CPU_AXI_HALT_STATUS_VPU1		(WRAPPER_BASE_OFFS_VPU1 + 0x200c)
-#define WRAPPER_CPU_AXI_HALT_STATUS_IDLE		BIT(24)
 #define WRAPPER_CPU_CGC_DIS_VPU1			(WRAPPER_BASE_OFFS_VPU1 + 0x2010)
 #define WRAPPER_CPU_STATUS_VPU1				(WRAPPER_BASE_OFFS_VPU1 + 0x2014)
 #define WRAPPER_CPU_STATUS_WFI				BIT(0)
 
+#define VPU1_AUX_POWER_DOMAIN_INDEX			2
+
 static void iris_vpu1_set_preset_registers(struct iris_core *core)
 {
-	u32 val;
-
-	val = readl(core->reg_base + WRAPPER_CPU_AXI_HALT_VPU1);
-	val &= ~WRAPPER_CPU_AXI_HALT_HALT;
-	writel(val, core->reg_base + WRAPPER_CPU_AXI_HALT_VPU1);
-
 	writel(0x0, core->reg_base + WRAPPER_CPU_CGC_DIS_VPU1);
 	writel(0x0, core->reg_base + WRAPPER_CPU_CLOCK_CONFIG_VPU1);
 }
@@ -74,8 +64,8 @@ static void iris_vpu1_interrupt_init(struct iris_core *core)
 	u32 mask_val;
 
 	mask_val = readl(core->reg_base + WRAPPER_INTR_MASK_VPU1);
-	mask_val &= ~(WRAPPER_INTR_MASK_A2HWD_BMSK_VPU1 |
-		      WRAPPER_INTR_MASK_A2HCPU_BMSK);
+	mask_val |= WRAPPER_INTR_MASK_A2HWD_BMSK_VPU1;
+	mask_val &= ~WRAPPER_INTR_MASK_A2HCPU_BMSK;
 	writel(mask_val, core->reg_base + WRAPPER_INTR_MASK_VPU1);
 }
 
@@ -158,6 +148,7 @@ static void iris_vpu1_clear_interrupt(struct iris_core *core)
 		core->intr_status |= intr_status;
 
 	writel(CLEAR_XTENSA2HOST_INTR, core->reg_base + CPU_CS_A2HSOFTINTCLR_VPU1);
+	writel(intr_status, core->reg_base + WRAPPER_INTR_CLR_VPU1);
 }
 
 static void iris_vpu1_mask_watchdog_interrupt(struct iris_core *core)
@@ -170,164 +161,190 @@ static void iris_vpu1_mask_watchdog_interrupt(struct iris_core *core)
 	writel(mask_val, core->reg_base + WRAPPER_INTR_MASK_VPU1);
 }
 
+static bool iris_vpu1_cpu_idle_and_pc_ready(struct iris_core *core)
+{
+	u32 ctrl_status = readl(core->reg_base + CTRL_STATUS_VPU1);
+	u32 cpu_status = readl(core->reg_base + WRAPPER_CPU_STATUS_VPU1);
+
+	return (cpu_status & WRAPPER_CPU_STATUS_WFI) &&
+	       (ctrl_status & CTRL_STATUS_PC_READY);
+}
+
 static int iris_vpu1_prepare_pc(struct iris_core *core)
 {
-	u32 wfi_status, idle_status, pc_ready;
-	u32 ctrl_status, val = 0;
+	u32 ctrl_status, cpu_status;
+	bool val;
 	int ret;
 
 	ctrl_status = readl(core->reg_base + CTRL_STATUS_VPU1);
-	pc_ready = ctrl_status & CTRL_STATUS_PC_READY;
-	idle_status = ctrl_status & CTRL_INIT_IDLE_MSG_BMSK;
-	if (pc_ready)
+	cpu_status = readl(core->reg_base + WRAPPER_CPU_STATUS_VPU1);
+
+	if (ctrl_status & CTRL_STATUS_PC_READY)
 		return 0;
 
-	wfi_status = readl(core->reg_base + WRAPPER_CPU_STATUS_VPU1);
-	wfi_status &= WRAPPER_CPU_STATUS_WFI;
-	if (!wfi_status || !idle_status)
-		goto skip_power_off;
+	/*
+	 * Only collapse when the firmware CPU is in WFI with the video core
+	 * idle; otherwise skip. The caller holds core->lock, so polling an
+	 * unavailable state here would stall every other path, including the
+	 * threaded IRQ the firmware needs to reach idle.
+	 */
+	if (!(cpu_status & WRAPPER_CPU_STATUS_WFI) ||
+	    !(ctrl_status & CTRL_INIT_IDLE_MSG_BMSK))
+		return -EBUSY;
 
 	ret = core->hfi_sys_ops->sys_pc_prep(core);
 	if (ret)
-		goto skip_power_off;
+		return ret;
 
-	ret = readl_poll_timeout(core->reg_base + CTRL_STATUS_VPU1, val,
-				 val & CTRL_STATUS_PC_READY, 250, 2500);
+	ret = readx_poll_timeout(iris_vpu1_cpu_idle_and_pc_ready, core, val,
+				 val, 1000, 150000);
 	if (ret)
-		goto skip_power_off;
+		dev_warn(core->dev, "power collapse: not ready (%d)\n", ret);
 
-	ret = readl_poll_timeout(core->reg_base + WRAPPER_CPU_STATUS_VPU1,
-				 val, val & WRAPPER_CPU_STATUS_WFI, 250, 2500);
-	if (ret)
-		goto skip_power_off;
-
-	return 0;
-
-skip_power_off:
-	ctrl_status = readl(core->reg_base + CTRL_STATUS_VPU1);
-	wfi_status = readl(core->reg_base + WRAPPER_CPU_STATUS_VPU1);
-	wfi_status &= WRAPPER_CPU_STATUS_WFI;
-	dev_err(core->dev, "skip power collapse, wfi=%#x, idle=%#x, pcr=%#x, ctrl=%#x\n",
-		wfi_status, idle_status, pc_ready, ctrl_status);
-
-	return -EAGAIN;
+	return ret;
 }
 
-static int iris_vpu1_set_hwmode(struct iris_core *core)
+static struct device *iris_vpu1_aux_pd(struct iris_core *core)
 {
-	writel(CORE_BRIDGE_SW_RESET | CORE_BRIDGE_HW_RESET_DISABLE,
-	       core->reg_base + WRAPPER_VDEC_VENC_AHB_BRIDGE_SYNC_RESET_VPU1);
-	writel(CORE_BRIDGE_HW_RESET_DISABLE,
-	       core->reg_base + WRAPPER_VDEC_VENC_AHB_BRIDGE_SYNC_RESET_VPU1);
-	writel(0x0,
-	       core->reg_base + WRAPPER_VDEC_VENC_AHB_BRIDGE_SYNC_RESET_VPU1);
+	if (core->iris_platform_data->pmdomain_tbl_size >
+	    VPU1_AUX_POWER_DOMAIN_INDEX)
+		return core->pmdomain_tbl->pd_devs[VPU1_AUX_POWER_DOMAIN_INDEX];
 
-	return dev_pm_genpd_set_hwmode(core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN], true);
-}
-
-static void iris_vpu1_disable_arp(struct iris_core *core)
-{
-	writel(CPU_CS_VCICMD_ARP_OFF, core->reg_base + CPU_CS_VCICMD_VPU1);
+	return NULL;
 }
 
 static int iris_vpu1_power_on_controller(struct iris_core *core)
 {
+	struct device *pd_dev =
+		core->pmdomain_tbl->pd_devs[IRIS_CTRL_POWER_DOMAIN];
 	u32 rst_tbl_size = core->iris_platform_data->clk_rst_tbl_size;
+	u32 i;
 	int ret;
 
-	ret = iris_enable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_CTRL_POWER_DOMAIN]);
-	if (ret)
+	ret = pm_runtime_resume_and_get(pd_dev);
+	if (ret < 0)
 		return ret;
 
-	ret = reset_control_bulk_assert(rst_tbl_size, core->resets);
-	if (ret)
-		goto err_disable_power;
+	for (i = 0; i < rst_tbl_size; i++) {
+		ret = reset_control_assert(core->resets[i].rstc);
+		if (ret)
+			goto err_put_pd;
 
-	usleep_range(150, 200);
+		usleep_range(150, 250);
 
-	ret = reset_control_bulk_deassert(rst_tbl_size, core->resets);
-	if (ret)
-		goto err_disable_power;
+		ret = reset_control_deassert(core->resets[i].rstc);
+		if (ret)
+			goto err_put_pd;
+	}
 
-	ret = iris_prepare_enable_clock(core, IRIS_AXI1_CLK);
+	ret = iris_prepare_enable_clock(core, IRIS_BUS_CLK);
 	if (ret)
-		goto err_disable_power;
+		goto err_put_pd;
+
+	ret = iris_prepare_enable_clock(core, IRIS_AXI_CLK);
+	if (ret)
+		goto err_disable_bus;
 
 	ret = iris_prepare_enable_clock(core, IRIS_CTRL_CLK);
 	if (ret)
-		goto err_disable_axi1_clock;
-
-	ret = iris_prepare_enable_clock(core, IRIS_AHB_CLK);
-	if (ret)
-		goto err_disable_ctrl_clock;
+		goto err_disable_axi;
 
 	return 0;
 
-err_disable_ctrl_clock:
-	iris_disable_unprepare_clock(core, IRIS_CTRL_CLK);
-err_disable_axi1_clock:
-	iris_disable_unprepare_clock(core, IRIS_AXI1_CLK);
-err_disable_power:
-	iris_disable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_CTRL_POWER_DOMAIN]);
+err_disable_axi:
+	iris_disable_unprepare_clock(core, IRIS_AXI_CLK);
+err_disable_bus:
+	iris_disable_unprepare_clock(core, IRIS_BUS_CLK);
+err_put_pd:
+	pm_runtime_put_sync(pd_dev);
 
 	return ret;
 }
 
 static int iris_vpu1_power_off_controller(struct iris_core *core)
 {
-	u32 val = 0;
-	int ret;
+	struct device *pd_dev =
+		core->pmdomain_tbl->pd_devs[IRIS_CTRL_POWER_DOMAIN];
 
-	val = readl(core->reg_base + WRAPPER_CPU_AXI_HALT_VPU1);
-	val |= WRAPPER_CPU_AXI_HALT_HALT;
-	writel(val, core->reg_base + WRAPPER_CPU_AXI_HALT_VPU1);
-
-	ret = readl_poll_timeout(core->reg_base + WRAPPER_CPU_AXI_HALT_STATUS_VPU1,
-				 val, val & WRAPPER_CPU_AXI_HALT_STATUS_IDLE,
-				 200, 2000);
-	if (ret)
-		dev_err(core->dev, "AXI bus port halt timeout\n");
-
-	iris_disable_unprepare_clock(core, IRIS_AHB_CLK);
 	iris_disable_unprepare_clock(core, IRIS_CTRL_CLK);
-	iris_disable_unprepare_clock(core, IRIS_AXI1_CLK);
-	iris_disable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_CTRL_POWER_DOMAIN]);
+	iris_disable_unprepare_clock(core, IRIS_AXI_CLK);
+	iris_disable_unprepare_clock(core, IRIS_BUS_CLK);
+	pm_runtime_put_sync(pd_dev);
 
 	return 0;
 }
 
 static int iris_vpu1_power_on_hw(struct iris_core *core)
 {
+	struct device *pd_dev =
+		core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN];
+	struct device *aux_pd_dev = iris_vpu1_aux_pd(core);
 	int ret;
 
-	ret = iris_enable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN]);
+	ret = pm_runtime_resume_and_get(pd_dev);
 	if (ret)
 		return ret;
 
-	ret = iris_prepare_enable_clock(core, IRIS_AXI_CLK);
+	if (aux_pd_dev) {
+		ret = pm_runtime_resume_and_get(aux_pd_dev);
+		if (ret)
+			goto err_put_pd;
+	}
+
+	ret = iris_prepare_enable_clock(core, IRIS_HW_AXI_CLK);
 	if (ret)
-		goto err_disable_power;
+		goto err_put_aux;
+
+	if (aux_pd_dev) {
+		ret = iris_prepare_enable_clock(core, IRIS_AUX_HW_AXI_CLK);
+		if (ret)
+			goto err_disable_hw_axi;
+	}
 
 	ret = iris_prepare_enable_clock(core, IRIS_HW_CLK);
 	if (ret)
-		goto err_disable_axi_clock;
+		goto err_disable_aux_axi;
+
+	if (aux_pd_dev) {
+		ret = iris_prepare_enable_clock(core, IRIS_AUX_HW_CLK);
+		if (ret)
+			goto err_disable_hw_clk;
+	}
 
 	return 0;
 
-err_disable_axi_clock:
-	iris_disable_unprepare_clock(core, IRIS_AXI_CLK);
-err_disable_power:
-	iris_disable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN]);
+err_disable_hw_clk:
+	iris_disable_unprepare_clock(core, IRIS_HW_CLK);
+err_disable_aux_axi:
+	if (aux_pd_dev)
+		iris_disable_unprepare_clock(core, IRIS_AUX_HW_AXI_CLK);
+err_disable_hw_axi:
+	iris_disable_unprepare_clock(core, IRIS_HW_AXI_CLK);
+err_put_aux:
+	if (aux_pd_dev)
+		pm_runtime_put_sync(aux_pd_dev);
+err_put_pd:
+	pm_runtime_put_sync(pd_dev);
 
 	return ret;
 }
 
 static void iris_vpu1_power_off_hw(struct iris_core *core)
 {
-	dev_pm_genpd_set_hwmode(core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN], false);
+	struct device *pd_dev =
+		core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN];
+	struct device *aux_pd_dev = iris_vpu1_aux_pd(core);
+
+	if (aux_pd_dev)
+		iris_disable_unprepare_clock(core, IRIS_AUX_HW_CLK);
 	iris_disable_unprepare_clock(core, IRIS_HW_CLK);
-	iris_disable_unprepare_clock(core, IRIS_AXI_CLK);
-	iris_disable_power_domains(core, core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN]);
+	if (aux_pd_dev)
+		iris_disable_unprepare_clock(core, IRIS_AUX_HW_AXI_CLK);
+	iris_disable_unprepare_clock(core, IRIS_HW_AXI_CLK);
+
+	if (aux_pd_dev)
+		pm_runtime_put_sync(aux_pd_dev);
+	pm_runtime_put_sync(pd_dev);
 }
 
 const struct vpu_ops iris_vpu1_ops = {
@@ -336,11 +353,9 @@ const struct vpu_ops iris_vpu1_ops = {
 	.power_off_controller = iris_vpu1_power_off_controller,
 	.power_on_controller = iris_vpu1_power_on_controller,
 	.calc_freq = iris_vpu2_calculate_frequency,
-	.set_hwmode = iris_vpu1_set_hwmode,
 	.set_preset_registers = iris_vpu1_set_preset_registers,
 	.interrupt_init = iris_vpu1_interrupt_init,
 	.mask_watchdog_interrupt = iris_vpu1_mask_watchdog_interrupt,
-	.disable_arp = iris_vpu1_disable_arp,
 	.boot_firmware = iris_vpu1_boot_firmware,
 	.raise_interrupt = iris_vpu1_raise_interrupt,
 	.clear_interrupt = iris_vpu1_clear_interrupt,
