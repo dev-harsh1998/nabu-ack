@@ -9,6 +9,9 @@
 #include "iris_instance.h"
 #include "iris_utils.h"
 
+#define IRIS1_4K_MBPF			NUM_MBS_PER_FRAME(2160, 3840)
+#define IRIS1_MAX_4K_SESSIONS		3
+
 bool iris_res_is_less_than(u32 width, u32 height,
 			   u32 ref_width, u32 ref_height)
 {
@@ -131,14 +134,29 @@ int iris_check_core_mbpf(struct iris_inst *inst)
 {
 	struct iris_core *core = inst->core;
 	struct iris_inst *instance;
-	u32 total_mbpf = 0;
+	u32 total_mbpf = 0, large_sessions = 0;
 
 	mutex_lock(&core->lock);
-	list_for_each_entry(instance, &core->instances, list)
-		total_mbpf += iris_get_mbpf(instance);
+	list_for_each_entry(instance, &core->instances, list) {
+		u32 mbpf = iris_get_mbpf(instance);
+
+		total_mbpf += mbpf;
+		if (core->iris_platform_data->legacy_vpu5 &&
+		    mbpf >= IRIS1_4K_MBPF)
+			large_sessions++;
+	}
 	mutex_unlock(&core->lock);
 
 	if (total_mbpf > core->iris_platform_data->max_core_mbpf)
+		return -ENOMEM;
+
+	/*
+	 * VIDEO.IR.1.2 exhausts its firmware VBUF object pool on a fourth
+	 * 4K-class capture session before any rate measurement can correct an
+	 * optimistic rate. Never expose the known-unsafe fourth allocation.
+	 */
+	if (core->iris_platform_data->legacy_vpu5 &&
+	    large_sessions > IRIS1_MAX_4K_SESSIONS)
 		return -ENOMEM;
 
 	return 0;

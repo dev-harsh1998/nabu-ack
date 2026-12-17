@@ -130,19 +130,31 @@ int iris_vb2_queue_setup(struct vb2_queue *q,
 		goto unlock;
 
 	if (!inst->once_per_session_set) {
+		if (core->iris_platform_data->legacy_vpu5)
+			iris_run_pending_core_recovery(core);
+
 		inst->once_per_session_set = true;
 
 		inst->fw_boot = READ_ONCE(core->fw_boot);
 		ret = inst->hfi_session_ops->session_open(inst);
 		if (ret) {
+			if (core->iris_platform_data->legacy_vpu5) {
+				inst->once_per_session_set = false;
+				iris_request_core_recovery(inst);
+			}
 			ret = -EINVAL;
 			dev_err(core->dev, "session open failed\n");
 			goto unlock;
 		}
 
 		ret = iris_inst_change_state(inst, IRIS_INST_INIT);
-		if (ret)
+		if (ret) {
+			if (core->iris_platform_data->legacy_vpu5) {
+				inst->once_per_session_set = false;
+				iris_request_core_recovery(inst);
+			}
 			goto unlock;
+		}
 	}
 
 	if (inst->domain == DECODER && !V4L2_TYPE_IS_OUTPUT(q->type))

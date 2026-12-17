@@ -227,6 +227,8 @@ int iris_vdec_enum_fmt(struct iris_inst *inst, struct v4l2_fmtdesc *f)
 
 int iris_vdec_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 {
+	const struct platform_inst_caps *caps =
+		inst->core->iris_platform_data->inst_caps;
 	struct v4l2_pix_format_mplane *pixmp = &f->fmt.pix_mp;
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
 	struct v4l2_format *f_inst;
@@ -242,6 +244,18 @@ int iris_vdec_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 			f->fmt.pix_mp.width = f_inst->fmt.pix_mp.width;
 			f->fmt.pix_mp.height = f_inst->fmt.pix_mp.height;
 			f->fmt.pix_mp.pixelformat = f_inst->fmt.pix_mp.pixelformat;
+		}
+		/*
+		 * OUTPUT dimensions are hints until the first source-change
+		 * event. Return supported allocation dimensions instead of
+		 * accepting an out-of-range hint here and rejecting it later at
+		 * REQBUFS.
+		 */
+		if (inst->core->iris_platform_data->legacy_vpu5) {
+			pixmp->width = clamp(pixmp->width, caps->min_frame_width,
+					     caps->max_frame_width);
+			pixmp->height = clamp(pixmp->height, caps->min_frame_height,
+					      caps->max_frame_height);
 		}
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
