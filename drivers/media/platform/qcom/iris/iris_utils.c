@@ -96,6 +96,10 @@ int iris_wait_for_session_response(struct iris_inst *inst, bool is_flush)
 	if (!ret) {
 		struct iris_core *core = inst->core;
 
+		dev_err(core->dev,
+			"session response timeout (flush=%u pending=%u state=%u substate=%#x)\n",
+			is_flush, inst->flush_responses_pending,
+			inst->state, inst->sub_state);
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		if (core->state == IRIS_CORE_INIT) {
 			dev_err(core->dev, "firmware not responding, restarting it\n");
@@ -104,6 +108,10 @@ int iris_wait_for_session_response(struct iris_inst *inst, bool is_flush)
 		}
 		return -ETIMEDOUT;
 	}
+
+	if (inst->core->iris_platform_data->legacy_vpu5 &&
+	    READ_ONCE(inst->core->state) == IRIS_CORE_ERROR)
+		return -EIO;
 
 	return 0;
 }

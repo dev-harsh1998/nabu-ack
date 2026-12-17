@@ -505,6 +505,34 @@ exit:
 	return ret;
 }
 
+static int __maybe_unused iris_pm_sleep_suspend(struct device *dev)
+{
+	struct iris_core *core = dev_get_drvdata(dev);
+
+	if (core->iris_platform_data->legacy_vpu5)
+		return iris_pm_suspend(dev);
+
+	return pm_runtime_force_suspend(dev);
+}
+
+static int __maybe_unused iris_pm_sleep_resume(struct device *dev)
+{
+	struct iris_core *core = dev_get_drvdata(dev);
+
+	if (core->iris_platform_data->legacy_vpu5) {
+		mutex_lock(&core->lock);
+		if (core->state == IRIS_CORE_INIT &&
+		    core->vpu_suspended && list_empty(&core->instances)) {
+			mutex_unlock(&core->lock);
+			return 0;
+		}
+		mutex_unlock(&core->lock);
+		return iris_pm_resume(dev);
+	}
+
+	return pm_runtime_force_resume(dev);
+}
+
 /*
  * Neither the firmware nor its TrustZone authentication survive hibernation,
  * so do not let the image hold an initialized core.
@@ -546,11 +574,11 @@ static int iris_pm_thaw(struct device *dev)
 }
 
 static const struct dev_pm_ops iris_pm_ops = {
-	.suspend = pm_sleep_ptr(pm_runtime_force_suspend),
-	.resume = pm_sleep_ptr(pm_runtime_force_resume),
+	.suspend = pm_sleep_ptr(iris_pm_sleep_suspend),
+	.resume = pm_sleep_ptr(iris_pm_sleep_resume),
 	.freeze = pm_sleep_ptr(iris_pm_freeze),
 	.thaw = pm_sleep_ptr(iris_pm_thaw),
-	.poweroff = pm_sleep_ptr(pm_runtime_force_suspend),
+	.poweroff = pm_sleep_ptr(iris_pm_sleep_suspend),
 	.restore = pm_sleep_ptr(iris_pm_thaw),
 	SET_RUNTIME_PM_OPS(iris_pm_suspend, iris_pm_resume, NULL)
 };

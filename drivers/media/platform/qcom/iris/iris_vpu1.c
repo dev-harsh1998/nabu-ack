@@ -225,16 +225,23 @@ static int iris_vpu1_power_on_controller(struct iris_core *core)
 	if (ret < 0)
 		return ret;
 
-	for (i = 0; i < rst_tbl_size; i++) {
-		ret = reset_control_assert(core->resets[i].rstc);
-		if (ret)
-			goto err_put_pd;
+	/*
+	 * Only assert the controller/bus BCRs on cold core init before
+	 * iris_fw_load(). Asserting VIDEO_CC_MVSC_CORE_CLK_BCR during power
+	 * collapse resume wipes TZ-configured Venus boot/remap state.
+	 */
+	if (!core->vpu_suspended) {
+		for (i = 0; i < rst_tbl_size; i++) {
+			ret = reset_control_assert(core->resets[i].rstc);
+			if (ret)
+				goto err_put_pd;
 
-		usleep_range(150, 250);
+			usleep_range(150, 250);
 
-		ret = reset_control_deassert(core->resets[i].rstc);
-		if (ret)
-			goto err_put_pd;
+			ret = reset_control_deassert(core->resets[i].rstc);
+			if (ret)
+				goto err_put_pd;
+		}
 	}
 
 	ret = iris_prepare_enable_clock(core, IRIS_BUS_CLK);

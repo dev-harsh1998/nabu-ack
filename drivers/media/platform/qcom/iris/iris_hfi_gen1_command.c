@@ -312,7 +312,8 @@ static int iris_hfi_gen1_session_close(struct iris_inst *inst)
 {
 	struct hfi_session_pkt packet;
 
-	iris_release_queued_internal_buffers(inst);
+	if (!inst->core->iris_platform_data->legacy_vpu5)
+		iris_release_queued_internal_buffers(inst);
 
 	iris_hfi_gen1_packet_session_cmd(inst, &packet, HFI_CMD_SYS_SESSION_END);
 
@@ -418,17 +419,20 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			bool legacy_vpu5 =
 				inst->core->iris_platform_data->legacy_vpu5;
 
-			reinit_completion(&inst->flush_completion);
+			if (!legacy_vpu5) {
+				reinit_completion(&inst->flush_completion);
 
-			flush_pkt.shdr.hdr.size = sizeof(struct hfi_session_flush_pkt);
-			flush_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_FLUSH;
-			flush_pkt.shdr.session_id = inst->session_id;
-			flush_pkt.flush_type = HFI_FLUSH_ALL;
+				flush_pkt.shdr.hdr.size = sizeof(struct hfi_session_flush_pkt);
+				flush_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_FLUSH;
+				flush_pkt.shdr.session_id = inst->session_id;
+				flush_pkt.flush_type = HFI_FLUSH_ALL;
 
-			ret = iris_hfi_queue_cmd_write(inst, &flush_pkt, flush_pkt.shdr.hdr.size);
-			if (!ret) {
-				inst->flush_responses_pending++;
-				iris_wait_for_session_response(inst, true);
+				ret = iris_hfi_queue_cmd_write(inst, &flush_pkt,
+							       flush_pkt.shdr.hdr.size);
+				if (!ret) {
+					inst->flush_responses_pending++;
+					iris_wait_for_session_response(inst, true);
+				}
 			}
 
 			/*
