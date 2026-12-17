@@ -72,12 +72,8 @@ static int iris_add_session(struct iris_inst *inst)
 	list_for_each_entry(iter, &core->instances, list)
 		count++;
 
-	if (count >= core->iris_platform_data->max_session_count) {
-		mutex_unlock(&core->lock);
-		return -EBUSY;
-	}
-
-	list_add_tail(&inst->list, &core->instances);
+	if (count < core->iris_platform_data->max_session_count)
+		list_add_tail(&inst->list, &core->instances);
 	mutex_unlock(&core->lock);
 
 	return 0;
