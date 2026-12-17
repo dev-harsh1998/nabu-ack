@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2026 Robert Ijtsma <robertijtsma@xxxxxxxxx>
+ * Copyright (c) 2026 Robert Ijtsma <robertijtsma@gmail.com>
  */
 
 #include <linux/bits.h>
