@@ -33,9 +33,11 @@
 #define QTBL_ENABLE					BIT(0)
 #define QTBL_ADDR_VPU1					(CPU_CS_BASE_OFFS_VPU1 + 0x54)
 #define SFR_ADDR_VPU1					(CPU_CS_BASE_OFFS_VPU1 + 0x5c)
-#define MMAP_ADDR_VPU1					(CPU_CS_BASE_OFFS_VPU1 + 0x60)
 #define UC_REGION_ADDR_VPU1				(CPU_CS_BASE_OFFS_VPU1 + 0x64)
 #define UC_REGION_SIZE_VPU1				(CPU_CS_BASE_OFFS_VPU1 + 0x68)
+#define DSP_QTBL_ADDR_VPU1				(CPU_CS_BASE_OFFS_VPU1 + 0x34)
+#define DSP_UC_REGION_ADDR_VPU1				(CPU_CS_BASE_OFFS_VPU1 + 0x38)
+#define DSP_UC_REGION_SIZE_VPU1				(CPU_CS_BASE_OFFS_VPU1 + 0x3c)
 
 #define CPU_IC_SOFTINT_VPU1				(CPU_IC_BASE_OFFS_VPU1 + 0x18)
 #define CPU_IC_SOFTINT_H2A_BMSK_VPU1			BIT(15)
@@ -79,24 +81,31 @@ static void iris_vpu1_interrupt_init(struct iris_core *core)
 
 static void iris_vpu1_setup_ucregion_memory_map(struct iris_core *core)
 {
-	u32 queue_size, value;
+	u32 queue_size, region_size, value;
 
 	/* Iris hardware requires 4K queue alignment */
-	queue_size = ALIGN(sizeof(struct iris_hfi_queue_table_header) +
-			   (IFACEQ_QUEUE_SIZE * IFACEQ_NUMQ), SZ_4K);
+	queue_size = ALIGN(iris_hfi_queue_table_size(core) +
+			   (iris_hfi_queue_size(core) * IFACEQ_NUMQ), SZ_4K);
 
 	value = (u32)core->iface_q_table_daddr;
 	writel(value, core->reg_base + UC_REGION_ADDR_VPU1);
 
 	/* Iris hardware requires 1M UC region alignment */
-	value = ALIGN(SFR_SIZE + queue_size, SZ_1M);
-	writel(value, core->reg_base + UC_REGION_SIZE_VPU1);
+	region_size = ALIGN(SFR_SIZE + queue_size, SZ_1M);
+	writel(region_size, core->reg_base + UC_REGION_SIZE_VPU1);
 
 	value = (u32)core->iface_q_table_daddr;
 	writel(value, core->reg_base + QTBL_ADDR_VPU1);
-
 	writel(QTBL_ENABLE, core->reg_base + QTBL_INFO_VPU1);
-	writel(0x0, core->reg_base + MMAP_ADDR_VPU1);
+
+	/*
+	 * Iris1 has a second HFI queue view for its DSP. Qualcomm's downstream
+	 * SM8150 driver initializes it with the CPU queues by default even when
+	 * CVP is unused.
+	 */
+	writel(value, core->reg_base + DSP_QTBL_ADDR_VPU1);
+	writel(value, core->reg_base + DSP_UC_REGION_ADDR_VPU1);
+	writel(region_size, core->reg_base + DSP_UC_REGION_SIZE_VPU1);
 
 	if (core->sfr_daddr) {
 		value = (u32)core->sfr_daddr + core->iris_firmware_data->core_arch;
