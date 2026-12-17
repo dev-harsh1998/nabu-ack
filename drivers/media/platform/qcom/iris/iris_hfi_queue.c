@@ -370,6 +370,7 @@ int iris_hfi_queues_init(struct iris_core *core)
 	}
 
 	 /* Write sfr size in first word to be used by firmware */
+	memset(core->sfr_vaddr, 0, SFR_SIZE);
 	*((u32 *)core->sfr_vaddr) = SFR_SIZE;
 
 	if (core->iris_platform_data->legacy_vpu5)

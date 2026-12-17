@@ -846,6 +846,19 @@ int iris_vdec_start_cmd(struct iris_inst *inst)
 		return -EINVAL;
 	}
 
+	if (inst->core->iris_platform_data->legacy_vpu5) {
+		if (inst->state == IRIS_INST_STREAMING &&
+		    !(inst->sub_state &
+		      (IRIS_INST_SUB_DRC | IRIS_INST_SUB_DRAIN)))
+			return 0;
+
+		if (inst->flush_responses_pending) {
+			ret = iris_wait_for_session_response(inst, true);
+			if (ret)
+				return ret;
+		}
+	}
+
 	if (inst->capture_setup_pending &&
 	    inst->sub_state & IRIS_INST_SUB_FIRST_IPSC)
 		return iris_vdec_setup_pending_capture(inst);

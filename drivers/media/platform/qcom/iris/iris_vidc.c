@@ -161,6 +161,7 @@ int iris_open(struct file *filp)
 {
 	struct iris_core *core = video_drvdata(filp);
 	struct video_device *vdev;
+	bool legacy_vpu5 = core->iris_platform_data->legacy_vpu5;
 	struct iris_inst *inst;
 	u32 session_type;
 	int ret;
@@ -176,39 +177,36 @@ int iris_open(struct file *filp)
 	else
 		return -EINVAL;
 
+	if (legacy_vpu5) {
+		atomic_inc(&core->open_in_progress);
+		cancel_delayed_work_sync(&core->pc_work);
+	}
+
 	down_read(&core->pm_ref_rwsem);
 	if (core->removing) {
 		up_read(&core->pm_ref_rwsem);
+		if (legacy_vpu5)
+			atomic_dec(&core->open_in_progress);
 		return -ENODEV;
 	}
 
 	ret = pm_runtime_resume_and_get(core->dev);
 	if (ret < 0) {
 		up_read(&core->pm_ref_rwsem);
+		if (legacy_vpu5)
+			atomic_dec(&core->open_in_progress);
 		return ret;
 	}
 
-	if (core->iris_platform_data->legacy_vpu5) {
+	if (legacy_vpu5) {
 		mutex_lock(&core->recovery_lock);
-		ret = iris_pc_resume(core);
-		if (ret) {
+		ret = iris_core_init(core);
+		if (ret && READ_ONCE(core->state) == IRIS_CORE_ERROR) {
 			dev_warn(core->dev,
-				 "failed to resume from power collapse; restarting the core\n");
+				 "core init failed (%d); power-cycling core\n", ret);
 			ret = iris_core_recover(core);
 			if (!ret)
 				WRITE_ONCE(core->recovery_pending, false);
-			else
-				dev_err(core->dev,
-					"restarting the core failed: %d\n", ret);
-		} else {
-			ret = iris_core_init(core);
-			if (ret && READ_ONCE(core->state) == IRIS_CORE_ERROR) {
-				dev_warn(core->dev,
-					 "core init failed (%d); power-cycling core\n", ret);
-				ret = iris_core_recover(core);
-				if (!ret)
-					WRITE_ONCE(core->recovery_pending, false);
-			}
 		}
 		mutex_unlock(&core->recovery_lock);
 	} else {
@@ -218,6 +216,8 @@ int iris_open(struct file *filp)
 		dev_err(core->dev, "core init failed\n");
 		pm_runtime_put_sync(core->dev);
 		up_read(&core->pm_ref_rwsem);
+		if (legacy_vpu5)
+			atomic_dec(&core->open_in_progress);
 		return ret;
 	}
 
@@ -226,8 +226,10 @@ int iris_open(struct file *filp)
 
 	inst = core->hfi_sys_ops->sys_get_instance();
 	if (!inst) {
-		if (core->iris_platform_data->legacy_vpu5)
+		if (legacy_vpu5) {
+			atomic_dec(&core->open_in_progress);
 			iris_pc_schedule(core);
+		}
 		return -ENOMEM;
 	}
 
@@ -280,6 +282,9 @@ int iris_open(struct file *filp)
 	if (ret)
 		goto fail_free_ctrls;
 
+	if (legacy_vpu5)
+		atomic_dec(&core->open_in_progress);
+
 	inst->fh.m2m_ctx = inst->m2m_ctx;
 
 	return 0;
@@ -297,8 +302,10 @@ fail_v4l2_fh_deinit:
 	mutex_destroy(&inst->ctx_q_lock);
 	mutex_destroy(&inst->lock);
 	kfree(inst);
-	if (core->iris_platform_data->legacy_vpu5)
+	if (legacy_vpu5) {
+		atomic_dec(&core->open_in_progress);
 		iris_pc_schedule(core);
+	}
 
 	return ret;
 }

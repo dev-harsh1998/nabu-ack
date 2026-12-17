@@ -67,6 +67,9 @@ static int iris_init_power_domains(struct iris_core *core)
 	if (ret < 0)
 		return ret;
 
+	if (core->iris_platform_data->legacy_vpu5)
+		iris_opp_pd_data.pd_flags |= PD_FLAG_DEV_LINK_ON;
+
 	ret =  devm_pm_domain_attach_list(core->dev, &iris_opp_pd_data, &core->opp_pmdomain_tbl);
 	/* backwards compatibility for incomplete ABI SM8250 */
 	if (ret == -ENODEV &&
@@ -471,7 +474,7 @@ static int __maybe_unused iris_pm_suspend(struct device *dev)
 	core = dev_get_drvdata(dev);
 
 	if (core->iris_platform_data->legacy_vpu5)
-		cancel_delayed_work_sync(&core->pc_work);
+		return 0;
 
 	mutex_lock(&core->lock);
 	if (core->state != IRIS_CORE_INIT)
@@ -492,6 +495,9 @@ static int __maybe_unused iris_pm_resume(struct device *dev)
 
 	core = dev_get_drvdata(dev);
 
+	if (core->iris_platform_data->legacy_vpu5)
+		return 0;
+
 	mutex_lock(&core->lock);
 	if (core->state != IRIS_CORE_INIT)
 		goto exit;
@@ -509,8 +515,26 @@ static int __maybe_unused iris_pm_sleep_suspend(struct device *dev)
 {
 	struct iris_core *core = dev_get_drvdata(dev);
 
-	if (core->iris_platform_data->legacy_vpu5)
-		return iris_pm_suspend(dev);
+	if (core->iris_platform_data->legacy_vpu5) {
+		bool should_deinit = false;
+
+		cancel_delayed_work_sync(&core->pc_work);
+
+		mutex_lock(&core->recovery_lock);
+		mutex_lock(&core->lock);
+		if (core->state != IRIS_CORE_DEINIT && !core->removing &&
+		    list_empty(&core->instances) &&
+		    !atomic_read(&core->open_in_progress))
+			should_deinit = true;
+		mutex_unlock(&core->lock);
+
+		if (should_deinit) {
+			iris_core_deinit(core);
+			WRITE_ONCE(core->recovery_pending, false);
+		}
+		mutex_unlock(&core->recovery_lock);
+		return 0;
+	}
 
 	return pm_runtime_force_suspend(dev);
 }
@@ -519,16 +543,8 @@ static int __maybe_unused iris_pm_sleep_resume(struct device *dev)
 {
 	struct iris_core *core = dev_get_drvdata(dev);
 
-	if (core->iris_platform_data->legacy_vpu5) {
-		mutex_lock(&core->lock);
-		if (core->state == IRIS_CORE_INIT &&
-		    core->vpu_suspended && list_empty(&core->instances)) {
-			mutex_unlock(&core->lock);
-			return 0;
-		}
-		mutex_unlock(&core->lock);
-		return iris_pm_resume(dev);
-	}
+	if (core->iris_platform_data->legacy_vpu5)
+		return 0;
 
 	return pm_runtime_force_resume(dev);
 }

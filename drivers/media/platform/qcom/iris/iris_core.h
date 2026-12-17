@@ -86,6 +86,7 @@ struct llcc_slice_desc;
  * @vpu_powered: the host power-on sequence ran and still needs undoing
  * @recovery_pending: a fatal session error needs a core power-cycle
  * @recovery_lock: serialises legacy core recovery against session open
+ * @open_in_progress: count of legacy opens between core init and add_session
  * @pc_work: delayed work that power-collapses an idle VPU5
  * @pc_retry_count: consecutive -EBUSY power-collapse retries
  * @llcc_slices: LLCC slice descriptors for the VPU5 system cache
@@ -145,6 +146,7 @@ struct iris_core {
 	bool					vpu_powered;
 	bool					recovery_pending;
 	struct mutex				recovery_lock;
+	atomic_t				open_in_progress;
 	struct delayed_work			pc_work;
 	u32					pc_retry_count;
 	struct llcc_slice_desc			*llcc_slices[2];

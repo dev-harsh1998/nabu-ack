@@ -20,27 +20,14 @@ void iris_core_deinit(struct iris_core *core)
 	 * disabled. Do not resume power domains, issue PAS shutdown, or touch
 	 * VPU registers when no firmware/HFI state was ever initialized.
 	 */
-	if (core->iris_platform_data->legacy_vpu5) {
-		if (READ_ONCE(core->state) == IRIS_CORE_DEINIT)
-			return;
-		cancel_delayed_work_sync(&core->pc_work);
-	}
+	if (core->iris_platform_data->legacy_vpu5 &&
+	    READ_ONCE(core->state) == IRIS_CORE_DEINIT)
+		return;
 
 	ret = pm_runtime_resume_and_get(core->dev);
 
 	mutex_lock(&core->lock);
 	if (core->state != IRIS_CORE_DEINIT) {
-		/*
-		 * Runtime PM is forbidden on legacy VPU5, so power the VPU back
-		 * on before PAS shutdown if pc_work already collapsed it.
-		 */
-		if (core->iris_platform_data->legacy_vpu5 &&
-		    core->vpu_suspended) {
-			if (iris_vpu_power_on(core))
-				dev_warn(core->dev,
-					 "power-on before fw unload failed\n");
-		}
-
 		iris_fw_unload(core);
 
 		if (!ret || core->iris_platform_data->legacy_vpu5)
@@ -48,6 +35,7 @@ void iris_core_deinit(struct iris_core *core)
 
 		iris_hfi_queues_deinit(core);
 		if (core->iris_platform_data->legacy_vpu5) {
+			cancel_delayed_work(&core->pc_work);
 			core->vpu_suspended = false;
 			core->pc_retry_count = 0;
 		}

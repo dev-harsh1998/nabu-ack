@@ -452,6 +452,18 @@ static void iris_hfi_gen1_sys_error(struct iris_core *core)
 	core->state = IRIS_CORE_ERROR;
 
 	mutex_lock(&core->lock);
+	if (core->iris_platform_data->legacy_vpu5 && core->sfr_vaddr) {
+		char sfr_msg[256];
+		const char *sfr_data = (const char *)core->sfr_vaddr + sizeof(u32);
+
+		memcpy(sfr_msg, sfr_data, sizeof(sfr_msg) - 1);
+		sfr_msg[sizeof(sfr_msg) - 1] = '\0';
+		if (sfr_msg[0])
+			dev_err(core->dev, "Iris1 SFR: %s\n", sfr_msg);
+		else
+			dev_err(core->dev, "Iris1 SFR: empty (size=%u)\n",
+				*(u32 *)core->sfr_vaddr);
+	}
 	list_for_each_entry(instance, &core->instances, list) {
 		iris_inst_change_state(instance, IRIS_INST_ERROR);
 		if (core->iris_platform_data->legacy_vpu5) {
@@ -643,7 +655,15 @@ static void iris_hfi_gen1_session_etb_done(struct iris_inst *inst, void *packet)
 
 error:
 	iris_inst_change_state(inst, IRIS_INST_ERROR);
-	dev_err(inst->core->dev, "error in etb done\n");
+	if (inst->core->iris_platform_data->legacy_vpu5)
+		dev_err(inst->core->dev,
+			"error in etb done: tag=%u packet=%#x offset=%u filled=%u err=%#x state=%u substate=%#x closing=%u streamoff=%u\n",
+			pkt->input_tag, pkt->packet_buffer, pkt->offset,
+			pkt->filled_len, pkt->shdr.error_type, inst->state,
+			inst->sub_state, inst->closing,
+			inst->streamoff_pending);
+	else
+		dev_err(inst->core->dev, "error in etb done\n");
 }
 
 /*
@@ -1179,8 +1199,15 @@ static void iris_hfi_gen1_handle_response(struct iris_core *core, void *response
 					 HFI_ERR_SESSION_INCORRECT_STATE_OPERATION)
 					ignore_error = true;
 			}
-			if (shdr->error_type != HFI_ERR_NONE && !ignore_error)
+			if (shdr->error_type != HFI_ERR_NONE && !ignore_error) {
+				if (core->iris_platform_data->legacy_vpu5)
+					dev_err(dev,
+						"Iris1 response error: type=%#x session=%#x error=%#x state=%u substate=%#x streamoff=%u\n",
+						hdr->pkt_type, shdr->shdr.session_id,
+						shdr->error_type, inst->state,
+						inst->sub_state, inst->streamoff_pending);
 				iris_inst_change_state(inst, IRIS_INST_ERROR);
+			}
 
 			if (pkt_info->pkt == HFI_MSG_SESSION_FLUSH) {
 				if (!(--inst->flush_responses_pending))

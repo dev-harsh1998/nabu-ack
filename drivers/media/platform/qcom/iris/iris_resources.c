@@ -63,9 +63,12 @@ int iris_unset_icc_bw(struct iris_core *core)
 
 int iris_opp_set_rate(struct device *dev, unsigned long freq)
 {
-	struct dev_pm_opp *opp __free(put_opp) =
-		devfreq_recommended_opp(dev, &freq, 0);
+	struct dev_pm_opp *opp __free(put_opp) = NULL;
 
+	if (!freq)
+		return dev_pm_opp_set_opp(dev, NULL);
+
+	opp = devfreq_recommended_opp(dev, &freq, 0);
 	if (IS_ERR(opp))
 		return PTR_ERR(opp);
 

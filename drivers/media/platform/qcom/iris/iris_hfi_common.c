@@ -163,95 +163,21 @@ irqreturn_t iris_hfi_isr_handler(int irq, void *data)
 }
 
 /*
- * SM8150 VPU5 power collapse is driven by pc_work instead of runtime PM: a
- * delayed work item power-collapses the VPU only when no session is open, and
- * the next user operation resumes it. Serialising this under core->lock avoids
- * the runtime-PM race that wedged the firmware on resume.
+ * SM8150 VPU5 idle shutdown is driven by pc_work instead of runtime PM: once
+ * no session is open for IRIS_PC_DELAY_MS, deinitialize the core cleanly via
+ * PAS shutdown and power off all GDSCs/clocks/OPP/LLCC. The next open performs
+ * a clean cold iris_core_init(), avoiding SM8150 warm-resume SMMU faults.
  */
 #define IRIS_PC_DELAY_MS	2000
-#define IRIS_PC_MAX_RETRIES	5
-
-static int iris_pc_enter(struct iris_core *core)
-{
-	int ret;
-
-	ret = iris_vpu_prepare_pc(core);
-	if (ret) {
-		dev_dbg(core->dev, "power collapse: prepare failed %d\n", ret);
-		return ret;
-	}
-
-	ret = iris_set_hw_state(core, false);
-	if (ret)
-		return ret;
-
-	iris_vpu_power_off(core);
-	core->vpu_suspended = true;
-	core->pc_retry_count = 0;
-	dev_dbg(core->dev, "VPU entered power collapse\n");
-
-	return 0;
-}
-
-static int iris_pc_exit(struct iris_core *core)
-{
-	int ret;
-
-	if (!core->vpu_suspended)
-		return 0;
-
-	ret = iris_vpu_power_on(core);
-	if (ret)
-		goto error;
-
-	ret = iris_set_hw_state(core, true);
-	if (ret)
-		goto err_power_off;
-
-	ret = iris_vpu_boot_firmware(core);
-	if (ret)
-		goto err_suspend_hw;
-
-	core->vpu_suspended = false;
-	dev_dbg(core->dev, "VPU resumed from power collapse\n");
-
-	return 0;
-
-err_suspend_hw:
-	iris_set_hw_state(core, false);
-err_power_off:
-	iris_vpu_power_off(core);
-error:
-	dev_err(core->dev, "failed to resume from power collapse\n");
-
-	return -EBUSY;
-}
-
-int iris_pc_resume(struct iris_core *core)
-{
-	int ret = 0;
-
-	if (!core->iris_platform_data->legacy_vpu5 || !power_collapse)
-		return 0;
-
-	cancel_delayed_work_sync(&core->pc_work);
-
-	mutex_lock(&core->lock);
-	core->pc_retry_count = 0;
-	if (core->vpu_suspended)
-		ret = iris_pc_exit(core);
-	mutex_unlock(&core->lock);
-
-	return ret;
-}
 
 static void iris_pc_schedule_locked(struct iris_core *core)
 {
 	if (!core->iris_platform_data->legacy_vpu5 || !power_collapse)
 		return;
 
-	if (core->removing || core->state != IRIS_CORE_INIT ||
-	    core->vpu_suspended || !list_empty(&core->instances))
+	if (core->removing || core->state == IRIS_CORE_DEINIT ||
+	    !list_empty(&core->instances) ||
+	    atomic_read(&core->open_in_progress))
 		return;
 
 	queue_delayed_work(system_wq, &core->pc_work,
@@ -273,27 +199,25 @@ void iris_pc_handler(struct work_struct *work)
 {
 	struct iris_core *core =
 		container_of(work, struct iris_core, pc_work.work);
-	int ret;
+	bool should_deinit = false;
 
+	down_read(&core->pm_ref_rwsem);
+	mutex_lock(&core->recovery_lock);
 	mutex_lock(&core->lock);
-	if (core->state != IRIS_CORE_INIT || core->removing ||
-	    core->vpu_suspended || !list_empty(&core->instances))
-		goto unlock;
-
-	ret = iris_pc_enter(core);
-	if (ret == -EBUSY && core->pc_retry_count < IRIS_PC_MAX_RETRIES) {
-		core->pc_retry_count++;
-		dev_dbg(core->dev,
-			"skip VPU power collapse (%d), retry %u/%u\n",
-			ret, core->pc_retry_count, IRIS_PC_MAX_RETRIES);
-		iris_pc_schedule_locked(core);
-	} else if (ret) {
-		dev_warn(core->dev,
-			 "skip VPU power collapse (%d); pausing retries until next idle\n",
-			 ret);
-	}
-unlock:
+	if (core->state != IRIS_CORE_DEINIT && !core->removing &&
+	    list_empty(&core->instances) &&
+	    !atomic_read(&core->open_in_progress))
+		should_deinit = true;
 	mutex_unlock(&core->lock);
+
+	if (should_deinit) {
+		dev_dbg(core->dev, "VPU idle: deinitializing core\n");
+		iris_core_deinit(core);
+		WRITE_ONCE(core->recovery_pending, false);
+	}
+
+	mutex_unlock(&core->recovery_lock);
+	up_read(&core->pm_ref_rwsem);
 }
 
 int iris_hfi_pm_suspend(struct iris_core *core)
