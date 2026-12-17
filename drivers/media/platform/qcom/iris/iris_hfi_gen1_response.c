@@ -964,12 +964,17 @@ static void iris_hfi_gen1_session_buffer_requirements(struct iris_inst *inst,
 			case HFI_BUFFER_INTERNAL_SCRATCH_1:
 				type = BUF_SCRATCH_1;
 				break;
+			case HFI_BUFFER_INTERNAL_SCRATCH_2:
+				type = BUF_SCRATCH_2;
+				break;
 			default:
 				continue;
 			}
 
 			inst->fw_buffer_sizes[type] =
 				max(inst->fw_buffer_sizes[type], req->size);
+			inst->buffers[type].size =
+				max(inst->buffers[type].size, req->size);
 		}
 		return;
 	}
