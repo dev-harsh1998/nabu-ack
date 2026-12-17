@@ -151,6 +151,16 @@ static void iris_vpu1_clear_interrupt(struct iris_core *core)
 	writel(CLEAR_XTENSA2HOST_INTR, core->reg_base + CPU_CS_A2HSOFTINTCLR_VPU1);
 }
 
+static void iris_vpu1_mask_watchdog_interrupt(struct iris_core *core)
+{
+	u32 wd_intr_mask = core->iris_platform_data->wd_intr_mask;
+	u32 mask_val;
+
+	mask_val = readl(core->reg_base + WRAPPER_INTR_MASK_VPU1);
+	mask_val |= wd_intr_mask;
+	writel(mask_val, core->reg_base + WRAPPER_INTR_MASK_VPU1);
+}
+
 static int iris_vpu1_prepare_pc(struct iris_core *core)
 {
 	u32 wfi_status, idle_status, pc_ready;
@@ -320,6 +330,7 @@ const struct vpu_ops iris_vpu1_ops = {
 	.set_hwmode = iris_vpu1_set_hwmode,
 	.set_preset_registers = iris_vpu1_set_preset_registers,
 	.interrupt_init = iris_vpu1_interrupt_init,
+	.mask_watchdog_interrupt = iris_vpu1_mask_watchdog_interrupt,
 	.disable_arp = iris_vpu1_disable_arp,
 	.boot_firmware = iris_vpu1_boot_firmware,
 	.raise_interrupt = iris_vpu1_raise_interrupt,

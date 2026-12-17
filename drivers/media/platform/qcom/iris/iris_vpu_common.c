@@ -154,8 +154,14 @@ int iris_vpu_watchdog(struct iris_core *core, u32 intr_status)
 
 void iris_vpu_mask_watchdog_interrupt(struct iris_core *core)
 {
+	const struct vpu_ops *vpu_ops = core->iris_platform_data->vpu_ops;
 	u32 wd_intr_mask = core->iris_platform_data->wd_intr_mask;
 	u32 mask_val;
+
+	if (vpu_ops->mask_watchdog_interrupt) {
+		vpu_ops->mask_watchdog_interrupt(core);
+		return;
+	}
 
 	mask_val = readl(core->reg_base + WRAPPER_INTR_MASK);
 	mask_val |= wd_intr_mask;
