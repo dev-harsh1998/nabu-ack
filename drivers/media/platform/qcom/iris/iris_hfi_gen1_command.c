@@ -786,7 +786,32 @@ static int iris_hfi_gen1_session_set_property(struct iris_inst *inst, u32 packet
 	return hfi_gen1_set_property(inst, packet_type, payload, payload_size);
 }
 
-static int iris_hfi_gen1_set_resolution(struct iris_inst *inst, u32 plane)
+static int iris_hfi_gen1_set_enc_resolution(struct iris_inst *inst, u32 plane)
+{
+	u32 ptype = HFI_PROPERTY_PARAM_FRAME_SIZE;
+	u32 width = min(inst->crop.width, inst->enc_raw_width);
+	u32 height = min(inst->crop.height, inst->enc_raw_height);
+	struct hfi_framesize fs;
+	int ret;
+
+	fs.buffer_type = HFI_BUFFER_INPUT;
+	fs.width = width;
+	fs.height = height;
+	ret = hfi_gen1_set_property(inst, ptype, &fs, sizeof(fs));
+	if (ret)
+		return ret;
+
+	fs.buffer_type = HFI_BUFFER_OUTPUT;
+	if (inst->enc_scale_width != inst->enc_raw_width ||
+	    inst->enc_scale_height != inst->enc_raw_height) {
+		fs.width = inst->enc_scale_width;
+		fs.height = inst->enc_scale_height;
+	}
+
+	return hfi_gen1_set_property(inst, ptype, &fs, sizeof(fs));
+}
+
+static int iris_hfi_gen1_set_dec_resolution(struct iris_inst *inst, u32 plane)
 {
 	u32 ptype = HFI_PROPERTY_PARAM_FRAME_SIZE;
 	struct hfi_framesize fs;
@@ -801,11 +826,8 @@ static int iris_hfi_gen1_set_resolution(struct iris_inst *inst, u32 plane)
 		if (ret)
 			return ret;
 	}
-	if (inst->domain == DECODER)
-		fs.buffer_type = HFI_BUFFER_OUTPUT2;
-	else
-		fs.buffer_type = HFI_BUFFER_OUTPUT;
 
+	fs.buffer_type = HFI_BUFFER_OUTPUT2;
 	fs.width = inst->fmt_dst->fmt.pix_mp.width;
 	fs.height = inst->fmt_dst->fmt.pix_mp.height;
 
@@ -1053,7 +1075,7 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 
 	static const struct iris_hfi_prop_type_handle vdec_prop_type_handle_inp_arr[] = {
 		{HFI_PROPERTY_PARAM_FRAME_SIZE,
-			iris_hfi_gen1_set_resolution},
+			iris_hfi_gen1_set_dec_resolution},
 		{HFI_PROPERTY_CONFIG_VIDEOCORES_USAGE,
 			iris_hfi_gen1_decide_core},
 		{HFI_PROPERTY_PARAM_UNCOMPRESSED_FORMAT_SELECT,
@@ -1070,7 +1092,7 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 
 	static const struct iris_hfi_prop_type_handle vdec_prop_type_handle_out_arr[] = {
 		{HFI_PROPERTY_PARAM_FRAME_SIZE,
-			iris_hfi_gen1_set_resolution},
+			iris_hfi_gen1_set_dec_resolution},
 		{HFI_PROPERTY_PARAM_UNCOMPRESSED_FORMAT_SELECT,
 			iris_hfi_gen1_set_raw_format},
 		{HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO,
@@ -1089,7 +1111,7 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 		{HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO,
 			iris_hfi_gen1_set_stride},
 		{HFI_PROPERTY_PARAM_FRAME_SIZE,
-			iris_hfi_gen1_set_resolution},
+			iris_hfi_gen1_set_enc_resolution},
 		{HFI_PROPERTY_PARAM_UNCOMPRESSED_FORMAT_SELECT,
 			iris_hfi_gen1_set_raw_format},
 		{HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL,
