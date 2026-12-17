@@ -130,7 +130,7 @@ static int iris_hfi_gen1_session_open(struct iris_inst *inst)
 
 	reinit_completion(&inst->completion);
 
-	ret = iris_hfi_queue_cmd_write(inst->core, &packet, packet.shdr.hdr.size);
+	ret = iris_hfi_queue_cmd_write(inst, &packet, packet.shdr.hdr.size);
 	if (ret)
 		return ret;
 
@@ -152,12 +152,11 @@ static int iris_hfi_gen1_session_close(struct iris_inst *inst)
 
 	iris_hfi_gen1_packet_session_cmd(inst, &packet, HFI_CMD_SYS_SESSION_END);
 
-	return iris_hfi_queue_cmd_write(inst->core, &packet, packet.shdr.hdr.size);
+	return iris_hfi_queue_cmd_write(inst, &packet, packet.shdr.hdr.size);
 }
 
 static int iris_hfi_gen1_session_start(struct iris_inst *inst, u32 plane)
 {
-	struct iris_core *core = inst->core;
 	struct hfi_session_pkt packet;
 	int ret;
 
@@ -170,7 +169,7 @@ static int iris_hfi_gen1_session_start(struct iris_inst *inst, u32 plane)
 	reinit_completion(&inst->completion);
 	iris_hfi_gen1_packet_session_cmd(inst, &packet, HFI_CMD_SESSION_LOAD_RESOURCES);
 
-	ret = iris_hfi_queue_cmd_write(core, &packet, packet.shdr.hdr.size);
+	ret = iris_hfi_queue_cmd_write(inst, &packet, packet.shdr.hdr.size);
 	if (ret)
 		return ret;
 
@@ -181,7 +180,7 @@ static int iris_hfi_gen1_session_start(struct iris_inst *inst, u32 plane)
 	reinit_completion(&inst->completion);
 	iris_hfi_gen1_packet_session_cmd(inst, &packet, HFI_CMD_SESSION_START);
 
-	ret = iris_hfi_queue_cmd_write(core, &packet, packet.shdr.hdr.size);
+	ret = iris_hfi_queue_cmd_write(inst, &packet, packet.shdr.hdr.size);
 	if (ret)
 		return ret;
 
@@ -195,7 +194,6 @@ static int iris_hfi_gen1_session_start(struct iris_inst *inst, u32 plane)
 static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 {
 	struct hfi_session_flush_pkt flush_pkt;
-	struct iris_core *core = inst->core;
 	struct hfi_session_pkt pkt;
 	u32 flush_type = 0;
 	int ret = 0;
@@ -214,7 +212,7 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			flush_pkt.shdr.session_id = inst->session_id;
 			flush_pkt.flush_type = flush_type;
 
-			ret = iris_hfi_queue_cmd_write(core, &flush_pkt, flush_pkt.shdr.hdr.size);
+			ret = iris_hfi_queue_cmd_write(inst, &flush_pkt, flush_pkt.shdr.hdr.size);
 			if (!ret) {
 				inst->flush_responses_pending++;
 				ret = iris_wait_for_session_response(inst, true);
@@ -222,14 +220,14 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 		} else if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
 			reinit_completion(&inst->completion);
 			iris_hfi_gen1_packet_session_cmd(inst, &pkt, HFI_CMD_SESSION_STOP);
-			ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
+			ret = iris_hfi_queue_cmd_write(inst, &pkt, pkt.shdr.hdr.size);
 			if (!ret)
 				ret = iris_wait_for_session_response(inst, false);
 
 			reinit_completion(&inst->completion);
 			iris_hfi_gen1_packet_session_cmd(inst, &pkt,
 							 HFI_CMD_SESSION_RELEASE_RESOURCES);
-			ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
+			ret = iris_hfi_queue_cmd_write(inst, &pkt, pkt.shdr.hdr.size);
 			if (!ret)
 				ret = iris_wait_for_session_response(inst, false);
 
@@ -246,14 +244,14 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 		    inst->state == IRIS_INST_ERROR) {
 			reinit_completion(&inst->completion);
 			iris_hfi_gen1_packet_session_cmd(inst, &pkt, HFI_CMD_SESSION_STOP);
-			ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
+			ret = iris_hfi_queue_cmd_write(inst, &pkt, pkt.shdr.hdr.size);
 			if (!ret)
 				ret = iris_wait_for_session_response(inst, false);
 
 			reinit_completion(&inst->completion);
 			iris_hfi_gen1_packet_session_cmd(inst, &pkt,
 							 HFI_CMD_SESSION_RELEASE_RESOURCES);
-			ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
+			ret = iris_hfi_queue_cmd_write(inst, &pkt, pkt.shdr.hdr.size);
 			if (!ret)
 				ret = iris_wait_for_session_response(inst, false);
 
@@ -275,7 +273,7 @@ static int iris_hfi_gen1_session_continue(struct iris_inst *inst, u32 plane)
 
 	iris_hfi_gen1_packet_session_cmd(inst, &packet, HFI_CMD_SESSION_CONTINUE);
 
-	return iris_hfi_queue_cmd_write(inst->core, &packet, packet.shdr.hdr.size);
+	return iris_hfi_queue_cmd_write(inst, &packet, packet.shdr.hdr.size);
 }
 
 static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_buffer *buf)
@@ -297,7 +295,7 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 		com_ip_pkt.filled_len = buf->data_size;
 		com_ip_pkt.input_tag = buf->index;
 		com_ip_pkt.packet_buffer = buf->device_addr;
-		return iris_hfi_queue_cmd_write(inst->core, &com_ip_pkt,
+		return iris_hfi_queue_cmd_write(inst, &com_ip_pkt,
 						com_ip_pkt.shdr.hdr.size);
 	} else {
 		uncom_ip_pkt.shdr.hdr.size =
@@ -315,7 +313,7 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 		uncom_ip_pkt.filled_len = buf->data_size;
 		uncom_ip_pkt.input_tag = buf->index;
 		uncom_ip_pkt.packet_buffer = buf->device_addr;
-		return iris_hfi_queue_cmd_write(inst->core, &uncom_ip_pkt,
+		return iris_hfi_queue_cmd_write(inst, &uncom_ip_pkt,
 						uncom_ip_pkt.shdr.hdr.size);
 	}
 }
@@ -340,7 +338,7 @@ static int iris_hfi_gen1_queue_output_buffer(struct iris_inst *inst, struct iris
 	else
 		op_pkt.stream_id = 0;
 
-	return iris_hfi_queue_cmd_write(inst->core, &op_pkt, op_pkt.shdr.hdr.size);
+	return iris_hfi_queue_cmd_write(inst, &op_pkt, op_pkt.shdr.hdr.size);
 }
 
 static int iris_hfi_gen1_queue_internal_buffer(struct iris_inst *inst, struct iris_buffer *buf)
@@ -371,7 +369,7 @@ static int iris_hfi_gen1_queue_internal_buffer(struct iris_inst *inst, struct ir
 	}
 
 	int_pkt->buffer_type = buffer_type;
-	ret = iris_hfi_queue_cmd_write(inst->core, int_pkt, int_pkt->shdr.hdr.size);
+	ret = iris_hfi_queue_cmd_write(inst, int_pkt, int_pkt->shdr.hdr.size);
 
 exit:
 	kfree(int_pkt);
@@ -443,7 +441,7 @@ static int iris_hfi_gen1_session_unset_buffers(struct iris_inst *inst, struct ir
 	pkt->response_req = true;
 	pkt->buffer_type = buffer_type;
 
-	ret = iris_hfi_queue_cmd_write(inst->core, pkt, pkt->shdr.hdr.size);
+	ret = iris_hfi_queue_cmd_write(inst, pkt, pkt->shdr.hdr.size);
 	if (ret)
 		goto exit;
 
@@ -468,7 +466,7 @@ static int iris_hfi_gen1_session_drain(struct iris_inst *inst, u32 plane)
 		ip_pkt.flags = HFI_BUFFERFLAG_EOS;
 		ip_pkt.packet_buffer = 0xdeadb000;
 
-		return iris_hfi_queue_cmd_write(inst->core, &ip_pkt, ip_pkt.shdr.hdr.size);
+		return iris_hfi_queue_cmd_write(inst, &ip_pkt, ip_pkt.shdr.hdr.size);
 	}
 
 	if (inst->domain == ENCODER) {
@@ -480,7 +478,7 @@ static int iris_hfi_gen1_session_drain(struct iris_inst *inst, u32 plane)
 		ip_pkt.flags = HFI_BUFFERFLAG_EOS;
 		ip_pkt.packet_buffer = 0xdeadb000;
 
-		return iris_hfi_queue_cmd_write(inst->core, &ip_pkt, ip_pkt.shdr.hdr.size);
+		return iris_hfi_queue_cmd_write(inst, &ip_pkt, ip_pkt.shdr.hdr.size);
 	}
 
 	return -EINVAL;
@@ -881,7 +879,7 @@ static int hfi_gen1_set_property(struct iris_inst *inst, u32 packet_type,
 	if (ret)
 		goto exit;
 
-	ret = iris_hfi_queue_cmd_write(inst->core, pkt, pkt->shdr.hdr.size);
+	ret = iris_hfi_queue_cmd_write(inst, pkt, pkt->shdr.hdr.size);
 
 exit:
 	kfree(pkt);
@@ -1296,7 +1294,7 @@ static int iris_hfi_gen1_session_get_property(struct iris_inst *inst, u32 packet
 
 	reinit_completion(&inst->completion);
 
-	ret = iris_hfi_queue_cmd_write(inst->core, &pkt, pkt.shdr.hdr.size);
+	ret = iris_hfi_queue_cmd_write(inst, &pkt, pkt.shdr.hdr.size);
 	if (ret)
 		return ret;
 

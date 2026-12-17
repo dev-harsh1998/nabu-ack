@@ -7,6 +7,7 @@
 
 #include "iris_core.h"
 #include "iris_hfi_queue.h"
+#include "iris_instance.h"
 #include "iris_vpu_common.h"
 
 static int iris_hfi_queue_write(struct iris_iface_q_info *qinfo, void *packet, u32 packet_size)
@@ -128,8 +129,9 @@ int iris_hfi_queue_cmd_write_locked(struct iris_core *core, void *pkt, u32 pkt_s
 	return 0;
 }
 
-int iris_hfi_queue_cmd_write(struct iris_core *core, void *pkt, u32 pkt_size)
+int iris_hfi_queue_cmd_write(struct iris_inst *inst, void *pkt, u32 pkt_size)
 {
+	struct iris_core *core = inst->core;
 	int ret;
 
 	down_read(&core->pm_ref_rwsem);
@@ -151,7 +153,10 @@ int iris_hfi_queue_cmd_write(struct iris_core *core, void *pkt, u32 pkt_size)
 		goto exit;
 	}
 
-	ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt_size);
+	if (inst->fw_boot != core->fw_boot)
+		ret = -EIO;
+	else
+		ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt_size);
 	if (ret) {
 		mutex_unlock(&core->lock);
 		goto exit;
