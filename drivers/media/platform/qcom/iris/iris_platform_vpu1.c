@@ -74,7 +74,6 @@ static struct platform_inst_caps platform_inst_cap_vpu1 = {
 	.mb_cycles_vsp = 25,
 	.mb_cycles_vpp = 200,
 	.max_frame_rate = MAXIMUM_FPS,
-	.max_operating_rate = MAXIMUM_FPS,
 };
 
 const struct iris_platform_data sm8150_data = {

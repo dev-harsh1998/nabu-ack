@@ -536,13 +536,10 @@ u64 iris_vpu3x_vpu4x_calculate_frequency(struct iris_inst *inst, size_t data_siz
 	if (inst->fw_caps[STAGE].value == STAGE_2)
 		vpp_cycles += div_u64(vpp_cycles * 5, 100);
 
-	if (inst->domain == DECODER) {
+	if (inst->domain == DECODER)
 		vsp_bitrate = fps * data_size * 8;
-	} else {
+	else
 		vsp_bitrate = inst->fw_caps[BITRATE].value;
-		if (inst->operating_rate > fps)
-			vsp_bitrate = div_u64(vsp_bitrate * inst->operating_rate, fps);
-	}
 
 	vsp_ref_bitrate = iris_get_vsp_ref_bitrate(inst);
 	vsp_ref_freq = inst->codec == V4L2_PIX_FMT_AV1 ? 533 : 480;
