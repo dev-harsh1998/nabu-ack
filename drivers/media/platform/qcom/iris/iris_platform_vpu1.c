@@ -21,12 +21,6 @@ static const struct iris_firmware_desc iris_vpu10_p2_gen1_desc = {
 	.fwname = "qcom/venus-5.2/venus.mbn",
 };
 
-static const u32 iris_fmts_vpu1_dec[] = {
-	V4L2_PIX_FMT_H264,
-	V4L2_PIX_FMT_HEVC,
-	V4L2_PIX_FMT_VP9,
-};
-
 static const struct bw_info sm8150_bw_table_dec[] = {
 	{ ((4096 * 2160) / 256) * 60, 2403000 },
 	{ ((4096 * 2160) / 256) * 30, 1224000 },
@@ -101,8 +95,6 @@ const struct iris_platform_data sm8150_data = {
 	.opp_clk_tbl = sm8150_opp_clk_table,
 	/* Upper bound of DMA address range */
 	.dma_mask = 0xe0000000 - 1,
-	.inst_iris_fmts = iris_fmts_vpu1_dec,
-	.inst_iris_fmts_size = ARRAY_SIZE(iris_fmts_vpu1_dec),
 	.inst_caps = &platform_inst_cap_vpu1,
 	.tz_cp_config_data = tz_cp_config_vpu1,
 	.tz_cp_config_data_size = ARRAY_SIZE(tz_cp_config_vpu1),

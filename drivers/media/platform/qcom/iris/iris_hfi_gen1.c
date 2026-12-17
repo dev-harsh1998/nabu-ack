@@ -581,6 +581,17 @@ static const u32 iris_hfi_gen1_enc_fmts[] = {
 	V4L2_PIX_FMT_VP8,
 };
 
+static const u32 iris_hfi_gen1_vpu1_dec_fmts[] = {
+	V4L2_PIX_FMT_H264,
+	V4L2_PIX_FMT_HEVC,
+	V4L2_PIX_FMT_VP9,
+};
+
+static const u32 iris_hfi_gen1_vpu1_enc_fmts[] = {
+	V4L2_PIX_FMT_H264,
+	V4L2_PIX_FMT_HEVC,
+};
+
 static const u32 iris_hfi_gen1_ar50lt_enc_fmts[] = {
 	V4L2_PIX_FMT_H264,
 	V4L2_PIX_FMT_HEVC,
@@ -1114,6 +1125,11 @@ const struct iris_firmware_data iris_hfi_gen1_vpu1_data = {
 	.inst_fw_caps_dec_size = ARRAY_SIZE(inst_fw_cap_sm8250_dec),
 	.inst_fw_caps_enc = inst_fw_cap_sm8250_enc,
 	.inst_fw_caps_enc_size = ARRAY_SIZE(inst_fw_cap_sm8250_enc),
+
+	.dec_fmts = iris_hfi_gen1_vpu1_dec_fmts,
+	.dec_fmts_size = ARRAY_SIZE(iris_hfi_gen1_vpu1_dec_fmts),
+	.enc_fmts = iris_hfi_gen1_vpu1_enc_fmts,
+	.enc_fmts_size = ARRAY_SIZE(iris_hfi_gen1_vpu1_enc_fmts),
 
 	.dec_input_config_params_default =
 		sm8250_vdec_input_config_param_default,
