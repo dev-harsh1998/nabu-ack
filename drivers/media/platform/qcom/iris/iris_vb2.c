@@ -300,6 +300,9 @@ exit:
 	if (ret)
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 
+	if (inst->core->iris_platform_data->legacy_vpu5)
+		inst->streamoff_pending = false;
+
 	mutex_unlock(&inst->lock);
 }
 

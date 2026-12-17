@@ -364,6 +364,10 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 			return -EINVAL;
 
 		fmt = inst->fmt_dst;
+		if (inst->core->iris_platform_data->legacy_vpu5 &&
+		    inst->once_per_session_set &&
+		    fmt->fmt.pix_mp.pixelformat != f->fmt.pix_mp.pixelformat)
+			inst->capture_format_changed = true;
 		fmt->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 		fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
 		fmt->fmt.pix_mp.num_planes = 1;
