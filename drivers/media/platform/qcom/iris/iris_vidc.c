@@ -164,6 +164,7 @@ int iris_open(struct file *filp)
 	inst->domain = session_type;
 	inst->session_id = hash32_ptr(inst);
 	inst->state = IRIS_INST_DEINIT;
+	inst->metadata_idx = ARRAY_SIZE(inst->tss) - 1;
 
 	mutex_init(&inst->lock);
 	mutex_init(&inst->ctx_q_lock);
