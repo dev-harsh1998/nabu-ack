@@ -130,16 +130,27 @@ int iris_vb2_queue_setup(struct vb2_queue *q,
 		goto unlock;
 
 	if (!inst->once_per_session_set) {
-		if (core->iris_platform_data->legacy_vpu5)
-			iris_run_pending_core_recovery(core);
-
-		inst->once_per_session_set = true;
+		if (core->iris_platform_data->legacy_vpu5) {
+			down_read(&core->pm_ref_rwsem);
+			mutex_lock(&core->recovery_lock);
+			ret = iris_run_pending_core_recovery_locked(core);
+			if (!ret)
+				WRITE_ONCE(inst->once_per_session_set, true);
+			mutex_unlock(&core->recovery_lock);
+			up_read(&core->pm_ref_rwsem);
+			if (ret) {
+				dev_err(core->dev, "core recovery failed\n");
+				goto unlock;
+			}
+		} else {
+			inst->once_per_session_set = true;
+		}
 
 		inst->fw_boot = READ_ONCE(core->fw_boot);
 		ret = inst->hfi_session_ops->session_open(inst);
 		if (ret) {
 			if (core->iris_platform_data->legacy_vpu5) {
-				inst->once_per_session_set = false;
+				WRITE_ONCE(inst->once_per_session_set, false);
 				iris_request_core_recovery(inst);
 			}
 			ret = -EINVAL;
@@ -150,7 +161,7 @@ int iris_vb2_queue_setup(struct vb2_queue *q,
 		ret = iris_inst_change_state(inst, IRIS_INST_INIT);
 		if (ret) {
 			if (core->iris_platform_data->legacy_vpu5) {
-				inst->once_per_session_set = false;
+				WRITE_ONCE(inst->once_per_session_set, false);
 				iris_request_core_recovery(inst);
 			}
 			goto unlock;

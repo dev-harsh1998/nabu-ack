@@ -10,6 +10,7 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 
+#include "iris_common.h"
 #include "iris_ctrls.h"
 #include "iris_vidc.h"
 #include "iris_instance.h"
@@ -188,25 +189,30 @@ int iris_open(struct file *filp)
 	}
 
 	if (core->iris_platform_data->legacy_vpu5) {
+		mutex_lock(&core->recovery_lock);
 		ret = iris_pc_resume(core);
 		if (ret) {
 			dev_warn(core->dev,
 				 "failed to resume from power collapse; restarting the core\n");
-			WRITE_ONCE(core->recovery_pending, false);
 			ret = iris_core_recover(core);
-			if (ret)
+			if (!ret)
+				WRITE_ONCE(core->recovery_pending, false);
+			else
 				dev_err(core->dev,
 					"restarting the core failed: %d\n", ret);
+		} else {
+			ret = iris_core_init(core);
+			if (ret && READ_ONCE(core->state) == IRIS_CORE_ERROR) {
+				dev_warn(core->dev,
+					 "core init failed (%d); power-cycling core\n", ret);
+				ret = iris_core_recover(core);
+				if (!ret)
+					WRITE_ONCE(core->recovery_pending, false);
+			}
 		}
-	}
-
-	ret = iris_core_init(core);
-	if (ret && core->iris_platform_data->legacy_vpu5 &&
-	    core->state == IRIS_CORE_ERROR) {
-		dev_warn(core->dev,
-			 "core init failed (%d); power-cycling core\n", ret);
-		WRITE_ONCE(core->recovery_pending, false);
-		ret = iris_core_recover(core);
+		mutex_unlock(&core->recovery_lock);
+	} else {
+		ret = iris_core_init(core);
 	}
 	if (ret) {
 		dev_err(core->dev, "core init failed\n");
@@ -219,8 +225,11 @@ int iris_open(struct file *filp)
 	up_read(&core->pm_ref_rwsem);
 
 	inst = core->hfi_sys_ops->sys_get_instance();
-	if (!inst)
+	if (!inst) {
+		if (core->iris_platform_data->legacy_vpu5)
+			iris_pc_schedule(core);
 		return -ENOMEM;
+	}
 
 	inst->core = core;
 	inst->domain = session_type;
@@ -288,6 +297,8 @@ fail_v4l2_fh_deinit:
 	mutex_destroy(&inst->ctx_q_lock);
 	mutex_destroy(&inst->lock);
 	kfree(inst);
+	if (core->iris_platform_data->legacy_vpu5)
+		iris_pc_schedule(core);
 
 	return ret;
 }

@@ -276,6 +276,7 @@ static void iris_core_release(struct v4l2_device *v4l2_dev)
 {
 	struct iris_core *core = container_of(v4l2_dev, struct iris_core, v4l2_dev);
 
+	mutex_destroy(&core->recovery_lock);
 	mutex_destroy(&core->lock);
 	put_device(core->dev);
 	kfree(core);
@@ -319,7 +320,7 @@ static void iris_remove(struct platform_device *pdev)
 	up_write(&core->pm_ref_rwsem);
 
 	disable_delayed_work_sync(&core->sys_error_handler);
-	cancel_delayed_work_sync(&core->pc_work);
+	disable_delayed_work_sync(&core->pc_work);
 
 	iris_core_deinit(core);
 
@@ -338,8 +339,12 @@ static void iris_sys_error_handler(struct work_struct *work)
 	struct iris_core *core =
 			container_of(work, struct iris_core, sys_error_handler.work);
 
-	iris_core_recover(core);
-	WRITE_ONCE(core->recovery_pending, false);
+	down_read(&core->pm_ref_rwsem);
+	mutex_lock(&core->recovery_lock);
+	if (!core->removing && !iris_core_recover(core))
+		WRITE_ONCE(core->recovery_pending, false);
+	mutex_unlock(&core->recovery_lock);
+	up_read(&core->pm_ref_rwsem);
 }
 
 static int iris_probe(struct platform_device *pdev)
@@ -359,6 +364,7 @@ static int iris_probe(struct platform_device *pdev)
 
 	core->state = IRIS_CORE_DEINIT;
 	mutex_init(&core->lock);
+	mutex_init(&core->recovery_lock);
 	init_completion(&core->core_init_done);
 	init_rwsem(&core->pm_ref_rwsem);
 
@@ -464,6 +470,9 @@ static int __maybe_unused iris_pm_suspend(struct device *dev)
 
 	core = dev_get_drvdata(dev);
 
+	if (core->iris_platform_data->legacy_vpu5)
+		cancel_delayed_work_sync(&core->pc_work);
+
 	mutex_lock(&core->lock);
 	if (core->state != IRIS_CORE_INIT)
 		goto exit;
@@ -514,12 +523,14 @@ static int iris_pm_freeze(struct device *dev)
 
 	/* Keep a system error from loading the firmware again */
 	disable_delayed_work_sync(&core->sys_error_handler);
-	cancel_delayed_work_sync(&core->pc_work);
+	disable_delayed_work_sync(&core->pc_work);
 	iris_core_deinit(core);
 
 	ret = pm_runtime_force_suspend(dev);
-	if (ret)
+	if (ret) {
 		enable_delayed_work(&core->sys_error_handler);
+		enable_delayed_work(&core->pc_work);
+	}
 
 	return ret;
 }
@@ -529,6 +540,7 @@ static int iris_pm_thaw(struct device *dev)
 	struct iris_core *core = dev_get_drvdata(dev);
 
 	enable_delayed_work(&core->sys_error_handler);
+	enable_delayed_work(&core->pc_work);
 
 	return pm_runtime_force_resume(dev);
 }

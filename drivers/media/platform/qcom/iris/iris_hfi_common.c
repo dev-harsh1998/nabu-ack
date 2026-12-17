@@ -118,9 +118,11 @@ irqreturn_t iris_hfi_isr(int irq, void *data)
 	 * hard IRQ handler before the threaded handler can block on core->lock
 	 * while iris_core_init() is still booting the firmware.
 	 */
-	if (core && core->iris_platform_data->legacy_vpu5 &&
-	    READ_ONCE(core->hw_powered))
+	if (core && core->iris_platform_data->legacy_vpu5) {
+		if (!READ_ONCE(core->hw_powered))
+			return IRQ_HANDLED;
 		iris_vpu_clear_interrupt(core);
+	}
 
 	return IRQ_WAKE_THREAD;
 }
@@ -128,6 +130,7 @@ irqreturn_t iris_hfi_isr(int irq, void *data)
 irqreturn_t iris_hfi_isr_handler(int irq, void *data)
 {
 	struct iris_core *core = data;
+	u32 intr_status;
 
 	if (!core)
 		return IRQ_NONE;
@@ -147,7 +150,9 @@ irqreturn_t iris_hfi_isr_handler(int irq, void *data)
 	pm_runtime_mark_last_busy(core->dev);
 	if (!core->iris_platform_data->legacy_vpu5)
 		iris_vpu_clear_interrupt(core);
-	if (iris_vpu_watchdog(core, core->intr_status))
+	intr_status = core->intr_status;
+	core->intr_status = 0;
+	if (iris_vpu_watchdog(core, intr_status))
 		iris_vpu_mask_watchdog_interrupt(core);
 	mutex_unlock(&core->lock);
 
@@ -164,6 +169,7 @@ irqreturn_t iris_hfi_isr_handler(int irq, void *data)
  * the runtime-PM race that wedged the firmware on resume.
  */
 #define IRIS_PC_DELAY_MS	2000
+#define IRIS_PC_MAX_RETRIES	5
 
 static int iris_pc_enter(struct iris_core *core)
 {
@@ -181,6 +187,7 @@ static int iris_pc_enter(struct iris_core *core)
 
 	iris_vpu_power_off(core);
 	core->vpu_suspended = true;
+	core->pc_retry_count = 0;
 	dev_dbg(core->dev, "VPU entered power collapse\n");
 
 	return 0;
@@ -230,6 +237,7 @@ int iris_pc_resume(struct iris_core *core)
 	cancel_delayed_work_sync(&core->pc_work);
 
 	mutex_lock(&core->lock);
+	core->pc_retry_count = 0;
 	if (core->vpu_suspended)
 		ret = iris_pc_exit(core);
 	mutex_unlock(&core->lock);
@@ -237,19 +245,28 @@ int iris_pc_resume(struct iris_core *core)
 	return ret;
 }
 
+static void iris_pc_schedule_locked(struct iris_core *core)
+{
+	if (!core->iris_platform_data->legacy_vpu5 || !power_collapse)
+		return;
+
+	if (core->removing || core->state != IRIS_CORE_INIT ||
+	    core->vpu_suspended || !list_empty(&core->instances))
+		return;
+
+	queue_delayed_work(system_wq, &core->pc_work,
+			   msecs_to_jiffies(IRIS_PC_DELAY_MS));
+}
+
 void iris_pc_schedule(struct iris_core *core)
 {
 	if (!core->iris_platform_data->legacy_vpu5 || !power_collapse)
 		return;
 
-	if (READ_ONCE(core->state) == IRIS_CORE_DEINIT)
-		return;
-
-	if (!list_empty(&core->instances))
-		return;
-
-	queue_delayed_work(system_wq, &core->pc_work,
-			   msecs_to_jiffies(IRIS_PC_DELAY_MS));
+	mutex_lock(&core->lock);
+	core->pc_retry_count = 0;
+	iris_pc_schedule_locked(core);
+	mutex_unlock(&core->lock);
 }
 
 void iris_pc_handler(struct work_struct *work)
@@ -259,19 +276,24 @@ void iris_pc_handler(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&core->lock);
-	if (READ_ONCE(core->state) == IRIS_CORE_DEINIT || core->removing)
+	if (core->state != IRIS_CORE_INIT || core->removing ||
+	    core->vpu_suspended || !list_empty(&core->instances))
 		goto unlock;
-	if (!core->vpu_suspended && list_empty(&core->instances)) {
-		ret = iris_pc_enter(core);
-		if (ret)
-			dev_warn(core->dev,
-				 "skip VPU power collapse (%d)\n", ret);
+
+	ret = iris_pc_enter(core);
+	if (ret == -EBUSY && core->pc_retry_count < IRIS_PC_MAX_RETRIES) {
+		core->pc_retry_count++;
+		dev_dbg(core->dev,
+			"skip VPU power collapse (%d), retry %u/%u\n",
+			ret, core->pc_retry_count, IRIS_PC_MAX_RETRIES);
+		iris_pc_schedule_locked(core);
+	} else if (ret) {
+		dev_warn(core->dev,
+			 "skip VPU power collapse (%d); pausing retries until next idle\n",
+			 ret);
 	}
 unlock:
 	mutex_unlock(&core->lock);
-
-	if (!core->vpu_suspended)
-		iris_pc_schedule(core);
 }
 
 int iris_hfi_pm_suspend(struct iris_core *core)
@@ -341,7 +363,8 @@ int iris_hfi_pm_resume(struct iris_core *core)
 
 	if (legacy_vpu5) {
 		core->vpu_suspended = false;
-		iris_pc_schedule(core);
+		core->pc_retry_count = 0;
+		iris_pc_schedule_locked(core);
 		return 0;
 	}
 

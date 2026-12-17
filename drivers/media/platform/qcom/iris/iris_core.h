@@ -85,7 +85,9 @@ struct llcc_slice_desc;
  * @vpu_suspended: the firmware was power-collapsed and needs a re-boot
  * @vpu_powered: the host power-on sequence ran and still needs undoing
  * @recovery_pending: a fatal session error needs a core power-cycle
+ * @recovery_lock: serialises legacy core recovery against session open
  * @pc_work: delayed work that power-collapses an idle VPU5
+ * @pc_retry_count: consecutive -EBUSY power-collapse retries
  * @llcc_slices: LLCC slice descriptors for the VPU5 system cache
  * @llcc_active: the LLCC slices are active
  * @syscache_set: the LLCC system cache resource was sent to firmware
@@ -142,7 +144,9 @@ struct iris_core {
 	bool					vpu_suspended;
 	bool					vpu_powered;
 	bool					recovery_pending;
+	struct mutex				recovery_lock;
 	struct delayed_work			pc_work;
+	u32					pc_retry_count;
 	struct llcc_slice_desc			*llcc_slices[2];
 	bool					llcc_active;
 	bool					syscache_set;

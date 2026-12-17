@@ -377,7 +377,6 @@ struct iris_platform_data {
 	u32 num_vpp_pipe;
 	bool no_aon;
 	bool no_rpmh;
-	bool use_vcodec_hw_control;
 	bool defer_vcodec_power;
 	bool legacy_vpu5;
 	u32 wd_intr_mask;

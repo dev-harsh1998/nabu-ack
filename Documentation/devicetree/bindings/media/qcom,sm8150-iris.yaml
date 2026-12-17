@@ -24,6 +24,7 @@ properties:
       - const: qcom,sm8150-iris
 
   clocks:
+    minItems: 5
     maxItems: 7
 
   clock-names:
@@ -75,6 +76,7 @@ properties:
           - const: cx
 
   resets:
+    minItems: 3
     maxItems: 4
 
   reset-names:
@@ -96,6 +98,7 @@ properties:
         const: venus-decoder
     required:
       - compatible
+    additionalProperties: false
 
   video-core1:
     type: object
@@ -104,6 +107,7 @@ properties:
         const: venus-encoder
     required:
       - compatible
+    additionalProperties: false
 
 required:
   - compatible

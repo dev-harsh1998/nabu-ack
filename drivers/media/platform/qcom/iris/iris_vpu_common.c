@@ -285,6 +285,11 @@ void iris_vpu_power_off(struct iris_core *core)
 		return;
 	core->vpu_powered = false;
 
+	WRITE_ONCE(core->hw_powered, false);
+	disable_irq_nosync(core->irq);
+	if (core->iris_platform_data->legacy_vpu5)
+		synchronize_hardirq(core->irq);
+
 	if (core->iris_platform_data->legacy_vpu5 && core->llcc_active) {
 		for (i = ARRAY_SIZE(core->llcc_slices) - 1; i >= 0; i--) {
 			llcc_slice_deactivate(core->llcc_slices[i]);
@@ -295,13 +300,10 @@ void iris_vpu_power_off(struct iris_core *core)
 		core->syscache_set = false;
 	}
 
-	core->hw_powered = false;
 	iris_opp_set_rate(core->dev, 0);
 	core->iris_platform_data->vpu_ops->power_off_hw(core);
 	core->iris_platform_data->vpu_ops->power_off_controller(core);
 	iris_unset_icc_bw(core);
-
-	disable_irq_nosync(core->irq);
 }
 
 int iris_vpu_power_on_controller(struct iris_core *core)
@@ -626,7 +628,7 @@ int iris_vpu_power_on(struct iris_core *core)
 
 	vpu_ops->interrupt_init(core);
 	core->intr_status = 0;
-	core->hw_powered = true;
+	WRITE_ONCE(core->hw_powered, true);
 	enable_irq(core->irq);
 
 	return 0;
@@ -639,7 +641,7 @@ err_unvote_icc:
 	iris_unset_icc_bw(core);
 err:
 	core->vpu_powered = false;
-	core->hw_powered = false;
+	WRITE_ONCE(core->hw_powered, false);
 	dev_err(core->dev, "power on failed\n");
 
 	return ret;

@@ -16,6 +16,7 @@ int iris_process_streamon_input(struct iris_inst *inst);
 int iris_process_streamon_output(struct iris_inst *inst);
 int iris_session_streamoff(struct iris_inst *inst, u32 plane);
 void iris_request_core_recovery(struct iris_inst *inst);
-void iris_run_pending_core_recovery(struct iris_core *core);
+int iris_run_pending_core_recovery_locked(struct iris_core *core);
+int iris_run_pending_core_recovery(struct iris_core *core);
 
 #endif

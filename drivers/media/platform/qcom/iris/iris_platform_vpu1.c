@@ -106,7 +106,6 @@ const struct iris_platform_data sm8150_data = {
 	.num_vpp_pipe = 2,
 	.no_aon = true,
 	.no_rpmh = true,
-	.use_vcodec_hw_control = true,
 	.defer_vcodec_power = true,
 	.legacy_vpu5 = true,
 	.wd_intr_mask = WRAPPER_INTR_STATUS_A2HWD_BMSK_VPU1,

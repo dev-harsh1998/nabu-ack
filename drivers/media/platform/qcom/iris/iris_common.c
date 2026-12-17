@@ -272,34 +272,52 @@ void iris_request_core_recovery(struct iris_inst *inst)
 	WRITE_ONCE(inst->core->recovery_pending, true);
 }
 
-void iris_run_pending_core_recovery(struct iris_core *core)
+int iris_run_pending_core_recovery_locked(struct iris_core *core)
 {
 	struct iris_inst *instance;
 	bool busy = false;
+	int ret;
+
+	if (core->removing)
+		return -ENODEV;
 
 	mutex_lock(&core->lock);
-	if (!READ_ONCE(core->recovery_pending)) {
+	if (!READ_ONCE(core->recovery_pending) || core->removing) {
 		mutex_unlock(&core->lock);
-		return;
+		return 0;
 	}
 
 	list_for_each_entry(instance, &core->instances, list) {
-		if (instance->state != IRIS_INST_DEINIT) {
+		if (instance->state != IRIS_INST_DEINIT ||
+		    READ_ONCE(instance->once_per_session_set)) {
 			busy = true;
 			break;
 		}
 	}
-
-	if (busy) {
-		mutex_unlock(&core->lock);
-		return;
-	}
-
-	WRITE_ONCE(core->recovery_pending, false);
 	mutex_unlock(&core->lock);
 
+	if (busy)
+		return 0;
+
 	dev_dbg(core->dev, "power-cycling core after fatal session error\n");
-	iris_core_recover(core);
+	ret = iris_core_recover(core);
+	if (!ret)
+		WRITE_ONCE(core->recovery_pending, false);
+
+	return ret;
+}
+
+int iris_run_pending_core_recovery(struct iris_core *core)
+{
+	int ret;
+
+	down_read(&core->pm_ref_rwsem);
+	mutex_lock(&core->recovery_lock);
+	ret = iris_run_pending_core_recovery_locked(core);
+	mutex_unlock(&core->recovery_lock);
+	up_read(&core->pm_ref_rwsem);
+
+	return ret;
 }
 
 int iris_session_streamoff(struct iris_inst *inst, u32 plane)

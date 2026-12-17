@@ -36,6 +36,7 @@ int iris_vdec_recycle_pending_output(struct iris_inst *inst)
 	dev_dbg(inst->core->dev,
 		"recycling pending VP9 output timestamp %llu ns\n",
 		buf->timestamp);
+	buf->data_offset = 0;
 	buf->data_size = 0;
 	buf->flags = 0;
 	buf->timestamp = 0;
@@ -663,10 +664,8 @@ int iris_vdec_streamon_input(struct iris_inst *inst)
 {
 	int ret;
 
-	if (inst->core->iris_platform_data->legacy_vpu5) {
+	if (inst->core->iris_platform_data->legacy_vpu5)
 		inst->streamoff_pending = false;
-		inst->pending_output = NULL;
-	}
 
 	ret = iris_set_properties(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 	if (ret)
@@ -692,7 +691,18 @@ int iris_vdec_streamon_input(struct iris_inst *inst)
 
 	inst->frame_counter = 0;
 
-	return iris_process_streamon_input(inst);
+	ret = iris_process_streamon_input(inst);
+	if (ret)
+		return ret;
+
+	if (inst->core->iris_platform_data->legacy_vpu5 && inst->pending_output) {
+		if (inst->state == IRIS_INST_STREAMING)
+			return iris_vdec_recycle_pending_output(inst);
+
+		iris_vdec_clear_pending_output(inst);
+	}
+
+	return 0;
 }
 
 int iris_vdec_streamon_output(struct iris_inst *inst)

@@ -128,13 +128,30 @@ static int iris_hfi_gen1_syscache_config(struct iris_inst *inst)
 	struct iris_core *core = inst->core;
 	struct hfi_sys_set_resource_pkt *pkt;
 	u32 packet_size, i, activated;
-	int ret;
-
-	if (core->syscache_set)
-		return 0;
+	int ret = 0;
 
 	if (!IS_ENABLED(CONFIG_QCOM_LLCC))
 		return 0;
+
+	down_read(&core->pm_ref_rwsem);
+	if (core->removing) {
+		up_read(&core->pm_ref_rwsem);
+		return -ENODEV;
+	}
+
+	mutex_lock(&core->lock);
+	if (core->removing) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+
+	if (inst->fw_boot != core->fw_boot) {
+		ret = -EIO;
+		goto unlock;
+	}
+
+	if (core->syscache_set)
+		goto unlock;
 
 	for (i = 0; i < ARRAY_SIZE(usecase_ids); i++) {
 		core->llcc_slices[i] = llcc_slice_getd(usecase_ids[i]);
@@ -177,13 +194,13 @@ static int iris_hfi_gen1_syscache_config(struct iris_inst *inst)
 			llcc_get_slice_id(core->llcc_slices[i]);
 	}
 
-	ret = iris_hfi_queue_cmd_write(inst, pkt, packet_size);
+	ret = iris_hfi_queue_cmd_write_locked(core, pkt, packet_size);
 	kfree(pkt);
 	if (ret)
 		goto error_deactivate;
 
 	core->syscache_set = true;
-	return 0;
+	goto unlock;
 
 error_deactivate:
 	activated = i;
@@ -198,6 +215,10 @@ error_put:
 			llcc_slice_putd(core->llcc_slices[i]);
 		core->llcc_slices[i] = NULL;
 	}
+
+unlock:
+	mutex_unlock(&core->lock);
+	up_read(&core->pm_ref_rwsem);
 
 	return ret;
 }
@@ -1218,7 +1239,7 @@ static int iris_hfi_gen1_set_raw_format(struct iris_inst *inst, u32 plane)
 static int iris_hfi_gen1_set_format_constraints(struct iris_inst *inst, u32 plane)
 {
 	const u32 ptype = HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO;
-	struct hfi_uncompressed_plane_actual_constraints_info pconstraint;
+	struct hfi_uncompressed_plane_actual_constraints_info pconstraint = { 0 };
 
 	u32 pixelformat = inst->fmt_dst->fmt.pix_mp.pixelformat;
 	u32 stride_multiples = pixelformat == V4L2_PIX_FMT_P010 ? 256 : 128;
