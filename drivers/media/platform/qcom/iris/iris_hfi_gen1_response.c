@@ -435,7 +435,7 @@ static void iris_hfi_gen1_event_seq_changed(struct iris_inst *inst,
 	inst->frame_height = inst->fmt_src->fmt.pix_mp.height;
 
 	if (inst->core->iris_platform_data->legacy_vpu5 &&
-	    inst->capture_setup_pending &&
+	    !inst->closing && inst->capture_setup_pending &&
 	    (inst->sub_state & IRIS_INST_SUB_FIRST_IPSC) &&
 	    inst->state == IRIS_INST_INPUT_STREAMING) {
 		struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
@@ -451,7 +451,8 @@ static void iris_hfi_gen1_event_seq_changed(struct iris_inst *inst,
 		    inst->crop.top == old_crop.top &&
 		    inst->crop.width == old_crop.width &&
 		    inst->crop.height == old_crop.height &&
-		    vb2_get_num_buffers(dst_q) >= inst->fw_min_count &&
+		    inst->fw_min_count &&
+		    vb2_get_num_buffers(dst_q) >= inst->buffers[BUF_OUTPUT].min_count &&
 		    vb && vb2_plane_size(vb, 0) >= iris_get_buffer_size(inst, BUF_OUTPUT)) {
 			schedule_work(&inst->capture_setup_work);
 			return;
@@ -721,6 +722,20 @@ static bool iris_hfi_gen1_crop_changed(struct iris_inst *inst, u32 width, u32 he
 		inst->frame_width = width;
 		inst->frame_height = height;
 		return false;
+	}
+
+	if (inst->core->iris_platform_data->legacy_vpu5) {
+		/*
+		 * VIDEO.IR.1.2 rounds reported VP9 dimensions up to a multiple
+		 * of 8. Ignore upward rounding and only report genuine visible-
+		 * area shrinks once firmware buffer requirements are known.
+		 */
+		if (!inst->fw_min_count)
+			return false;
+		if (width >= inst->frame_width && height >= inst->frame_height)
+			return false;
+		if (!(width < inst->crop.width || height < inst->crop.height))
+			return false;
 	}
 
 	if ((width == inst->frame_width && height == inst->frame_height) ||

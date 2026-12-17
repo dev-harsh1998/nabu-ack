@@ -34,11 +34,8 @@ void iris_core_deinit(struct iris_core *core)
 			iris_vpu_power_off(core);
 
 		iris_hfi_queues_deinit(core);
-		if (core->iris_platform_data->legacy_vpu5) {
+		if (core->iris_platform_data->legacy_vpu5)
 			cancel_delayed_work(&core->pc_work);
-			core->vpu_suspended = false;
-			core->pc_retry_count = 0;
-		}
 		core->state = IRIS_CORE_DEINIT;
 	}
 	mutex_unlock(&core->lock);

@@ -389,7 +389,6 @@ int iris_close(struct file *filp)
 
 	vb2_streamoff(dst_q, dst_q->type);
 	vb2_streamoff(src_q, src_q->type);
-	cancel_work_sync(&inst->capture_setup_work);
 
 	mutex_lock(&inst->lock);
 	iris_session_close(inst);
@@ -403,6 +402,7 @@ int iris_close(struct file *filp)
 	iris_check_num_queued_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	iris_remove_session(inst);
 	mutex_unlock(&inst->lock);
+	cancel_work_sync(&inst->capture_setup_work);
 	if (core->iris_platform_data->legacy_vpu5) {
 		iris_run_pending_core_recovery(core);
 		iris_pc_schedule(core);

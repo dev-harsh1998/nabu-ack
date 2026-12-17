@@ -278,8 +278,7 @@ void iris_vpu_power_off(struct iris_core *core)
 	 * SM8150: powering the VPU off twice unbalances the MVS genpds and
 	 * their clocks and makes every later power-on fail with -EINVAL.
 	 * The last-instance close and PM paths both call this, so make it
-	 * idempotent. Keep this distinct from vpu_suspended, which tracks
-	 * firmware power-collapse state.
+	 * idempotent.
 	 */
 	if (core->iris_platform_data->legacy_vpu5 && !core->vpu_powered)
 		return;

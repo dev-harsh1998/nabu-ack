@@ -190,7 +190,6 @@ void iris_pc_schedule(struct iris_core *core)
 		return;
 
 	mutex_lock(&core->lock);
-	core->pc_retry_count = 0;
 	iris_pc_schedule_locked(core);
 	mutex_unlock(&core->lock);
 }
@@ -222,30 +221,13 @@ void iris_pc_handler(struct work_struct *work)
 
 int iris_hfi_pm_suspend(struct iris_core *core)
 {
-	bool legacy_vpu5 = core->iris_platform_data->legacy_vpu5;
 	int ret;
 
-	if (legacy_vpu5) {
-		/*
-		 * With sessions open the VPU must stay powered, and if the idle
-		 * worker already collapsed it there is nothing left to do.
-		 */
-		if (!list_empty(&core->instances) || core->vpu_suspended)
-			return 0;
-
-		ret = iris_vpu_prepare_pc(core);
-		if (ret) {
-			dev_dbg(core->dev,
-				"suspend: keeping VPU powered (%d)\n", ret);
-			return 0;
-		}
-	} else {
-		ret = iris_vpu_prepare_pc(core);
-		if (ret) {
-			pm_runtime_mark_last_busy(core->dev);
-			ret = -EAGAIN;
-			goto error;
-		}
+	ret = iris_vpu_prepare_pc(core);
+	if (ret) {
+		pm_runtime_mark_last_busy(core->dev);
+		ret = -EAGAIN;
+		goto error;
 	}
 
 	ret = iris_set_hw_state(core, false);
@@ -253,8 +235,6 @@ int iris_hfi_pm_suspend(struct iris_core *core)
 		goto error;
 
 	iris_vpu_power_off(core);
-	if (legacy_vpu5)
-		core->vpu_suspended = true;
 
 	return 0;
 
@@ -266,12 +246,8 @@ error:
 
 int iris_hfi_pm_resume(struct iris_core *core)
 {
-	bool legacy_vpu5 = core->iris_platform_data->legacy_vpu5;
 	const struct vpu_ops *vpu_ops = core->iris_platform_data->vpu_ops;
 	int ret;
-
-	if (legacy_vpu5 && !core->vpu_suspended)
-		return 0;
 
 	ret = iris_vpu_power_on(core);
 	if (ret)
@@ -284,13 +260,6 @@ int iris_hfi_pm_resume(struct iris_core *core)
 	ret = iris_vpu_boot_firmware(core);
 	if (ret)
 		goto err_suspend_hw;
-
-	if (legacy_vpu5) {
-		core->vpu_suspended = false;
-		core->pc_retry_count = 0;
-		iris_pc_schedule_locked(core);
-		return 0;
-	}
 
 	ret = iris_vpu_switch_to_hwmode(core);
 	if (ret)

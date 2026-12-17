@@ -525,6 +525,7 @@ static int __maybe_unused iris_pm_sleep_suspend(struct device *dev)
 		bool should_deinit = false;
 
 		cancel_delayed_work_sync(&core->pc_work);
+		cancel_delayed_work_sync(&core->sys_error_handler);
 
 		mutex_lock(&core->recovery_lock);
 		mutex_lock(&core->lock);
@@ -564,6 +565,9 @@ static int iris_pm_freeze(struct device *dev)
 	struct iris_core *core = dev_get_drvdata(dev);
 	int ret;
 
+	if (core->iris_platform_data->legacy_vpu5)
+		return 0;
+
 	scoped_guard(mutex, &core->lock) {
 		if (!list_empty(&core->instances)) {
 			dev_err(dev, "cannot hibernate while the device is open\n");
@@ -588,6 +592,9 @@ static int iris_pm_freeze(struct device *dev)
 static int iris_pm_thaw(struct device *dev)
 {
 	struct iris_core *core = dev_get_drvdata(dev);
+
+	if (core->iris_platform_data->legacy_vpu5)
+		return 0;
 
 	enable_delayed_work(&core->sys_error_handler);
 	enable_delayed_work(&core->pc_work);

@@ -1593,10 +1593,7 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 	 */
 	if (core->iris_platform_data->legacy_vpu5 &&
 	    inst->domain == DECODER &&
-	    V4L2_TYPE_IS_CAPTURE(plane) &&
-	    (inst->codec == V4L2_PIX_FMT_H264 ||
-	     inst->codec == V4L2_PIX_FMT_HEVC ||
-	     inst->codec == V4L2_PIX_FMT_VP9))
+	    V4L2_TYPE_IS_CAPTURE(plane))
 		return iris_hfi_gen1_set_first_capture_config(inst);
 
 	if (inst->domain == DECODER) {
