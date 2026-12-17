@@ -809,7 +809,7 @@ static void fastrpc_context_free(struct kref *ref)
 		list_del_init(&ctx->node);
 	spin_unlock(&fl->lock);
 
-	for (i = 0; i < ctx->nbufs; i++)
+	for (i = 0; i < ctx->nscalars; i++)
 		fastrpc_map_put(ctx->maps[i]);
 
 	fastrpc_buf_free(ctx->buf);
@@ -1225,10 +1225,20 @@ get_err:
 static int fastrpc_map_create(struct fastrpc_user *fl, int fd,
 			      u64 len, u32 attr, struct fastrpc_map **ppmap)
 {
-	if (!fastrpc_map_lookup(fl, fd, ppmap))
-		return 0;
+	struct fastrpc_map *map;
 
-	return fastrpc_map_attach(fl, fd, len, attr, ppmap);
+	/* Serialize lookup and attachment, never the RPC or usercopy. */
+	guard(mutex)(&fl->mutex);
+	if (fastrpc_map_lookup(fl, fd, &map))
+		return fastrpc_map_attach(fl, fd, len, attr, ppmap);
+
+	if (len > map->size || ((attr ^ map->attr) & FASTRPC_ATTR_SECUREMAP) ||
+	    ((attr & FASTRPC_ATTR_SECUREMAP) && len > map->len)) {
+		fastrpc_map_put(map);
+		return -EINVAL;
+	}
+	*ppmap = map;
+	return 0;
 }
 
 /*
@@ -1306,12 +1316,8 @@ static int fastrpc_create_maps(struct fastrpc_invoke_ctx *ctx)
 		    ctx->args[i].length == 0)
 			continue;
 
-		if (i < ctx->nbufs)
-			err = fastrpc_map_create(ctx->fl, ctx->args[i].fd,
-				 ctx->args[i].length, ctx->args[i].attr, &ctx->maps[i]);
-		else
-			err = fastrpc_map_attach(ctx->fl, ctx->args[i].fd,
-				 ctx->args[i].length, ctx->args[i].attr, &ctx->maps[i]);
+		err = fastrpc_map_create(ctx->fl, ctx->args[i].fd, ctx->args[i].length,
+					 ctx->args[i].attr, &ctx->maps[i]);
 		if (err) {
 			dev_err(dev, "Error Creating map %d\n", err);
 			return -EINVAL;
@@ -1514,6 +1520,28 @@ cleanup_fdlist:
 	return ret;
 }
 
+/*
+ * A DMA handle can share a mapping with buffer arguments or other calls.
+ * Its single DSP pin is independent of each invocation's temporary pins.
+ */
+static void fastrpc_publish_handles(struct fastrpc_invoke_ctx *ctx)
+{
+	struct fastrpc_map *map;
+	int i;
+
+	if (ctx->nbufs == ctx->nscalars)
+		return;
+
+	guard(spinlock)(&ctx->fl->lock);
+	for (i = ctx->nbufs; i < ctx->nscalars; i++) {
+		map = ctx->maps[i];
+		if (map && !map->is_dma_handle) {
+			kref_get(&map->refcount);
+			map->is_dma_handle = true;
+		}
+	}
+}
+
 static int fastrpc_invoke_send(struct fastrpc_invoke_ctx *ctx, u32 kernel)
 {
 	struct fastrpc_channel_ctx *cctx;
@@ -1547,17 +1575,8 @@ static int fastrpc_invoke_send(struct fastrpc_invoke_ctx *ctx, u32 kernel)
 
 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
 	if (!ret) {
-		int i;
-
 		WRITE_ONCE(fl->has_sent, true);
-		/* No fdlist may claim a handle still subject to send unwind. */
-		if (ctx->nbufs < ctx->nscalars) {
-			spin_lock(&fl->lock);
-			for (i = ctx->nbufs; i < ctx->nscalars; i++)
-				if (ctx->maps[i])
-					ctx->maps[i]->is_dma_handle = true;
-			spin_unlock(&fl->lock);
-		}
+		fastrpc_publish_handles(ctx);
 	} else if (fastrpc_context_claim_response(ctx)) {
 		fastrpc_context_put(ctx);
 	}
@@ -1657,18 +1676,8 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel, u32 hand
 		dma_wmb();
 		err = fastrpc_invoke_send(ctx, kernel);
 	}
-	if (err) {
-		int i;
-
-		/*
-		 * The context owns the buffer maps. Handle maps normally stay
-		 * until the DSP returns them in fdlist, which cannot happen for
-		 * a request that never left the host.
-		 */
-		for (i = ctx->nbufs; i < ctx->nscalars; i++)
-			fastrpc_map_put(ctx->maps[i]);
+	if (err)
 		goto bail;
-	}
 
 	/*
 	 * Set message context as polled if the call is for a user PD
@@ -2554,11 +2563,6 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 	err = fastrpc_map_create(fl, req.fd, req.length, 0, &map);
 	if (err) {
 		dev_err(dev, "failed to map buffer, fd = %d\n", req.fd);
-		goto free_mapping;
-	}
-	if (req.length > map->size) {
-		fastrpc_map_put(map);
-		err = -EINVAL;
 		goto free_mapping;
 	}
 	mapping->map = map;
