@@ -27,6 +27,7 @@ int iris_vdec_recycle_pending_output(struct iris_inst *inst);
 int iris_vdec_complete_pending_output(struct iris_inst *inst);
 int iris_vdec_hold_output(struct iris_inst *inst, struct iris_buffer *buf);
 void iris_vdec_clear_pending_output(struct iris_inst *inst);
+void iris_vdec_capture_setup_work(struct work_struct *work);
 int iris_vdec_streamon_input(struct iris_inst *inst);
 int iris_vdec_streamon_output(struct iris_inst *inst);
 int iris_vdec_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf);

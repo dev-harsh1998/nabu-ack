@@ -74,6 +74,7 @@ struct iris_hfi_session_ops;
  * @is_interlaced: a flag to indicate that decoded content is interlaced
  * @streamoff_pending: a vb2 STREAMOFF is flushing or stopping this session
  * @pending_output: legacy VP9 output held to collapse hidden superframe frames
+ * @capture_setup_work: work item completing deferred legacy capture setup on FIRST_IPSC
  * @last_buf_ns: start time of received input buffer for current one second FPS window
  * @frame_counter: input buffer counter for current one second FPS window
  * @frame_rate: frame rate of current instance
@@ -147,6 +148,7 @@ struct iris_inst {
 	bool				is_interlaced;
 	bool				streamoff_pending;
 	struct iris_buffer		*pending_output;
+	struct work_struct		capture_setup_work;
 	u64				last_buf_ns;
 	u32				frame_counter;
 	u32				frame_rate;

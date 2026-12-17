@@ -389,11 +389,17 @@ int iris_session_streamoff(struct iris_inst *inst, u32 plane)
 			inst->drc_crop_only = false;
 			inst->drc_crop_stopped = false;
 			inst->drc_sufficient = false;
+			inst->first_ipsc_received = false;
+			inst->capture_setup_pending = false;
+			inst->frame_width = 0;
+			inst->frame_height = 0;
 		}
 
 		inst->sub_state = 0;
 		inst->flush_responses_pending = 0;
 		inst->last_buffer_dequeued = false;
+		inst->fw_min_count = 0;
+		memset(inst->fw_buffer_sizes, 0, sizeof(inst->fw_buffer_sizes));
 
 		iris_destroy_all_internal_buffers(inst,
 						  V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);

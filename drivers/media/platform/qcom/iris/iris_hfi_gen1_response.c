@@ -395,10 +395,14 @@ static void iris_hfi_gen1_event_seq_changed(struct iris_inst *inst,
 					    struct hfi_msg_event_notify_pkt *pkt)
 {
 	struct hfi_session_flush_pkt flush_pkt;
+	struct v4l2_pix_format_mplane old_op;
+	struct v4l2_rect old_crop;
 	u32 num_properties_changed;
 	int ret;
 
 	inst->first_ipsc_received = true;
+	old_op = inst->fmt_dst->fmt.pix_mp;
+	old_crop = inst->crop;
 
 	if (inst->drc_crop_only || inst->drc_crop_stopped || inst->nr_pending)
 		iris_vdec_cancel_crop(inst);
@@ -429,6 +433,30 @@ static void iris_hfi_gen1_event_seq_changed(struct iris_inst *inst,
 
 	inst->frame_width = inst->fmt_src->fmt.pix_mp.width;
 	inst->frame_height = inst->fmt_src->fmt.pix_mp.height;
+
+	if (inst->core->iris_platform_data->legacy_vpu5 &&
+	    inst->capture_setup_pending &&
+	    (inst->sub_state & IRIS_INST_SUB_FIRST_IPSC) &&
+	    inst->state == IRIS_INST_INPUT_STREAMING) {
+		struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+		struct vb2_buffer *vb = vb2_get_buffer(dst_q, 0);
+		const struct v4l2_pix_format_mplane *new_op =
+			&inst->fmt_dst->fmt.pix_mp;
+
+		if (!inst->capture_format_changed &&
+		    new_op->pixelformat == old_op.pixelformat &&
+		    new_op->width == old_op.width &&
+		    new_op->height == old_op.height &&
+		    inst->crop.left == old_crop.left &&
+		    inst->crop.top == old_crop.top &&
+		    inst->crop.width == old_crop.width &&
+		    inst->crop.height == old_crop.height &&
+		    vb2_get_num_buffers(dst_q) >= inst->fw_min_count &&
+		    vb && vb2_plane_size(vb, 0) >= iris_get_buffer_size(inst, BUF_OUTPUT)) {
+			schedule_work(&inst->capture_setup_work);
+			return;
+		}
+	}
 
 	if (inst->state != IRIS_INST_ERROR && !(inst->sub_state & IRIS_INST_SUB_FIRST_IPSC)) {
 		reinit_completion(&inst->flush_completion);

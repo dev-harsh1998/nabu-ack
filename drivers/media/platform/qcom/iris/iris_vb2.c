@@ -300,6 +300,15 @@ void iris_vb2_stop_streaming(struct vb2_queue *q)
 
 	mutex_lock(&inst->lock);
 
+	if (inst->core->iris_platform_data->legacy_vpu5 &&
+	    inst->state == IRIS_INST_DEINIT) {
+		if (V4L2_TYPE_IS_CAPTURE(q->type))
+			inst->capture_setup_pending = false;
+		iris_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
+		mutex_unlock(&inst->lock);
+		return;
+	}
+
 	if (inst->domain == DECODER &&
 	    inst->core->iris_platform_data->legacy_vpu5 &&
 	    V4L2_TYPE_IS_CAPTURE(q->type))

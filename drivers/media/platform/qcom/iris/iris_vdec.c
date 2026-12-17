@@ -830,6 +830,27 @@ int iris_vdec_setup_pending_capture(struct iris_inst *inst)
 	return iris_queue_deferred_buffers(inst, BUF_OUTPUT);
 }
 
+void iris_vdec_capture_setup_work(struct work_struct *work)
+{
+	struct iris_inst *inst =
+		container_of(work, struct iris_inst, capture_setup_work);
+	int ret;
+
+	mutex_lock(&inst->lock);
+	if (!inst->closing && inst->capture_setup_pending &&
+	    inst->state == IRIS_INST_INPUT_STREAMING &&
+	    (inst->sub_state & IRIS_INST_SUB_FIRST_IPSC)) {
+		ret = iris_vdec_setup_pending_capture(inst);
+		if (ret) {
+			dev_err(inst->core->dev,
+				"deferred capture setup failed: %d\n", ret);
+			iris_inst_change_state(inst, IRIS_INST_ERROR);
+			iris_vb2_queue_error(inst);
+		}
+	}
+	mutex_unlock(&inst->lock);
+}
+
 int iris_vdec_start_cmd(struct iris_inst *inst)
 {
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;

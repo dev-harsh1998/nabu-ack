@@ -256,6 +256,7 @@ int iris_open(struct file *filp)
 	INIT_LIST_HEAD(&inst->buffers[BUF_PARTIAL].list);
 	init_completion(&inst->completion);
 	init_completion(&inst->flush_completion);
+	INIT_WORK(&inst->capture_setup_work, iris_vdec_capture_setup_work);
 
 	iris_v4l2_fh_init(inst, filp);
 
@@ -388,6 +389,8 @@ int iris_close(struct file *filp)
 
 	vb2_streamoff(dst_q, dst_q->type);
 	vb2_streamoff(src_q, src_q->type);
+	cancel_work_sync(&inst->capture_setup_work);
+
 	mutex_lock(&inst->lock);
 	iris_session_close(inst);
 	iris_vdec_free_pending(inst);
