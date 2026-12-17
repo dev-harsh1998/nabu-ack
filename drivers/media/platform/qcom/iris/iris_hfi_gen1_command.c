@@ -3,6 +3,8 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/kconfig.h>
+#include <linux/soc/qcom/llcc-qcom.h>
 #include <media/v4l2-mem2mem.h>
 
 #include "iris_buffer.h"
@@ -57,7 +59,9 @@ static int iris_hfi_gen1_sys_image_version(struct iris_core *core)
 	return iris_hfi_queue_cmd_write_locked(core, &packet, packet.hdr.size);
 }
 
-static int iris_hfi_gen1_sys_interframe_powercollapse(struct iris_core *core)
+static int iris_hfi_gen1_sys_power_control(struct iris_core *core,
+					   struct iris_inst *inst,
+					   bool enable)
 {
 	struct hfi_sys_set_property_pkt *pkt;
 	struct hfi_enable *hfi;
@@ -75,10 +79,124 @@ static int iris_hfi_gen1_sys_interframe_powercollapse(struct iris_core *core)
 	pkt->hdr.pkt_type = HFI_CMD_SYS_SET_PROPERTY;
 	pkt->num_properties = 1;
 	pkt->data[0] = HFI_PROPERTY_SYS_CODEC_POWER_PLANE_CTRL;
-	hfi->enable = true;
+	hfi->enable = enable;
 
-	ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt->hdr.size);
+	if (inst)
+		ret = iris_hfi_queue_cmd_write(inst, pkt, pkt->hdr.size);
+	else
+		ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt->hdr.size);
 	kfree(pkt);
+
+	return ret;
+}
+
+static int iris_hfi_gen1_sys_interframe_powercollapse(struct iris_core *core)
+{
+	return iris_hfi_gen1_sys_power_control(core, NULL, true);
+}
+
+static int iris_hfi_gen1_sys_debug_config(struct iris_inst *inst)
+{
+	struct hfi_sys_set_property_pkt *pkt;
+	struct hfi_debug_config *config;
+	u32 packet_size;
+	int ret;
+
+	packet_size = struct_size(pkt, data, 1) + sizeof(*config);
+	pkt = kzalloc(packet_size, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+
+	config = (struct hfi_debug_config *)&pkt->data[1];
+	pkt->hdr.size = packet_size;
+	pkt->hdr.pkt_type = HFI_CMD_SYS_SET_PROPERTY;
+	pkt->num_properties = 1;
+	pkt->data[0] = HFI_PROPERTY_SYS_DEBUG_CONFIG;
+	config->debug_config = HFI_DEBUG_MSG_ERROR | HFI_DEBUG_MSG_FATAL;
+	config->debug_mode = HFI_DEBUG_MODE_QUEUE;
+
+	ret = iris_hfi_queue_cmd_write(inst, pkt, packet_size);
+	kfree(pkt);
+
+	return ret;
+}
+
+static int iris_hfi_gen1_syscache_config(struct iris_inst *inst)
+{
+	static const u32 usecase_ids[] = { LLCC_VIDSC0, LLCC_VIDSC1 };
+	struct iris_core *core = inst->core;
+	struct hfi_sys_set_resource_pkt *pkt;
+	u32 packet_size, i, activated;
+	int ret;
+
+	if (core->syscache_set)
+		return 0;
+
+	if (!IS_ENABLED(CONFIG_QCOM_LLCC))
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(usecase_ids); i++) {
+		core->llcc_slices[i] = llcc_slice_getd(usecase_ids[i]);
+		if (IS_ERR_OR_NULL(core->llcc_slices[i])) {
+			ret = IS_ERR(core->llcc_slices[i]) ?
+				PTR_ERR(core->llcc_slices[i]) : -ENODEV;
+			core->llcc_slices[i] = NULL;
+			dev_err(core->dev,
+				"failed to get LLCC VIDSC%u slice: %d\n", i, ret);
+			goto error_put;
+		}
+	}
+
+	for (i = 0; i < ARRAY_SIZE(usecase_ids); i++) {
+		ret = llcc_slice_activate(core->llcc_slices[i]);
+		if (ret) {
+			dev_err(core->dev,
+				"failed to activate LLCC VIDSC%u: %d\n", i, ret);
+			goto error_deactivate;
+		}
+	}
+	core->llcc_active = true;
+
+	packet_size = struct_size(pkt, data, 5);
+	pkt = kzalloc(packet_size, GFP_KERNEL);
+	if (!pkt) {
+		ret = -ENOMEM;
+		goto error_deactivate;
+	}
+
+	pkt->hdr.size = packet_size;
+	pkt->hdr.pkt_type = HFI_CMD_SYS_SET_RESOURCE;
+	pkt->resource_handle = 1;
+	pkt->resource_type = HFI_RESOURCE_SYSCACHE;
+	pkt->data[0] = ARRAY_SIZE(usecase_ids);
+	for (i = 0; i < ARRAY_SIZE(usecase_ids); i++) {
+		pkt->data[1 + (i * 2)] =
+			llcc_get_slice_size(core->llcc_slices[i]);
+		pkt->data[2 + (i * 2)] =
+			llcc_get_slice_id(core->llcc_slices[i]);
+	}
+
+	ret = iris_hfi_queue_cmd_write(inst, pkt, packet_size);
+	kfree(pkt);
+	if (ret)
+		goto error_deactivate;
+
+	core->syscache_set = true;
+	return 0;
+
+error_deactivate:
+	activated = i;
+	while (activated--) {
+		if (core->llcc_slices[activated])
+			llcc_slice_deactivate(core->llcc_slices[activated]);
+	}
+	core->llcc_active = false;
+error_put:
+	for (i = 0; i < ARRAY_SIZE(usecase_ids); i++) {
+		if (core->llcc_slices[i])
+			llcc_slice_putd(core->llcc_slices[i]);
+		core->llcc_slices[i] = NULL;
+	}
 
 	return ret;
 }
@@ -101,6 +219,24 @@ static int iris_hfi_gen1_session_open(struct iris_inst *inst)
 
 	if (inst->state != IRIS_INST_DEINIT)
 		return -EALREADY;
+
+	/*
+	 * SYS_INIT has already completed by the time session_open() runs.
+	 * Explicitly keep firmware power-plane collapse disabled while SM8150
+	 * uses the software-controlled GDSC path, and configure debug and
+	 * LLCC system resources before SESSION_INIT.
+	 */
+	if (inst->core->iris_platform_data->legacy_vpu5) {
+		ret = iris_hfi_gen1_sys_debug_config(inst);
+		if (ret)
+			return ret;
+		ret = iris_hfi_gen1_syscache_config(inst);
+		if (ret)
+			return ret;
+		ret = iris_hfi_gen1_sys_power_control(inst->core, inst, false);
+		if (ret)
+			return ret;
+	}
 
 	switch (inst->codec) {
 	case V4L2_PIX_FMT_H264:

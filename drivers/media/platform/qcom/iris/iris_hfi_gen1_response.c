@@ -440,6 +440,20 @@ iris_hfi_gen1_sys_event_notify(struct iris_core *core, void *packet)
 {
 	struct hfi_msg_event_notify_pkt *pkt = packet;
 
+	/*
+	 * An event for a closed or unknown session is not a core failure on
+	 * legacy VPU5. Only an explicit system-error event may reset every
+	 * live session.
+	 */
+	if (pkt->event_id != HFI_EVENT_SYS_ERROR &&
+	    core->iris_platform_data->legacy_vpu5) {
+		dev_warn(core->dev,
+			 "ignoring event for unknown session: event=%#x session=%#x data=%#x,%#x\n",
+			 pkt->event_id, pkt->shdr.session_id,
+			 pkt->event_data1, pkt->event_data2);
+		return;
+	}
+
 	if (pkt->event_id == HFI_EVENT_SYS_ERROR)
 		dev_err(core->dev, "sys error (type: %x, session id:%x, data1:%x, data2:%x)\n",
 			pkt->event_id, pkt->shdr.session_id, pkt->event_data1,
@@ -894,6 +908,10 @@ static const struct iris_hfi_gen1_response_pkt_info pkt_infos[] = {
 	 .pkt_sz = sizeof(struct hfi_msg_sys_init_done_pkt),
 	},
 	{
+	 .pkt = HFI_MSG_SYS_PC_PREP,
+	 .pkt_sz = sizeof(struct hfi_msg_sys_pc_prep_done_pkt),
+	},
+	{
 	 .pkt = HFI_MSG_SYS_PROPERTY_INFO,
 	 .pkt_sz = sizeof(struct hfi_msg_sys_property_info_pkt),
 	},
@@ -972,6 +990,9 @@ static void iris_hfi_gen1_handle_response(struct iris_core *core, void *response
 	case HFI_MSG_SYS_INIT:
 		iris_hfi_gen1_sys_init_done(core, hdr);
 		break;
+	case HFI_MSG_SYS_PC_PREP:
+		/* Power-collapse readiness is polled through VPU registers. */
+		break;
 	case HFI_MSG_SYS_PROPERTY_INFO:
 		iris_hfi_gen1_sys_property_info(core, hdr);
 		break;
@@ -1042,7 +1063,18 @@ static void iris_hfi_gen1_flush_debug_queue(struct iris_core *core, u8 *packet)
 			struct hfi_msg_sys_debug_pkt *pkt =
 				(struct hfi_msg_sys_debug_pkt *)packet;
 
-			dev_dbg(core->dev, "%s", pkt->msg_data);
+			if (core->iris_platform_data->legacy_vpu5) {
+				u32 msg_size;
+
+				if (pkt->hdr.size <= sizeof(*pkt))
+					continue;
+				msg_size = min_t(u32, pkt->msg_size,
+						 pkt->hdr.size - sizeof(*pkt));
+				dev_dbg(core->dev, "Iris1 FW: %.*s",
+					(int)msg_size, pkt->msg_data);
+			} else {
+				dev_dbg(core->dev, "%s", pkt->msg_data);
+			}
 		}
 	}
 }
