@@ -120,6 +120,23 @@ static int iris_hfi_gen2_get_driver_buffer_flags(struct iris_inst *inst, u32 hfi
 	return driver_flags;
 }
 
+static int iris_hfi_gen2_drc_last(struct iris_inst *inst)
+{
+	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
+	int ret;
+
+	ret = iris_inst_sub_state_change_drc_last(inst);
+	if (ret)
+		return ret;
+
+	if (inst_hfi_gen2->src_change_pending) {
+		inst_hfi_gen2->src_change_pending = false;
+		iris_vdec_src_change(inst);
+	}
+
+	return 0;
+}
+
 static bool iris_hfi_gen2_validate_packet_payload(struct iris_hfi_packet *pkt)
 {
 	u32 payload_size = 0;
@@ -228,7 +245,7 @@ static int iris_hfi_gen2_handle_session_info(struct iris_inst *inst,
 	case HFI_INFO_HFI_FLAG_PSC_LAST:
 		info = "drc last flag";
 		/* stale after an aborted source change: not an error */
-		if (iris_inst_sub_state_change_drc_last(inst))
+		if (iris_hfi_gen2_drc_last(inst))
 			info = "stale drc last flag (dropped)";
 		break;
 	default:
@@ -380,7 +397,7 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
 
 	if (hfi_flags & HFI_BUF_FW_FLAG_PSC_LAST &&
 	    !(inst->sub_state & IRIS_INST_SUB_DRC_LAST) &&
-	    iris_inst_sub_state_change_drc_last(inst)) {
+	    iris_hfi_gen2_drc_last(inst)) {
 		dev_dbg(inst->core->dev, "stale drc last flag dropped\n");
 		hfi_flags &= ~HFI_BUF_FW_FLAG_PSC_LAST;
 	}
@@ -738,6 +755,12 @@ static int iris_hfi_gen2_handle_src_change(struct iris_inst *inst,
 	if (inst->capture_setup_pending &&
 	    iris_hfi_gen2_capture_fits(inst, &old_ip, &old_op, &old_crop))
 		return iris_vdec_setup_pending_capture(inst);
+
+	if (inst->sub_state & IRIS_INST_SUB_DRC &&
+	    vb2_is_streaming(v4l2_m2m_get_dst_vq(inst->m2m_ctx))) {
+		to_iris_inst_hfi_gen2(inst)->src_change_pending = true;
+		return 0;
+	}
 
 	iris_vdec_src_change(inst);
 
