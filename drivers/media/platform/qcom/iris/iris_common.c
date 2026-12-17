@@ -319,6 +319,9 @@ int iris_session_streamoff(struct iris_inst *inst, u32 plane)
 		return -EINVAL;
 	}
 
+	if (inst->core->iris_platform_data->legacy_vpu5)
+		inst->streamoff_pending = true;
+
 	ret = hfi_ops->session_stop(inst, plane);
 	if (ret)
 		goto error;

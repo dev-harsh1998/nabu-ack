@@ -25,6 +25,53 @@ static u32 iris_vdec_raw_stride(u32 width, u32 pixelformat)
 	return ALIGN(width, 128);
 }
 
+int iris_vdec_recycle_pending_output(struct iris_inst *inst)
+{
+	struct iris_buffer *buf = inst->pending_output;
+
+	if (!buf)
+		return 0;
+
+	inst->pending_output = NULL;
+	dev_dbg(inst->core->dev,
+		"recycling pending VP9 output timestamp %llu ns\n",
+		buf->timestamp);
+	buf->data_size = 0;
+	buf->flags = 0;
+	buf->timestamp = 0;
+	buf->attr &= ~(BUF_ATTR_QUEUED | BUF_ATTR_DEQUEUED |
+		       BUF_ATTR_BUFFER_DONE);
+
+	return iris_queue_buffer(inst, buf);
+}
+
+int iris_vdec_complete_pending_output(struct iris_inst *inst)
+{
+	struct iris_buffer *buf = inst->pending_output;
+
+	if (!buf)
+		return 0;
+
+	inst->pending_output = NULL;
+
+	return iris_vb2_buffer_done(inst, buf);
+}
+
+int iris_vdec_hold_output(struct iris_inst *inst, struct iris_buffer *buf)
+{
+	if (inst->pending_output)
+		return -EBUSY;
+
+	inst->pending_output = buf;
+
+	return 0;
+}
+
+void iris_vdec_clear_pending_output(struct iris_inst *inst)
+{
+	inst->pending_output = NULL;
+}
+
 int iris_vdec_inst_init(struct iris_inst *inst)
 {
 	struct iris_core *core = inst->core;
@@ -602,6 +649,11 @@ int iris_vdec_streamon_input(struct iris_inst *inst)
 {
 	int ret;
 
+	if (inst->core->iris_platform_data->legacy_vpu5) {
+		inst->streamoff_pending = false;
+		inst->pending_output = NULL;
+	}
+
 	ret = iris_set_properties(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 	if (ret)
 		return ret;
@@ -633,6 +685,9 @@ int iris_vdec_streamon_output(struct iris_inst *inst)
 {
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
 	int ret;
+
+	if (inst->core->iris_platform_data->legacy_vpu5)
+		inst->streamoff_pending = false;
 
 	if (inst->drc_crop_stopped) {
 		inst->drc_crop_stopped = false;
@@ -845,7 +900,23 @@ int iris_vdec_start_cmd(struct iris_inst *inst)
 		return -EBUSY;
 	}
 
-	return iris_inst_change_sub_state(inst, clear_sub_state, 0);
+	ret = iris_inst_change_sub_state(inst, clear_sub_state, 0);
+	if (ret)
+		return ret;
+
+	inst->last_buffer_dequeued = false;
+
+	if (inst->core->iris_platform_data->legacy_vpu5 &&
+	    inst->state == IRIS_INST_STREAMING) {
+		ret = iris_queue_internal_buffers(inst,
+					 V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+		if (!ret)
+			ret = iris_queue_deferred_buffers(inst, BUF_OUTPUT);
+		if (!ret)
+			ret = iris_queue_deferred_buffers(inst, BUF_INPUT);
+	}
+
+	return ret;
 }
 
 int iris_vdec_stop_cmd(struct iris_inst *inst)

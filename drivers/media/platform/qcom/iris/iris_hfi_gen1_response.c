@@ -599,8 +599,13 @@ static void iris_hfi_gen1_session_etb_done(struct iris_inst *inst, void *packet)
 	struct iris_buffer *buf = NULL;
 	bool found = false;
 
-	/* EOS buffer sent via drain won't be in v4l2 buffer list */
-	if (pkt->packet_buffer == 0xdeadb000)
+	/*
+	 * The EOS buffer sent via drain won't be in the V4L2 buffer list.
+	 * Legacy H.264/HEVC firmware can also report address zero for it.
+	 */
+	if (pkt->packet_buffer == 0xdeadb000 ||
+	    (pkt->packet_buffer == 0 &&
+	     inst->core->iris_platform_data->legacy_vpu5))
 		return;
 
 	v4l2_m2m_for_each_src_buf_safe(m2m_ctx, m2m_buffer, n) {
@@ -685,7 +690,11 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	u32 offset;
 	u64 timestamp_us = 0;
 	bool found = false;
+	bool legacy_vpu5 = core->iris_platform_data->legacy_vpu5;
+	bool legacy_vp9 = legacy_vpu5 && inst->domain == DECODER &&
+			  inst->codec == V4L2_PIX_FMT_VP9;
 	u32 flags = 0;
+	int ret;
 
 	if (inst->domain == DECODER) {
 		timestamp_hi = uncom_pkt->time_stamp_hi;
@@ -762,6 +771,7 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	}
 
 	if (inst->domain == DECODER && buf->type == BUF_OUTPUT &&
+	    !legacy_vp9 &&
 	    (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME) &&
 	    !(hfi_flags & HFI_BUFFERFLAG_EOS) && inst->state == IRIS_INST_STREAMING &&
 	    !inst->flush_responses_pending && !iris_drc_pending(inst) &&
@@ -793,6 +803,24 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	}
 	buf->timestamp = timestamp_us;
 
+	if (legacy_vpu5 && inst->domain == DECODER &&
+	    buf->type == BUF_OUTPUT) {
+		/*
+		 * Legacy VPU5 emits both subframes from a VP9 superframe,
+		 * including the leading show_frame=0 alt-ref frame. HFI gives
+		 * both outputs the same packet timestamp. Keep one output
+		 * pending so a same-timestamp successor replaces the hidden
+		 * frame; complete the previous frame otherwise.
+		 */
+		if (legacy_vp9 && filled_len && inst->pending_output &&
+		    inst->pending_output->timestamp == timestamp_us)
+			ret = iris_vdec_recycle_pending_output(inst);
+		else
+			ret = iris_vdec_complete_pending_output(inst);
+		if (ret)
+			goto error;
+	}
+
 	switch (pic_type) {
 	case HFI_GEN1_PICTURE_IDR:
 	case HFI_GEN1_PICTURE_I:
@@ -815,10 +843,17 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	buf->attr |= BUF_ATTR_DEQUEUED;
 	buf->attr |= BUF_ATTR_BUFFER_DONE;
 
-	if (hfi_flags & HFI_BUFFERFLAG_DATACORRUPT)
+	/*
+	 * On legacy VPU5, filled DROP_FRAME/DATACORRUPT VP9 outputs are usable.
+	 * Marking them as VB2 errors discards the payload and can make clients
+	 * treat the stream as fatal.
+	 */
+	if ((hfi_flags & HFI_BUFFERFLAG_DATACORRUPT) &&
+	    !(legacy_vp9 && buf->type == BUF_OUTPUT && filled_len))
 		flags |= V4L2_BUF_FLAG_ERROR;
 
-	if (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME)
+	if ((hfi_flags & HFI_BUFFERFLAG_DROP_FRAME) &&
+	    !(legacy_vp9 && buf->type == BUF_OUTPUT && filled_len))
 		flags |= V4L2_BUF_FLAG_ERROR;
 
 	buf->flags |= flags;
@@ -834,11 +869,34 @@ static void iris_hfi_gen1_session_ftb_done(struct iris_inst *inst, void *packet)
 	if (inst->drc_crop_only && buf->flags & V4L2_BUF_FLAG_LAST)
 		inst->crop_last = &buf->vb2;
 
+	if (legacy_vp9 && buf->type == BUF_OUTPUT && filled_len &&
+	    !(buf->flags & V4L2_BUF_FLAG_LAST)) {
+		ret = iris_vdec_hold_output(inst, buf);
+		if (ret)
+			goto error;
+		return;
+	}
+
 	iris_vb2_buffer_done(inst, buf);
 
 	return;
 
 error:
+	/*
+	 * A terminal EOS/LAST or flush completion and its final FTB done can
+	 * be adjacent in the HFI response queue. There is no userspace buffer
+	 * left to complete after LAST/stopped or during STREAMOFF; keep
+	 * unmatched FTBs fatal in every other state.
+	 */
+	if (legacy_vpu5 &&
+	    (inst->streamoff_pending || inst->last_buffer_dequeued ||
+	     v4l2_m2m_has_stopped(m2m_ctx))) {
+		dev_dbg(core->dev,
+			"ignoring terminal late FTB: tag=%u offset=%u filled=%u flags=%#x\n",
+			output_tag, offset, filled_len, hfi_flags);
+		return;
+	}
+
 	iris_inst_change_state(inst, IRIS_INST_ERROR);
 	dev_err(core->dev, "error in ftb done\n");
 }
@@ -1093,9 +1151,25 @@ static void iris_hfi_gen1_handle_response(struct iris_core *core, void *response
 			iris_hfi_gen1_session_property_info(inst, hdr);
 		} else {
 			struct hfi_msg_session_hdr_pkt *shdr;
+			bool ignore_error = false;
 
 			shdr = (struct hfi_msg_session_hdr_pkt *)hdr;
-			if (shdr->error_type != HFI_ERR_NONE)
+			/*
+			 * Legacy HFI teardown is idempotent. Accept the specific
+			 * same-state/STOP-not-running responses only while a
+			 * streamoff is in progress; all other errors remain fatal.
+			 */
+			if (core->iris_platform_data->legacy_vpu5 &&
+			    inst->streamoff_pending) {
+				if (shdr->error_type ==
+				    HFI_ERR_SESSION_SAME_STATE_OPERATION)
+					ignore_error = true;
+				else if (hdr->pkt_type == HFI_MSG_SESSION_STOP &&
+					 shdr->error_type ==
+					 HFI_ERR_SESSION_INCORRECT_STATE_OPERATION)
+					ignore_error = true;
+			}
+			if (shdr->error_type != HFI_ERR_NONE && !ignore_error)
 				iris_inst_change_state(inst, IRIS_INST_ERROR);
 
 			if (pkt_info->pkt == HFI_MSG_SESSION_FLUSH) {

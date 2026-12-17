@@ -72,6 +72,8 @@ struct iris_hfi_session_ops;
  * @codec: codec type
  * @last_buffer_dequeued: a flag to indicate that last buffer is sent by driver
  * @is_interlaced: a flag to indicate that decoded content is interlaced
+ * @streamoff_pending: a vb2 STREAMOFF is flushing or stopping this session
+ * @pending_output: legacy VP9 output held to collapse hidden superframe frames
  * @last_buf_ns: start time of received input buffer for current one second FPS window
  * @frame_counter: input buffer counter for current one second FPS window
  * @frame_rate: frame rate of current instance
@@ -143,6 +145,8 @@ struct iris_inst {
 	u32				codec;
 	bool				last_buffer_dequeued;
 	bool				is_interlaced;
+	bool				streamoff_pending;
+	struct iris_buffer		*pending_output;
 	u64				last_buf_ns;
 	u32				frame_counter;
 	u32				frame_rate;

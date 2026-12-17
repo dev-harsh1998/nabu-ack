@@ -7,6 +7,7 @@
 #define __IRIS_VDEC_H__
 
 struct iris_inst;
+struct iris_buffer;
 
 int iris_vdec_inst_init(struct iris_inst *inst);
 int iris_vdec_enum_fmt(struct iris_inst *inst, struct v4l2_fmtdesc *f);
@@ -22,6 +23,10 @@ bool iris_vdec_hold_frame(struct iris_inst *inst, struct iris_buffer *buf, u32 w
 void iris_vdec_save_pending(struct iris_inst *inst);
 void iris_vdec_free_pending(struct iris_inst *inst);
 int iris_vdec_release_pending(struct iris_inst *inst);
+int iris_vdec_recycle_pending_output(struct iris_inst *inst);
+int iris_vdec_complete_pending_output(struct iris_inst *inst);
+int iris_vdec_hold_output(struct iris_inst *inst, struct iris_buffer *buf);
+void iris_vdec_clear_pending_output(struct iris_inst *inst);
 int iris_vdec_streamon_input(struct iris_inst *inst);
 int iris_vdec_streamon_output(struct iris_inst *inst);
 int iris_vdec_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf);

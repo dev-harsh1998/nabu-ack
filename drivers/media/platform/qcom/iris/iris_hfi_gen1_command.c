@@ -393,6 +393,9 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 					iris_queue_deferred_buffers(inst, BUF_OUTPUT);
 			}
 		} else if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
+			bool legacy_vpu5 =
+				inst->core->iris_platform_data->legacy_vpu5;
+
 			reinit_completion(&inst->flush_completion);
 
 			flush_pkt.shdr.hdr.size = sizeof(struct hfi_session_flush_pkt);
@@ -406,18 +409,32 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 				iris_wait_for_session_response(inst, true);
 			}
 
-			reinit_completion(&inst->completion);
-			iris_hfi_gen1_packet_session_cmd(inst, &pkt, HFI_CMD_SESSION_STOP);
-			ret = iris_hfi_queue_cmd_write(inst, &pkt, pkt.shdr.hdr.size);
-			if (!ret)
-				ret = iris_wait_for_session_response(inst, false);
+			/*
+			 * A failed legacy session cannot process STOP/RELEASE;
+			 * avoid timing out on both while closing it. Preserve the
+			 * upstream behavior on other Gen1 firmware.
+			 */
+			if (!legacy_vpu5 || inst->state != IRIS_INST_ERROR) {
+				reinit_completion(&inst->completion);
+				iris_hfi_gen1_packet_session_cmd(inst, &pkt,
+								 HFI_CMD_SESSION_STOP);
+				ret = iris_hfi_queue_cmd_write(inst, &pkt,
+							       pkt.shdr.hdr.size);
+				if (!ret)
+					ret = iris_wait_for_session_response(inst, false);
 
-			reinit_completion(&inst->completion);
-			iris_hfi_gen1_packet_session_cmd(inst, &pkt,
-							 HFI_CMD_SESSION_RELEASE_RESOURCES);
-			ret = iris_hfi_queue_cmd_write(inst, &pkt, pkt.shdr.hdr.size);
-			if (!ret)
-				ret = iris_wait_for_session_response(inst, false);
+				if (!legacy_vpu5 || !ret) {
+					reinit_completion(&inst->completion);
+					iris_hfi_gen1_packet_session_cmd(
+						inst, &pkt,
+						HFI_CMD_SESSION_RELEASE_RESOURCES);
+					ret = iris_hfi_queue_cmd_write(inst, &pkt,
+								       pkt.shdr.hdr.size);
+					if (!ret)
+						ret = iris_wait_for_session_response(inst,
+										     false);
+				}
+			}
 
 			iris_inst_change_sub_state(inst, IRIS_INST_SUB_LOAD_RESOURCES, 0);
 
@@ -469,8 +486,8 @@ static int iris_hfi_gen1_session_continue(struct iris_inst *inst, u32 plane)
 
 static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_buffer *buf)
 {
-	struct hfi_session_empty_buffer_compressed_pkt com_ip_pkt;
-	struct hfi_session_empty_buffer_uncompressed_pkt uncom_ip_pkt;
+	struct hfi_session_empty_buffer_compressed_pkt com_ip_pkt = { 0 };
+	struct hfi_session_empty_buffer_uncompressed_pkt uncom_ip_pkt = { 0 };
 
 	if (inst->domain == DECODER) {
 		com_ip_pkt.shdr.hdr.size = sizeof(struct hfi_session_empty_buffer_compressed_pkt);
@@ -496,7 +513,8 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 		uncom_ip_pkt.time_stamp_hi = upper_32_bits(buf->timestamp);
 		uncom_ip_pkt.time_stamp_lo = lower_32_bits(buf->timestamp);
 		uncom_ip_pkt.view_id = 0;
-		uncom_ip_pkt.flags = buf->flags;
+		/* V4L2 buffer flags are not legacy HFI input flags. */
+		uncom_ip_pkt.flags = 0;
 		uncom_ip_pkt.mark_target = 0;
 		uncom_ip_pkt.mark_data = 0;
 		uncom_ip_pkt.offset = buf->data_offset;
@@ -511,7 +529,7 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
 
 static int iris_hfi_gen1_queue_output_buffer(struct iris_inst *inst, struct iris_buffer *buf)
 {
-	struct hfi_session_fill_buffer_pkt op_pkt;
+	struct hfi_session_fill_buffer_pkt op_pkt = { 0 };
 
 	op_pkt.shdr.hdr.size = sizeof(struct hfi_session_fill_buffer_pkt);
 	op_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_FILL_BUFFER;
@@ -523,6 +541,15 @@ static int iris_hfi_gen1_queue_output_buffer(struct iris_inst *inst, struct iris
 	op_pkt.filled_len = buf->data_size;
 	op_pkt.offset = buf->data_offset;
 	op_pkt.data = 0;
+
+	/*
+	 * Legacy VPU5 validates the extradata pointer independently of the
+	 * zero extradata size; point it at the byte after the buffer.
+	 */
+	if (inst->core->iris_platform_data->legacy_vpu5 &&
+	    inst->codec == V4L2_PIX_FMT_VP9)
+		op_pkt.extradata_buffer =
+			(u32)(buf->device_addr + buf->buffer_size);
 
 	if (buf->type == BUF_OUTPUT && iris_split_mode_enabled(inst))
 		op_pkt.stream_id = 1;

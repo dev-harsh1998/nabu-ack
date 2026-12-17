@@ -367,6 +367,7 @@ int iris_close(struct file *filp)
 	mutex_lock(&inst->lock);
 	iris_session_close(inst);
 	iris_vdec_free_pending(inst);
+	iris_vdec_clear_pending_output(inst);
 	iris_inst_change_state(inst, IRIS_INST_DEINIT);
 	iris_v4l2_fh_deinit(inst, filp);
 	iris_destroy_all_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);

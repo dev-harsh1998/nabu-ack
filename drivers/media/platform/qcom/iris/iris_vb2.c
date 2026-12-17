@@ -259,6 +259,11 @@ void iris_vb2_stop_streaming(struct vb2_queue *q)
 
 	mutex_lock(&inst->lock);
 
+	if (inst->domain == DECODER &&
+	    inst->core->iris_platform_data->legacy_vpu5 &&
+	    V4L2_TYPE_IS_CAPTURE(q->type))
+		iris_vdec_clear_pending_output(inst);
+
 	if (!V4L2_TYPE_IS_OUTPUT(q->type) &&
 	    !V4L2_TYPE_IS_CAPTURE(q->type))
 		goto exit;
