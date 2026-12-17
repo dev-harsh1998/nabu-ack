@@ -98,6 +98,53 @@ int iris_vb2_buf_init(struct vb2_buffer *vb2)
 	return 0;
 }
 
+static int iris_vb2_ensure_session_open(struct iris_inst *inst)
+{
+	struct iris_core *core = inst->core;
+	int ret;
+
+	if (inst->once_per_session_set)
+		return 0;
+
+	if (core->iris_platform_data->legacy_vpu5) {
+		down_read(&core->pm_ref_rwsem);
+		mutex_lock(&core->recovery_lock);
+		ret = iris_run_pending_core_recovery_locked(core);
+		if (!ret)
+			WRITE_ONCE(inst->once_per_session_set, true);
+		mutex_unlock(&core->recovery_lock);
+		up_read(&core->pm_ref_rwsem);
+		if (ret) {
+			dev_err(core->dev, "core recovery failed\n");
+			return ret;
+		}
+	} else {
+		inst->once_per_session_set = true;
+	}
+
+	inst->fw_boot = READ_ONCE(core->fw_boot);
+	ret = inst->hfi_session_ops->session_open(inst);
+	if (ret) {
+		if (core->iris_platform_data->legacy_vpu5) {
+			WRITE_ONCE(inst->once_per_session_set, false);
+			iris_request_core_recovery(inst);
+		}
+		dev_err(core->dev, "session open failed\n");
+		return -EINVAL;
+	}
+
+	ret = iris_inst_change_state(inst, IRIS_INST_INIT);
+	if (ret) {
+		if (core->iris_platform_data->legacy_vpu5) {
+			WRITE_ONCE(inst->once_per_session_set, false);
+			iris_request_core_recovery(inst);
+		}
+		return ret;
+	}
+
+	return 0;
+}
+
 int iris_vb2_queue_setup(struct vb2_queue *q,
 			 unsigned int *num_buffers, unsigned int *num_planes,
 			 unsigned int sizes[], struct device *alloc_devs[])
@@ -129,44 +176,9 @@ int iris_vb2_queue_setup(struct vb2_queue *q,
 	if (ret)
 		goto unlock;
 
-	if (!inst->once_per_session_set) {
-		if (core->iris_platform_data->legacy_vpu5) {
-			down_read(&core->pm_ref_rwsem);
-			mutex_lock(&core->recovery_lock);
-			ret = iris_run_pending_core_recovery_locked(core);
-			if (!ret)
-				WRITE_ONCE(inst->once_per_session_set, true);
-			mutex_unlock(&core->recovery_lock);
-			up_read(&core->pm_ref_rwsem);
-			if (ret) {
-				dev_err(core->dev, "core recovery failed\n");
-				goto unlock;
-			}
-		} else {
-			inst->once_per_session_set = true;
-		}
-
-		inst->fw_boot = READ_ONCE(core->fw_boot);
-		ret = inst->hfi_session_ops->session_open(inst);
-		if (ret) {
-			if (core->iris_platform_data->legacy_vpu5) {
-				WRITE_ONCE(inst->once_per_session_set, false);
-				iris_request_core_recovery(inst);
-			}
-			ret = -EINVAL;
-			dev_err(core->dev, "session open failed\n");
-			goto unlock;
-		}
-
-		ret = iris_inst_change_state(inst, IRIS_INST_INIT);
-		if (ret) {
-			if (core->iris_platform_data->legacy_vpu5) {
-				WRITE_ONCE(inst->once_per_session_set, false);
-				iris_request_core_recovery(inst);
-			}
-			goto unlock;
-		}
-	}
+	ret = iris_vb2_ensure_session_open(inst);
+	if (ret)
+		goto unlock;
 
 	if (inst->domain == DECODER && !V4L2_TYPE_IS_OUTPUT(q->type))
 		*num_buffers = clamp(*num_buffers, inst->buffers[BUF_OUTPUT].min_count,
@@ -206,6 +218,12 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 	ret = iris_check_session_supported(inst);
 	if (ret)
 		goto error;
+
+	if (inst->core->iris_platform_data->legacy_vpu5) {
+		ret = iris_vb2_ensure_session_open(inst);
+		if (ret)
+			goto error;
+	}
 
 	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
 		if (inst->domain == DECODER)

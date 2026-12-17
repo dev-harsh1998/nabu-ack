@@ -319,6 +319,12 @@ static void iris_session_close(struct iris_inst *inst)
 	if (inst->state == IRIS_INST_DEINIT)
 		return;
 
+	if (inst->core->iris_platform_data->legacy_vpu5) {
+		if (!inst->once_per_session_set)
+			return;
+		WRITE_ONCE(inst->once_per_session_set, false);
+	}
+
 	reinit_completion(&inst->completion);
 
 	ret = hfi_ops->session_close(inst);

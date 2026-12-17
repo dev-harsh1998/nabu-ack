@@ -341,13 +341,19 @@ static void iris_sys_error_handler(struct work_struct *work)
 {
 	struct iris_core *core =
 			container_of(work, struct iris_core, sys_error_handler.work);
+	bool recovered = false;
 
 	down_read(&core->pm_ref_rwsem);
 	mutex_lock(&core->recovery_lock);
-	if (!core->removing && !iris_core_recover(core))
+	if (!core->removing && !iris_core_recover(core)) {
 		WRITE_ONCE(core->recovery_pending, false);
+		recovered = true;
+	}
 	mutex_unlock(&core->recovery_lock);
 	up_read(&core->pm_ref_rwsem);
+
+	if (recovered && core->iris_platform_data->legacy_vpu5)
+		iris_pc_schedule(core);
 }
 
 static int iris_probe(struct platform_device *pdev)

@@ -654,6 +654,17 @@ static void iris_hfi_gen1_session_etb_done(struct iris_inst *inst, void *packet)
 	return;
 
 error:
+	if (inst->core->iris_platform_data->legacy_vpu5 &&
+	    (inst->streamoff_pending || inst->closing ||
+	     v4l2_m2m_has_stopped(m2m_ctx))) {
+		dev_dbg(inst->core->dev,
+			"ignoring late/duplicate ETB done: tag=%u packet=%#x offset=%u filled=%u err=%#x state=%u substate=%#x\n",
+			pkt->input_tag, pkt->packet_buffer, pkt->offset,
+			pkt->filled_len, pkt->shdr.error_type, inst->state,
+			inst->sub_state);
+		return;
+	}
+
 	iris_inst_change_state(inst, IRIS_INST_ERROR);
 	if (inst->core->iris_platform_data->legacy_vpu5)
 		dev_err(inst->core->dev,

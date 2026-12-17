@@ -5,10 +5,13 @@
 
 #include <media/v4l2-mem2mem.h>
 
+#include "iris_buffer.h"
 #include "iris_common.h"
 #include "iris_ctrls.h"
 #include "iris_instance.h"
 #include "iris_power.h"
+#include "iris_utils.h"
+#include "iris_vdec.h"
 
 int iris_vb2_buffer_to_driver(struct vb2_buffer *vb2, struct iris_buffer *buf)
 {
@@ -257,6 +260,14 @@ static void iris_kill_session(struct iris_inst *inst)
 	if (!inst->session_id)
 		return;
 
+	if (inst->core->iris_platform_data->legacy_vpu5) {
+		if (!inst->once_per_session_set) {
+			iris_inst_change_state(inst, IRIS_INST_ERROR);
+			return;
+		}
+		WRITE_ONCE(inst->once_per_session_set, false);
+	}
+
 	hfi_ops->session_close(inst);
 	iris_inst_change_state(inst, IRIS_INST_ERROR);
 }
@@ -349,6 +360,55 @@ int iris_session_streamoff(struct iris_inst *inst, u32 plane)
 		goto error;
 
 	iris_flush_deferred_buffers(inst, buffer_type);
+
+	/*
+	 * VIDEO.IR.1.2 does not cleanly reuse a session after SESSION_STOP and
+	 * SESSION_RELEASE_RESOURCES (for example across V4L2Decoder::flush()
+	 * on seek or before release). Once both queues are stopped, close the
+	 * HFI session first so firmware drops all DMA references, then destroy
+	 * all internal buffers so the next STREAMON opens a clean session.
+	 */
+	if (inst->core->iris_platform_data->legacy_vpu5 &&
+	    inst->state == IRIS_INST_INIT) {
+		int close_ret = 0;
+
+		if (inst->once_per_session_set) {
+			reinit_completion(&inst->completion);
+			close_ret = hfi_ops->session_close(inst);
+			if (!close_ret)
+				close_ret = iris_wait_for_session_response(inst, false);
+			WRITE_ONCE(inst->once_per_session_set, false);
+			if (close_ret)
+				iris_request_core_recovery(inst);
+		}
+
+		if (inst->domain == DECODER) {
+			iris_vdec_free_pending(inst);
+			iris_vdec_clear_pending_output(inst);
+			inst->crop_last = NULL;
+			inst->drc_crop_only = false;
+			inst->drc_crop_stopped = false;
+			inst->drc_sufficient = false;
+		}
+
+		inst->sub_state = 0;
+		inst->flush_responses_pending = 0;
+		inst->last_buffer_dequeued = false;
+
+		iris_destroy_all_internal_buffers(inst,
+						  V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+		iris_destroy_all_internal_buffers(inst,
+						  V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+
+		if (close_ret) {
+			iris_inst_change_state(inst, IRIS_INST_ERROR);
+			return close_ret;
+		}
+
+		if (inst->state != IRIS_INST_ERROR)
+			iris_inst_change_state(inst, IRIS_INST_DEINIT);
+		inst->streamoff_pending = false;
+	}
 
 	return 0;
 

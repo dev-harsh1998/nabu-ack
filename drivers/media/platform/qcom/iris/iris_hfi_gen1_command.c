@@ -366,7 +366,9 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 
 	if (inst->domain == DECODER) {
 		if (inst->state == IRIS_INST_STREAMING) {
-			if (V4L2_TYPE_IS_OUTPUT(plane))
+			if (V4L2_TYPE_IS_OUTPUT(plane) ||
+			    (inst->core->iris_platform_data->legacy_vpu5 &&
+			     iris_drain_pending(inst)))
 				flush_type = HFI_FLUSH_ALL;
 			else if (V4L2_TYPE_IS_CAPTURE(plane))
 				flush_type = HFI_FLUSH_OUTPUT;
