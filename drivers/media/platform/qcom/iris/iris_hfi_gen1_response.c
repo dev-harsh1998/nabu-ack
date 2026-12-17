@@ -140,6 +140,22 @@ static void iris_hfi_gen1_update_profile_level(struct iris_inst *inst,
 		v4l2_ctrl_s_ctrl(ctrl, level);
 }
 
+static u32
+iris_hfi_gen1_bufreq_count_min(struct iris_inst *inst,
+			       const struct hfi_buffer_requirements *bufreq)
+{
+	/*
+	 * HFI 4xx swaps the display hold count and minimum-count fields.
+	 * SM8150's VIDEO.IR.1.2 firmware uses that legacy layout, while
+	 * newer Gen1 firmware uses the layout represented by the Iris
+	 * structure.
+	 */
+	if (inst->core->iris_platform_data->legacy_vpu5)
+		return bufreq->hold_count;
+
+	return bufreq->count_min;
+}
+
 static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
 					      struct hfi_msg_event_notify_pkt *pkt)
 {
@@ -164,6 +180,7 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
 	u32 luma_depth, chroma_depth;
 	u32 full_range, ptype, rem_bytes;
 	u32 size_read = 0;
+	u32 old_pixelformat;
 	bool ten_bit;
 
 	rem_bytes = pkt->shdr.hdr.size - sizeof(*pkt);
@@ -231,7 +248,8 @@ static void iris_hfi_gen1_read_changed_params(struct iris_inst *inst,
 				goto error;
 
 			bufreq = (struct hfi_buffer_requirements *)data_ptr;
-			event.buf_count = bufreq->count_min;
+			event.buf_count =
+				iris_hfi_gen1_bufreq_count_min(inst, bufreq);
 			size_read = sizeof(struct hfi_buffer_requirements);
 			break;
 		case HFI_INDEX_EXTRADATA_INPUT_CROP:
@@ -272,10 +290,16 @@ done:
 	pixmp_ip->width = event.width;
 	pixmp_ip->height = event.height;
 
+	old_pixelformat = pixmp_op->pixelformat;
+
 	if (!ten_bit && !iris_fmt_is_8bit(pixmp_op->pixelformat))
 		pixmp_op->pixelformat = V4L2_PIX_FMT_NV12;
 	else if (ten_bit && !iris_fmt_is_10bit(pixmp_op->pixelformat))
 		pixmp_op->pixelformat = V4L2_PIX_FMT_P010;
+
+	if (core->iris_platform_data->legacy_vpu5 &&
+	    pixmp_op->pixelformat != old_pixelformat)
+		inst->capture_format_changed = true;
 
 	switch (pixmp_op->pixelformat) {
 	case V4L2_PIX_FMT_P010:
@@ -854,6 +878,43 @@ static void iris_hfi_gen1_session_buffer_requirements(struct iris_inst *inst,
 
 	if (!size || size % sizeof(*req))
 		return;
+
+	if (inst->core->iris_platform_data->legacy_vpu5) {
+		/*
+		 * VIDEO.IR.1.2 reports exact internal allocation sizes. The
+		 * generic Iris formulas overestimate VPU5 scratch memory badly,
+		 * so use the firmware sizes for the firmware-owned DPB and
+		 * internal buffers while keeping client CAPTURE sizing on the
+		 * validated linear layout.
+		 */
+		for (req = data; size; size -= sizeof(*req), req++) {
+			enum iris_buffer_type type;
+
+			switch (req->type) {
+			case HFI_BUFFER_OUTPUT:
+				if (inst->domain != DECODER ||
+				    !iris_split_mode_enabled(inst))
+					continue;
+				type = BUF_DPB;
+				break;
+			case HFI_BUFFER_INTERNAL_PERSIST_1:
+				type = BUF_PERSIST;
+				break;
+			case HFI_BUFFER_INTERNAL_SCRATCH:
+				type = BUF_BIN;
+				break;
+			case HFI_BUFFER_INTERNAL_SCRATCH_1:
+				type = BUF_SCRATCH_1;
+				break;
+			default:
+				continue;
+			}
+
+			inst->fw_buffer_sizes[type] =
+				max(inst->fw_buffer_sizes[type], req->size);
+		}
+		return;
+	}
 
 	for (req = data; size; size -= sizeof(*req), req++) {
 		enum iris_buffer_type type = iris_hfi_gen1_buf_type(inst, req->type);

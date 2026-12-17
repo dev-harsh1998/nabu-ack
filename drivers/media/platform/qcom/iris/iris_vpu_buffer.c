@@ -2604,6 +2604,16 @@ u32 iris_vpu4x_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_typ
 
 u32 iris_vpu1_buf_size(struct iris_inst *inst, enum iris_buffer_type buffer_type)
 {
+	if (inst->domain == DECODER &&
+	    inst->core->iris_platform_data->legacy_vpu5 &&
+	    buffer_type < BUF_TYPE_MAX) {
+		if (inst->fw_buffer_sizes[buffer_type])
+			return inst->fw_buffer_sizes[buffer_type];
+		if (buffer_type == BUF_OUTPUT)
+			return iris_get_buffer_size(inst, BUF_OUTPUT);
+		return iris_vpu_buf_size(inst, buffer_type);
+	}
+
 	return inst->buffers[buffer_type].size;
 }
 
@@ -2679,6 +2689,15 @@ static inline int iris_vpu_dpb_count(struct iris_inst *inst)
 		return 11;
 
 	if (iris_split_mode_enabled(inst)) {
+		/*
+		 * Before sequence discovery match the conservative OUTPUT
+		 * count sent to firmware. CAPTURE may start before firmware
+		 * reports its DPB minimum; the linear OUTPUT2 count is
+		 * independent of this pool.
+		 */
+		if (!inst->fw_min_count &&
+		    inst->core->iris_platform_data->legacy_vpu5)
+			return VIDEO_MAX_FRAME;
 		return inst->fw_min_count ?
 			inst->fw_min_count : inst->buffers[BUF_OUTPUT].min_count;
 	}

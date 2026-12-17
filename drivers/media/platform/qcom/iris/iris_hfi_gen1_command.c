@@ -825,21 +825,10 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		break;
 	}
 	case HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO: {
+		struct hfi_uncompressed_plane_actual_constraints_info *in = pdata;
 		struct hfi_uncompressed_plane_actual_constraints_info *info = prop_data;
 
-		info->buffer_type = HFI_BUFFER_OUTPUT2;
-		info->num_planes = 2;
-		info->plane_format[0].stride_multiples = 128;
-		info->plane_format[0].max_stride = 8192;
-		info->plane_format[0].min_plane_buffer_height_multiple = 32;
-		info->plane_format[0].buffer_alignment = 256;
-		if (info->num_planes > 1) {
-			info->plane_format[1].stride_multiples = 128;
-			info->plane_format[1].max_stride = 8192;
-			info->plane_format[1].min_plane_buffer_height_multiple = 16;
-			info->plane_format[1].buffer_alignment = 256;
-		}
-
+		*info = *in;
 		packet->shdr.hdr.size += sizeof(*info);
 		break;
 	}
@@ -1278,17 +1267,32 @@ static int iris_hfi_gen1_set_multistream(struct iris_inst *inst, u32 plane)
 	int ret;
 
 	if (iris_split_mode_enabled(inst)) {
-		multi.buffer_type = HFI_BUFFER_OUTPUT;
-		multi.enable = 0;
+		if (inst->core->iris_platform_data->legacy_vpu5) {
+			/* Keep one output enabled throughout the split-mode transition. */
+			multi.buffer_type = HFI_BUFFER_OUTPUT2;
+			multi.enable = 1;
 
-		ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
-		if (ret)
-			return ret;
+			ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
+			if (ret)
+				return ret;
 
-		multi.buffer_type = HFI_BUFFER_OUTPUT2;
-		multi.enable = 1;
+			multi.buffer_type = HFI_BUFFER_OUTPUT;
+			multi.enable = 0;
 
-		ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
+			ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
+		} else {
+			multi.buffer_type = HFI_BUFFER_OUTPUT;
+			multi.enable = 0;
+
+			ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
+			if (ret)
+				return ret;
+
+			multi.buffer_type = HFI_BUFFER_OUTPUT2;
+			multi.enable = 1;
+
+			ret = hfi_gen1_set_property(inst, ptype, &multi, sizeof(multi));
+		}
 	} else {
 		multi.buffer_type = HFI_BUFFER_OUTPUT;
 		multi.enable = 1;
@@ -1312,7 +1316,8 @@ static int iris_hfi_gen1_set_bufsize(struct iris_inst *inst, u32 plane)
 	struct hfi_buffer_size_actual bufsz;
 	int ret;
 
-	if (inst->core->iris_firmware_data->query_buffer_requirements) {
+	if (inst->core->iris_firmware_data->query_buffer_requirements &&
+	    !inst->core->iris_platform_data->legacy_vpu5) {
 		ret = inst->hfi_session_ops->session_get_property(inst,
 								  HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS);
 		if (ret)
@@ -1346,6 +1351,89 @@ static int iris_hfi_gen1_set_bufsize(struct iris_inst *inst, u32 plane)
 	}
 
 	return ret;
+}
+
+static int iris_hfi_gen1_get_buffer_requirements(struct iris_inst *inst)
+{
+	return inst->hfi_session_ops->session_get_property(inst,
+					HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS);
+}
+
+static int iris_hfi_gen1_set_first_capture_config(struct iris_inst *inst)
+{
+	struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	const u32 count_ptype = HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL;
+	const u32 size_ptype = HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL;
+	const u32 frame_ptype = HFI_PROPERTY_PARAM_FRAME_SIZE;
+	struct hfi_buffer_count_actual count;
+	struct hfi_buffer_size_actual size;
+	struct hfi_framesize frame;
+	u32 dpb_count, output2_count;
+	int ret;
+
+	if (inst->capture_format_changed) {
+		ret = iris_hfi_gen1_set_raw_format(inst,
+					   V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+		if (ret)
+			return ret;
+		ret = iris_hfi_gen1_set_format_constraints(inst,
+					   V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+		if (ret)
+			return ret;
+		inst->capture_format_changed = false;
+	}
+
+	dpb_count = iris_vpu_buf_count(inst, BUF_DPB);
+	output2_count = vb2_get_num_buffers(dst_q);
+	if (!dpb_count || !output2_count)
+		return -EINVAL;
+
+	/* Refresh sequence-dependent sizes and counts before applying them. */
+	ret = iris_hfi_gen1_get_buffer_requirements(inst);
+	if (ret)
+		return ret;
+
+	frame.buffer_type = HFI_BUFFER_OUTPUT2;
+	frame.width = inst->fmt_src->fmt.pix_mp.width;
+	frame.height = inst->fmt_src->fmt.pix_mp.height;
+	ret = hfi_gen1_set_property(inst, frame_ptype, &frame, sizeof(frame));
+	if (ret)
+		return ret;
+
+	count.type = HFI_BUFFER_OUTPUT2;
+	count.count_actual = output2_count;
+	count.count_min_host = output2_count;
+	ret = hfi_gen1_set_property(inst, count_ptype, &count, sizeof(count));
+	if (ret)
+		return ret;
+
+	size.type = HFI_BUFFER_OUTPUT2;
+	size.size = inst->buffers[BUF_OUTPUT].size;
+	ret = hfi_gen1_set_property(inst, size_ptype, &size, sizeof(size));
+	if (ret)
+		return ret;
+
+	/*
+	 * A sequence change clears both decoder output sizes in VIDEO.IR.1.2.
+	 * Restore the firmware-owned DPB size as well as OUTPUT2.
+	 */
+	size.type = HFI_BUFFER_OUTPUT;
+	size.size = inst->fw_buffer_sizes[BUF_DPB] ?:
+		inst->core->iris_firmware_desc->get_vpu_buffer_size(inst, BUF_DPB);
+	ret = hfi_gen1_set_property(inst, size_ptype, &size, sizeof(size));
+	if (ret)
+		return ret;
+
+	/*
+	 * In split mode HFI_BUFFER_OUTPUT is the firmware-owned compressed
+	 * DPB while OUTPUT2 is the client-visible linear capture stream.
+	 * Replace the initial placeholder with the exact DPB count that
+	 * iris_create_internal_buffers() is about to allocate and queue.
+	 */
+	count.type = HFI_BUFFER_OUTPUT;
+	count.count_actual = dpb_count;
+	count.count_min_host = dpb_count;
+	return hfi_gen1_set_property(inst, count_ptype, &count, sizeof(count));
 }
 
 static int iris_hfi_gen1_set_frame_rate(struct iris_inst *inst, u32 plane)
@@ -1441,6 +1529,21 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 			iris_hfi_gen1_set_bufsize},
 	};
 
+	/*
+	 * The initial input configuration already describes both decoder
+	 * output streams. On legacy VPU5, replaying the complete input/count/
+	 * multistream property list after sequence discovery can invalidate
+	 * the firmware output setup, so update only the client-visible OUTPUT2
+	 * geometry/count/size and the firmware-owned DPB size/count.
+	 */
+	if (core->iris_platform_data->legacy_vpu5 &&
+	    inst->domain == DECODER &&
+	    V4L2_TYPE_IS_CAPTURE(plane) &&
+	    (inst->codec == V4L2_PIX_FMT_H264 ||
+	     inst->codec == V4L2_PIX_FMT_HEVC ||
+	     inst->codec == V4L2_PIX_FMT_VP9))
+		return iris_hfi_gen1_set_first_capture_config(inst);
+
 	if (inst->domain == DECODER) {
 		config_params = core->iris_firmware_data->dec_input_config_params_default;
 		config_params_size = core->iris_firmware_data->dec_input_config_params_default_size;
@@ -1468,6 +1571,10 @@ static int iris_hfi_gen1_session_set_config_params(struct iris_inst *inst, u32 p
 			}
 		}
 	}
+
+	if (V4L2_TYPE_IS_OUTPUT(plane) &&
+	    core->iris_platform_data->legacy_vpu5)
+		return iris_hfi_gen1_get_buffer_requirements(inst);
 
 	return 0;
 }

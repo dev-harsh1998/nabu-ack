@@ -41,6 +41,8 @@ struct iris_hfi_session_ops;
  * @flush_responses_pending: counter to track number of pending flush responses
  * @fw_caps: array of supported instance firmware capabilities
  * @buffers: array of different iris buffers
+ * @fw_buffer_sizes: exact buffer sizes reported by legacy VPU5 firmware
+ * @capture_format_changed: CAPTURE pixel format changed on source change
  * @fw_min_count: minimnum count of buffers needed by fw
  * @state: instance state
  * @fw_boot: firmware boot the session was opened on
@@ -102,6 +104,8 @@ struct iris_inst {
 	u32				flush_responses_pending;
 	struct platform_inst_fw_cap	fw_caps[INST_FW_CAP_MAX];
 	struct iris_buffers		buffers[BUF_TYPE_MAX];
+	u32				fw_buffer_sizes[BUF_TYPE_MAX];
+	bool				capture_format_changed;
 	u32				fw_min_count;
 	enum iris_inst_state		state;
 	u32				fw_boot;

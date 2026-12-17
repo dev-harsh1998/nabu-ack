@@ -3,6 +3,7 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/sizes.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
 
@@ -399,6 +400,11 @@ static u32 iris_yuv_buffer_size_qc10c(struct iris_inst *inst)
 	uv_plane = ALIGN(uv_stride * ALIGN((f->fmt.pix_mp.height + 1) >> 1, UV_SCANLINE_ALIGN),
 			 PIXELS_4K);
 
+	if (inst->core->iris_platform_data->legacy_vpu5)
+		return ALIGN(y_meta_plane + y_plane + uv_meta_plane + uv_plane +
+			     max_t(u32, SZ_16K + SZ_8K, y_stride * 48),
+			     PIXELS_4K);
+
 	return ALIGN(y_meta_plane + y_plane + uv_meta_plane + uv_plane, PIXELS_4K);
 }
 
@@ -559,7 +565,16 @@ static int iris_create_internal_buffer(struct iris_inst *inst,
 
 	INIT_LIST_HEAD(&buffer->list);
 	buffer->type = buffer_type;
-	buffer->index = index;
+	/*
+	 * Split-mode DPBs and client capture buffers share the HFI output-tag
+	 * namespace on legacy VPU5. Keep their tags disjoint so firmware does
+	 * not confuse the two streams.
+	 */
+	if (buffer_type == BUF_DPB &&
+	    inst->core->iris_platform_data->legacy_vpu5)
+		buffer->index = VIDEO_MAX_FRAME + index;
+	else
+		buffer->index = index;
 	buffer->buffer_size = buffers->size;
 	buffer->dma_attrs = DMA_ATTR_WRITE_COMBINE | DMA_ATTR_NO_KERNEL_MAPPING;
 

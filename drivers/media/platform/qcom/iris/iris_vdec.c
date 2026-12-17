@@ -17,6 +17,14 @@
 
 #define DEFAULT_CODEC_ALIGNMENT 16
 
+static u32 iris_vdec_raw_stride(u32 width, u32 pixelformat)
+{
+	if (pixelformat == V4L2_PIX_FMT_P010)
+		return ALIGN(width * 2, 256);
+
+	return ALIGN(width, 128);
+}
+
 int iris_vdec_inst_init(struct iris_inst *inst)
 {
 	struct iris_core *core = inst->core;
@@ -89,7 +97,8 @@ static bool check_format(struct iris_inst *inst, u32 pixfmt, u32 type)
 		size = inst->core->iris_firmware_data->dec_fmts_size;
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
-		if (ubwc->ubwc_enc_version) {
+		if (!inst->core->iris_platform_data->legacy_vpu5 &&
+		    ubwc->ubwc_enc_version) {
 			fmt = iris_vdec_formats_cap;
 			size = ARRAY_SIZE(iris_vdec_formats_cap);
 		} else {
@@ -124,7 +133,8 @@ static u32 find_format_by_index(struct iris_inst *inst, u32 index, u32 type)
 		size = inst->core->iris_firmware_data->dec_fmts_size;
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
-		if (ubwc->ubwc_enc_version) {
+		if (!inst->core->iris_platform_data->legacy_vpu5 &&
+		    ubwc->ubwc_enc_version) {
 			fmt = iris_vdec_formats_cap;
 			size = ARRAY_SIZE(iris_vdec_formats_cap);
 		} else {
@@ -272,6 +282,13 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		/* Update capture format based on new ip w/h */
 		output_fmt->fmt.pix_mp.width = ALIGN(f->fmt.pix_mp.width, 128);
 		output_fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, 32);
+		if (inst->core->iris_platform_data->legacy_vpu5) {
+			output_fmt->fmt.pix_mp.plane_fmt[0].bytesperline =
+				iris_vdec_raw_stride(f->fmt.pix_mp.width,
+						     output_fmt->fmt.pix_mp.pixelformat);
+			output_fmt->fmt.pix_mp.plane_fmt[0].sizeimage =
+				iris_get_buffer_size(inst, BUF_OUTPUT);
+		}
 		inst->buffers[BUF_OUTPUT].min_count = iris_vpu_buf_count(inst, BUF_OUTPUT);
 		inst->buffers[BUF_OUTPUT].size = iris_get_buffer_size(inst, BUF_OUTPUT);
 
@@ -738,6 +755,13 @@ int iris_vdec_start_cmd(struct iris_inst *inst)
 	int ret;
 
 	dst_vq = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+
+	if (inst->core->iris_platform_data->legacy_vpu5 &&
+	    inst->capture_format_changed) {
+		dev_err(inst->core->dev,
+			"CAPTURE format changed; reallocate before START\n");
+		return -EINVAL;
+	}
 
 	if (inst->capture_setup_pending &&
 	    inst->sub_state & IRIS_INST_SUB_FIRST_IPSC)
