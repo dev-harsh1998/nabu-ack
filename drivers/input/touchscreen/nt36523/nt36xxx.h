@@ -78,7 +78,9 @@ struct nvt_ts_data {
 	struct spi_device *client;
 	struct input_dev *input_dev;
 	struct input_dev *pen_input_dev;
+	struct mutex lock;
 	struct mutex xbuf_lock;
+	struct kobject *tp_kobj;
 	struct pinctrl *ts_pinctrl;
 	struct pinctrl_state *pinctrl_state_active;
 	struct pinctrl_state *pinctrl_state_suspend;
@@ -95,6 +97,7 @@ struct nvt_ts_data {
 	int db_wakeup;
 	int gesture_command_delayed;
 	bool irq_enabled;
+	bool pm_irq_disabled;
 	bool pen_support;
 	bool pen_input_dev_enable;
 	bool wgp_stylus;

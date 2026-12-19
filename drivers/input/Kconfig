@@ -25,6 +25,13 @@ config INPUT
 
 if INPUT
 
+config TOUCHPANEL_SYSFS
+	bool "Shared /sys/touchpanel sysfs directory"
+	default y if TOUCHSCREEN_NT36523_SPI != n || XIAOMI_KEYBOARD != n
+	help
+	  Creates a shared /sys/touchpanel kobject for pen and accessory
+	  control attributes across independent kernel modules.
+
 config INPUT_LEDS
 	tristate "Export input device LEDs in sysfs"
 	depends on LEDS_CLASS
