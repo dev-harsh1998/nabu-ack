@@ -66,9 +66,9 @@ void xiaomi_keyboard_connection_change(bool _connected)
 {
 	struct xiaomi_priv *instance;
 
+	mutex_lock(&instances_lock);
 	connected = _connected;
 
-	mutex_lock(&instances_lock);
 	list_for_each_entry(instance, &instances, list) {
 		xiaomi_safe_toggle(instance->hdev, connected);
 	}
@@ -117,9 +117,8 @@ static int xiaomi_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	// Add the instance to the list
 	mutex_lock(&instances_lock);
 	list_add(&priv->list, &instances);
-	mutex_unlock(&instances_lock);
-
 	xiaomi_safe_toggle(hdev, connected);
+	mutex_unlock(&instances_lock);
 
 	return 0;
 
@@ -133,13 +132,11 @@ static void xiaomi_remove(struct hid_device *hdev)
 {
 	struct xiaomi_priv *priv = hid_get_drvdata(hdev);
 
-	// Remove the instance from the list
+	// Remove the instance from the list and stop the HID device
 	mutex_lock(&instances_lock);
 	list_del(&priv->list);
-	mutex_unlock(&instances_lock);
-
-	// Stop the HID device
 	xiaomi_safe_toggle(hdev, false);
+	mutex_unlock(&instances_lock);
 
 	kfree(priv);
 }

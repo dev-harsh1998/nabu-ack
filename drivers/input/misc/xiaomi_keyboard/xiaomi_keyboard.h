@@ -3,6 +3,8 @@
 
 #include <linux/regulator/consumer.h>
 #include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/kobject.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/uaccess.h>
@@ -15,20 +17,18 @@
 	pr_err("[%s] %s %d: " fmt, XIAOMI_KB_TAG, __func__, __LINE__, ##args)
 
 struct xiaomi_keyboard_platdata {
-	u32 rst_gpio;
-	u32 rst_flags;
-	u32 in_irq_gpio;
-	u32 in_irq_flags;
-	u32 vdd_gpio;
+	struct gpio_desc *rst_gpio;
+	struct gpio_desc *in_irq_gpio;
+	struct gpio_desc *vdd_gpio;
 };
 
 struct xiaomi_keyboard_data {
 	struct pinctrl *pinctrl;
+	struct kobject *tp_kobj;
 	struct platform_device *pdev;
 	struct pinctrl_state *pins_active;
 	struct pinctrl_state *pins_suspend;
 	struct notifier_block lid_notif;
-	struct notifier_block drm_notif;
 	/* Single work applying the state below, serialized by lock */
 	struct work_struct state_work;
 	struct mutex lock;
@@ -36,12 +36,11 @@ struct xiaomi_keyboard_data {
 
 	int irq;
 	bool irq_wake_enabled;
+	bool dev_pm_suspended;
 	bool lid_is_closed;
 	/* Keyboard hardware currently powered on */
 	bool powered_on;
-	bool is_in_suspend;
 	/* Enable switch set from userspace via sysfs */
 	bool user_enabled;
-	bool screen_is_on;
 };
 #endif
