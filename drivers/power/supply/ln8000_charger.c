@@ -1483,7 +1483,7 @@ static int ln8000_irq_init(struct ln8000_info *info)
     ret = ln8000_read_int_value(info, &int_reg);
     if (IS_ERR_VALUE((unsigned long)ret)) {
         ln_err("fail to read INT reg (ret=%d)\n", ret);
-        return IRQ_NONE;
+        return ret;
     }
     ln_info("int1_msk=0x%x\n", mask);
 
@@ -1661,7 +1661,6 @@ static int ln8000_probe(struct i2c_client *client)
     info->pdata = devm_kzalloc(&client->dev, sizeof(struct ln8000_platform_data), GFP_KERNEL);
     if (info->pdata == NULL) {
        ln_err("fail to alloc devm for ln8000_platform_data\n");
-       kfree(info);
        return -ENOMEM;
     }
     info->dev = &client->dev;
@@ -1669,14 +1668,14 @@ static int ln8000_probe(struct i2c_client *client)
     ret = ln8000_parse_dt(info);
     if (IS_ERR_VALUE((unsigned long)ret)) {
         ln_err("fail to parsed dt\n");
-        goto err_devmem;
+        goto err_gpio;
     }
 
     info->regmap = devm_regmap_init_i2c(client, &ln8000_regmap_config);
     if (IS_ERR(info->regmap)) {
        ln_err("fail to initialize regmap\n");
        ret = PTR_ERR(info->regmap);
-       goto err_devmem;
+       goto err_gpio;
     }
 
     mutex_init(&info->data_lock);
@@ -1693,7 +1692,7 @@ static int ln8000_probe(struct i2c_client *client)
 
     ret = ln8000_irq_init(info);
     if (ret < 0) {
-      goto err_psy;
+      goto err_cleanup;
     }
 
     if (client->irq) {
@@ -1704,7 +1703,7 @@ static int ln8000_probe(struct i2c_client *client)
 		if (ret < 0) {
 			ln_err("request irq for irq=%d failed, ret =%d\n",
 							client->irq, ret);
-            goto err_wakeup;
+            goto err_cleanup;
 		}
 		enable_irq_wake(client->irq);
         INIT_DELAYED_WORK(&info->vac_ov_work, vac_ov_control_work);
@@ -1735,7 +1734,7 @@ static int ln8000_probe(struct i2c_client *client)
 		if (ret) {
 			dev_err(info->dev,
 				"Failed to register notifier: %d\n", ret);
-			return ret;
+			goto err_typec;
 		}
 
         if (info->volt_qual) {
@@ -1748,24 +1747,17 @@ static int ln8000_probe(struct i2c_client *client)
 
     return 0;
 
-err_wakeup:
-    if (client->irq) {
-       free_irq(client->irq, info);
-       if (info->pdata->irq_gpio) {
-           gpiod_put(info->pdata->irq_gpio);
-       }
-    }
-err_psy:
-    power_supply_unregister(info->psy_chg);
-
+err_typec:
+    if (info->typec_psy)
+        power_supply_put(info->typec_psy);
 err_cleanup:
     i2c_set_clientdata(client, NULL);
     mutex_destroy(&info->data_lock);
     mutex_destroy(&info->i2c_lock);
     mutex_destroy(&info->irq_lock);
-err_devmem:
-    kfree(info->pdata);
-    kfree(info);
+err_gpio:
+    if (info->pdata->irq_gpio)
+        gpiod_put(info->pdata->irq_gpio);
 
     return ret;
 }
