@@ -7,6 +7,7 @@
 #include <linux/kernel.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
@@ -204,6 +205,9 @@ struct qcom_fg_chip {
 	struct power_supply *chg_psy;
 	int status;
 	int last_status;	/* to detect the charge-full transition */
+	bool full_ignored_logged;
+	struct mutex status_lock;
+	struct mutex sram_lock;
 	struct delayed_work status_changed_work;
 
 	/*
@@ -226,6 +230,7 @@ struct qcom_fg_chip {
 	int sram_requests;
 };
 
+static const struct qcom_fg_ops ops_fg_gen4;
 static int qcom_fg_get_capacity_hw(struct qcom_fg_chip *chip, int *val);
 static s32 qcom_fg_design_uah(struct qcom_fg_chip *chip);
 
@@ -829,7 +834,7 @@ static int qcom_fg_get_capacity(struct qcom_fg_chip *chip, int *val)
 	 * value is a smoothing aid - reporting it directly made the charge
 	 * advance about 2.3x faster than the charge actually moving.
 	 */
-	{
+	if (chip->ops == &ops_fg_gen4) {
 		u8 raw[4] = {};
 		u32 bsoc;
 
@@ -1245,16 +1250,16 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		union power_supply_propval *val)
 {
 	struct qcom_fg_chip *chip = power_supply_get_drvdata(psy);
-	int temp, ret = 0;
+	int status, soc, temp, ret = 0;
 
 	dev_dbg(chip->dev, "Getting property: %d", psp);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		/* Get status from charger if available */
-		if (chip->chg_psy &&
-			chip->status != POWER_SUPPLY_STATUS_UNKNOWN) {
-			val->intval = chip->status;
+		status = READ_ONCE(chip->status);
+		if (chip->chg_psy && status != POWER_SUPPLY_STATUS_UNKNOWN) {
+			val->intval = status;
 			break;
 		} else {
 			/*
@@ -1291,16 +1296,24 @@ static int qcom_fg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CAPACITY:
 		/*
 		 * The SMB5 reports the end of the CC/CV top-off through the
-		 * charger status. Surface that as 100% so the battery does not
-		 * appear stuck at the gauge's 99% ceiling while it is full.
+		 * charger status. Surface that as 100% only when the gauge is
+		 * genuinely at its 99% ceiling, so a premature FULL never
+		 * flashes 100% and the charger's <= 98% clear check can still
+		 * observe a real drop.
 		 */
+		soc = READ_ONCE(chip->soc_pct);
+		if (soc < 0) {
+			ret = qcom_fg_get_capacity_hw(chip, &soc);
+			if (ret)
+				break;
+		}
+
 		if (chip->chg_psy &&
-		    chip->status == POWER_SUPPLY_STATUS_FULL)
+		    READ_ONCE(chip->status) == POWER_SUPPLY_STATUS_FULL &&
+		    soc >= 99)
 			val->intval = 100;
-		else if (chip->soc_pct >= 0)
-			val->intval = chip->soc_pct;
 		else
-			ret = qcom_fg_get_capacity_hw(chip, &val->intval);
+			val->intval = soc;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = chip->ops->get_current(chip, &val->intval);
@@ -1317,12 +1330,18 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		ret = chip->ops->get_voltage(chip, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
+		if (!chip->batt_info)
+			return -EAGAIN;
 		val->intval = chip->batt_info->voltage_min_design_uv;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
+		if (!chip->batt_info)
+			return -EAGAIN;
 		val->intval = chip->batt_info->voltage_max_design_uv;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		if (!chip->batt_info)
+			return -EAGAIN;
 		val->intval = chip->batt_info->charge_full_design_uah;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
@@ -1520,17 +1539,15 @@ static void qcom_fg_status_changed_worker(struct work_struct *work)
  * which distorts the top of the voltage-to-SOC curve - the region where our
  * reported charge was measured running fastest.
  */
-static void qcom_fg_mark_full(struct qcom_fg_chip *chip)
+static void qcom_fg_mark_full(struct qcom_fg_chip *chip, int cap)
 {
 	u8 full[2] = { 0xff, 0xff }, bsoc[2];
-	unsigned int cap = 0;
 	int b, ret;
 
-	if (chip->ops->get_capacity &&
-	    chip->ops->get_capacity(chip, (int *)&cap))
+	if (chip->ops != &ops_fg_gen4 || cap < 0 || cap > 100)
 		return;
 
-	b = DIV_ROUND_CLOSEST(cap * 100, 1);	/* to 0.01% */
+	b = cap * 100;	/* to 0.01% */
 	bsoc[0] = b & 0xff;
 	bsoc[1] = (b >> 8) & 0xff;
 
@@ -1541,8 +1558,61 @@ static void qcom_fg_mark_full(struct qcom_fg_chip *chip)
 	if (ret)
 		return;
 
-	dev_info(chip->dev, "charge full: FULL_SOC marked at %u%% (bsoc=%d)\n",
+	dev_info(chip->dev, "charge full: FULL_SOC marked at %d%% (bsoc=%d)\n",
 		 cap, b);
+}
+
+static int qcom_fg_update_status(struct qcom_fg_chip *chip, int raw_status)
+{
+	int status = raw_status;
+
+	mutex_lock(&chip->status_lock);
+
+	if (raw_status == POWER_SUPPLY_STATUS_FULL) {
+		int hw_soc = -1;
+
+		/*
+		 * nabu: only accept FULL and move the full point when the
+		 * battery really is nearly full. A weak input, JEITA-warm
+		 * reduced float voltage, or charger glitch can report FULL at
+		 * an arbitrary SOC; reject it before exposing FULL/100% or
+		 * scaling FULL_SOC in SRAM.
+		 */
+		if (!qcom_fg_get_capacity_hw(chip, &hw_soc) && hw_soc >= 95) {
+			chip->full_ignored_logged = false;
+			if (chip->last_status != POWER_SUPPLY_STATUS_FULL)
+				qcom_fg_mark_full(chip, hw_soc);
+		} else {
+			int cur_ua = 0;
+
+			if (!chip->full_ignored_logged) {
+				dev_info(chip->dev,
+					 "ignoring premature charge full at %d%% (not near full)\n",
+					 hw_soc);
+				chip->full_ignored_logged = true;
+			}
+
+			/*
+			 * Raw FG current is negative while charging. Keep
+			 * reporting CHARGING if current is flowing in, else
+			 * NOT_CHARGING so we neither claim FULL nor flap to
+			 * DISCHARGING while USB is online.
+			 */
+			if (!chip->ops->get_current(chip, &cur_ua) &&
+			    cur_ua < 0)
+				status = POWER_SUPPLY_STATUS_CHARGING;
+			else
+				status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		}
+	} else {
+		chip->full_ignored_logged = false;
+	}
+
+	WRITE_ONCE(chip->status, status);
+	chip->last_status = status;
+	mutex_unlock(&chip->status_lock);
+
+	return status;
 }
 
 static int qcom_fg_notifier_call(struct notifier_block *nb,
@@ -1551,42 +1621,18 @@ static int qcom_fg_notifier_call(struct notifier_block *nb,
 	struct qcom_fg_chip *chip = container_of(nb, struct qcom_fg_chip, nb);
 	struct power_supply *psy = v;
 	union power_supply_propval propval;
-	int ret;
+	int status, ret;
 
 	if (psy == chip->chg_psy) {
 		ret = power_supply_get_property(psy,
 				POWER_SUPPLY_PROP_STATUS, &propval);
-		if (ret)
-			chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
-		else
-			chip->status = propval.intval;
-
-		if (chip->status == POWER_SUPPLY_STATUS_FULL &&
-		    chip->last_status != POWER_SUPPLY_STATUS_FULL) {
-			int hw_soc = -1;
-
-			/*
-			 * nabu: only move the full point when the battery really
-			 * is nearly full.  A weak input (a PC's 500 mA port, a
-			 * charger glitch) can report FULL at an arbitrary SOC,
-			 * and the whole curve is then scaled to that point:
-			 * measured once at 57 %, after which the battery dropped
-			 * 1.7x faster than reality and the reported charge was
-			 * still 74 % when the gauge itself was at 49 %.
-			 */
-			if (!qcom_fg_get_capacity_hw(chip, &hw_soc) &&
-			    hw_soc >= 95)
-				qcom_fg_mark_full(chip);
-			else
-				dev_info(chip->dev,
-					 "charge full ignored at %d%% (not near full)\n",
-					 hw_soc);
-		}
-		chip->last_status = chip->status;
+		status = qcom_fg_update_status(chip,
+				ret ? POWER_SUPPLY_STATUS_UNKNOWN :
+				      propval.intval);
 
 		power_supply_changed(chip->batt_psy);
 
-		if (chip->status == POWER_SUPPLY_STATUS_UNKNOWN) {
+		if (status == POWER_SUPPLY_STATUS_UNKNOWN) {
 			/*
 			 * REVISIT: Find better solution or remove current-based
 			 * status checking once checking is properly implemented
@@ -1678,9 +1724,13 @@ static int qcom_fg_gen4_sram_rw(struct qcom_fg_chip *chip, bool write,
 	bool burst = (offset + len) > GEN4_BYTES_PER_WORD;
 	int ret, i;
 
+	mutex_lock(&chip->sram_lock);
+
 	ret = qcom_fg_gen4_mem_access(chip, true);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&chip->sram_lock);
 		return ret;
+	}
 
 	ret = qcom_fg_sram_config_access(chip, write, burst);
 	if (ret) {
@@ -1754,6 +1804,7 @@ static int qcom_fg_gen4_sram_rw(struct qcom_fg_chip *chip, bool write,
 
 release:
 	qcom_fg_gen4_mem_access(chip, false);
+	mutex_unlock(&chip->sram_lock);
 	return ret;
 }
 
@@ -2087,7 +2138,7 @@ static void qcom_fg_soc_update(struct qcom_fg_chip *chip)
 	s64 now = ktime_get_boottime_ns();
 	s64 dt_ns = now - chip->soc_last_ns;
 	s32 design = qcom_fg_design_uah(chip);
-	int cur_ua = 0, hw_pct = 0;
+	int cur_ua = 0, hw_pct = 0, pct;
 	s32 target, step;
 
 	chip->soc_last_ns = now;
@@ -2100,7 +2151,8 @@ static void qcom_fg_soc_update(struct qcom_fg_chip *chip)
 	}
 
 	if (qcom_fg_get_capacity_hw(chip, &hw_pct)) {
-		hw_pct = chip->soc_pct >= 0 ? chip->soc_pct : 50;
+		pct = READ_ONCE(chip->soc_pct);
+		hw_pct = pct >= 0 ? pct : 50;
 	}
 
 	target = (s32)((s64)design * clamp(hw_pct, 0, 100) / 100);
@@ -2108,9 +2160,8 @@ static void qcom_fg_soc_update(struct qcom_fg_chip *chip)
 	chip->charge_now_uah += (target - chip->charge_now_uah) / step;
 	chip->charge_now_uah = clamp(chip->charge_now_uah, 0, design);
 
-	chip->soc_pct = DIV_ROUND_CLOSEST((s64)chip->charge_now_uah * 100,
-					  design);
-	chip->soc_pct = clamp(chip->soc_pct, 0, 100);
+	pct = DIV_ROUND_CLOSEST((s64)chip->charge_now_uah * 100, design);
+	WRITE_ONCE(chip->soc_pct, clamp(pct, 0, 100));
 }
 
 static void qcom_fg_soc_work(struct work_struct *work)
@@ -2131,9 +2182,10 @@ static void qcom_fg_soc_init(struct qcom_fg_chip *chip)
 	if (qcom_fg_get_capacity_hw(chip, &pct))
 		pct = 50;
 
-	chip->soc_pct = clamp(pct, 0, 100);
-	chip->charge_now_uah = (s32)((s64)design * chip->soc_pct / 100);
+	pct = clamp(pct, 0, 100);
+	chip->charge_now_uah = (s32)((s64)design * pct / 100);
 	chip->soc_last_ns = ktime_get_boottime_ns();
+	WRITE_ONCE(chip->soc_pct, pct);
 
 	INIT_DELAYED_WORK(&chip->soc_work, qcom_fg_soc_work);
 	schedule_delayed_work(&chip->soc_work,
@@ -2212,6 +2264,9 @@ static int qcom_fg_probe(struct platform_device *pdev)
 
 	chip->dev = &pdev->dev;
 	chip->ops = of_device_get_match_data(&pdev->dev);
+	chip->soc_pct = -1;
+	mutex_init(&chip->status_lock);
+	mutex_init(&chip->sram_lock);
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap) {
@@ -2274,20 +2329,6 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, chip);
-	if (device_create_file(chip->dev, &dev_attr_sram_dump))
-		dev_warn(chip->dev, "no sram_dump attribute\n");
-	if (device_create_file(chip->dev, &dev_attr_soc_params))
-		dev_warn(chip->dev, "no soc_params attribute\n");
-	if (device_create_file(chip->dev, &dev_attr_profile_dump))
-		dev_warn(chip->dev, "no profile_dump attribute\n");
-	if (device_create_file(chip->dev, &dev_attr_full_soc_mark))
-		dev_warn(chip->dev, "no full_soc_mark attribute\n");
-	if (device_create_file(chip->dev, &dev_attr_full_soc_restore))
-		dev_warn(chip->dev, "no full_soc_restore attribute\n");
-	if (device_create_file(chip->dev, &dev_attr_soc_restart))
-		dev_warn(chip->dev, "no soc_restart attribute\n");
-	if (device_create_file(chip->dev, &dev_attr_hw_soc))
-		dev_warn(chip->dev, "no hw_soc attribute\n");
 
 	ret = power_supply_get_battery_info(chip->batt_psy, &chip->batt_info);
 	if (ret) {
@@ -2395,6 +2436,19 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		return -EPROBE_DEFER;
 	}
 
+	/*
+	 * PM8150B ships no usable battery model on nabu, so push the vendor
+	 * profile and SOC parameters into the gauge before registering the
+	 * charger notifier or seeding status/SOC.
+	 */
+	if (chip->ops == &ops_fg_gen4) {
+		ret = qcom_fg_gen4_configure(chip);
+		if (ret)
+			dev_warn(chip->dev,
+				 "PM8150B fuel gauge profile setup failed: %d\n",
+				 ret);
+	}
+
 	if (chip->chg_psy) {
 		union power_supply_propval propval;
 
@@ -2406,6 +2460,7 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		if (ret) {
 			dev_err(chip->dev,
 				"Failed to register notifier: %d\n", ret);
+			power_supply_put(chip->chg_psy);
 			return ret;
 		}
 
@@ -2419,21 +2474,23 @@ static int qcom_fg_probe(struct platform_device *pdev)
 						POWER_SUPPLY_PROP_STATUS,
 						&propval);
 		if (!ret)
-			chip->status = propval.intval;
+			qcom_fg_update_status(chip, propval.intval);
 	}
 
-	/*
-	 * PM8150B ships no usable battery model on nabu, so push the vendor
-	 * profile and SOC parameters into the gauge before userspace starts.
-	 * A failure is not fatal: charging and the raw gauge still work.
-	 */
-	if (chip->ops == &ops_fg_gen4) {
-		ret = qcom_fg_gen4_configure(chip);
-		if (ret)
-			dev_warn(chip->dev,
-				 "PM8150B fuel gauge profile setup failed: %d\n",
-				 ret);
-	}
+	if (device_create_file(chip->dev, &dev_attr_sram_dump))
+		dev_warn(chip->dev, "no sram_dump attribute\n");
+	if (device_create_file(chip->dev, &dev_attr_soc_params))
+		dev_warn(chip->dev, "no soc_params attribute\n");
+	if (device_create_file(chip->dev, &dev_attr_profile_dump))
+		dev_warn(chip->dev, "no profile_dump attribute\n");
+	if (device_create_file(chip->dev, &dev_attr_full_soc_mark))
+		dev_warn(chip->dev, "no full_soc_mark attribute\n");
+	if (device_create_file(chip->dev, &dev_attr_full_soc_restore))
+		dev_warn(chip->dev, "no full_soc_restore attribute\n");
+	if (device_create_file(chip->dev, &dev_attr_soc_restart))
+		dev_warn(chip->dev, "no soc_restart attribute\n");
+	if (device_create_file(chip->dev, &dev_attr_hw_soc))
+		dev_warn(chip->dev, "no hw_soc attribute\n");
 
 	qcom_fg_soc_init(chip);
 
@@ -2444,12 +2501,28 @@ static void qcom_fg_remove(struct platform_device *pdev)
 {
 	struct qcom_fg_chip *chip = platform_get_drvdata(pdev);
 
+	if (chip->chg_psy) {
+		power_supply_unreg_notifier(&chip->nb);
+		cancel_delayed_work_sync(&chip->status_changed_work);
+		power_supply_put(chip->chg_psy);
+	}
+
 	cancel_delayed_work_sync(&chip->soc_work);
+
+	device_remove_file(chip->dev, &dev_attr_hw_soc);
+	device_remove_file(chip->dev, &dev_attr_soc_restart);
+	device_remove_file(chip->dev, &dev_attr_full_soc_restore);
+	device_remove_file(chip->dev, &dev_attr_full_soc_mark);
+	device_remove_file(chip->dev, &dev_attr_profile_dump);
+	device_remove_file(chip->dev, &dev_attr_soc_params);
+	device_remove_file(chip->dev, &dev_attr_sram_dump);
 
 	power_supply_put_battery_info(chip->batt_psy, chip->batt_info);
 
-	if(chip->sram_wq)
+	if (chip->sram_wq) {
+		cancel_delayed_work_sync(&chip->sram_release_access_work);
 		destroy_workqueue(chip->sram_wq);
+	}
 
 	return;
 }
