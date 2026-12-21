@@ -573,7 +573,7 @@ struct smb2_chip {
 	bool cp_gate_logged;	/* told the user the pump is waiting */
 	int cp_retries;		/* pump/battery supply not up yet */
 	int cp_taper;
-	unsigned int cp_ibat_ua;
+	int cp_ibat_ua;
 	/* consecutive polls that wanted host, to filter dual-role transients */
 	int typec_host_votes;
 	unsigned int typec_polls;
@@ -603,8 +603,10 @@ struct smb2_chip {
 	unsigned int bat_ov_bit;
 	int apsd_retries;
 	int online_retries;
+	unsigned int icl_ua;
 	bool charge_full;
 	unsigned int fake_chg_retries;
+	int jeita_health;
 	/* last values written to the hardware, to avoid pointless rewrites */
 	unsigned int last_fcc_ua;
 	unsigned int last_fv_uv;
@@ -1278,7 +1280,8 @@ static int smb2_get_prop_status(struct smb2_chip *chip, int *val)
 	 * and keeps the reported status (and UPower) at "full" instead of
 	 * endlessly "charging".
 	 */
-	if (chip->is_smb5 && chip->charge_full) {
+	if (chip->is_smb5 && READ_ONCE(chip->charge_full) &&
+	    !READ_ONCE(chip->cp_active)) {
 		*val = POWER_SUPPLY_STATUS_FULL;
 		return 0;
 	}
@@ -1293,6 +1296,16 @@ static int smb2_get_prop_status(struct smb2_chip *chip, int *val)
 
 	if (stat[1] & chip->bat_ov_bit) {
 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
+	}
+
+	/*
+	 * While the LN8000 charge pump is running, the SMB5 buck is
+	 * intentionally disabled so the two do not fight on the 9V rail.
+	 * Report CHARGING instead of the buck's DISABLE/INHIBIT state.
+	 */
+	if (chip->is_smb5 && READ_ONCE(chip->cp_active)) {
+		*val = POWER_SUPPLY_STATUS_CHARGING;
 		return 0;
 	}
 
@@ -1445,6 +1458,13 @@ static void smb2_status_change_work(struct work_struct *work)
 	if (!usb_online) {
 		if (chip->cp_active)
 			smb2_cp_stop(chip, "unplugged");
+		if (READ_ONCE(chip->charge_full) ||
+		    READ_ONCE(chip->jeita_health) != POWER_SUPPLY_HEALTH_GOOD) {
+			WRITE_ONCE(chip->charge_full, false);
+			WRITE_ONCE(chip->jeita_health, POWER_SUPPLY_HEALTH_GOOD);
+			power_supply_changed(chip->chg_psy);
+		}
+		chip->fake_chg_retries = 0;
 		chip->cp_failed = false;	/* fresh plug may work */
 		chip->cp_gate_logged = false;
 		chip->cp_retries = 0;
@@ -1529,6 +1549,7 @@ static void smb2_status_change_work(struct work_struct *work)
 		break;
 	}
 
+	WRITE_ONCE(chip->icl_ua, current_ua);
 	smb2_set_current_limit(chip, current_ua);
 	dev_info(chip->dev, "APSD: charger type %s, input limit %uuA\n",
 		 charger_type == POWER_SUPPLY_USB_TYPE_DCP ? "DCP" :
@@ -1616,17 +1637,31 @@ static void smb2_jeita_work(struct work_struct *work)
 {
 	struct smb2_chip *chip = container_of(work, struct smb2_chip,
 					      jeita_work.work);
-	union power_supply_propval val;
+	union power_supply_propval val, cap_val, cur_val;
 	struct power_supply *batt_psy;
-	int usb_online = 0, temp, fcc_ua, fv_uv, rc;
+	int usb_online = 0, temp, fcc_ua, fv_uv, health, rc;
+	int cap_rc, cur_rc;
 	int cur = 0;
+	bool cp_running;
 
-	smb2_get_prop_usb_online(chip, &usb_online);
+	rc = smb2_get_prop_usb_online(chip, &usb_online);
+	if (rc < 0)
+		goto resched;
 	if (!usb_online) {
-		if (chip->charge_full) {
-			chip->charge_full = false;
-			power_supply_changed(chip->chg_psy);
+		bool notify = false;
+
+		if (READ_ONCE(chip->charge_full)) {
+			WRITE_ONCE(chip->charge_full, false);
+			notify = true;
 		}
+		if (READ_ONCE(chip->jeita_health) != POWER_SUPPLY_HEALTH_GOOD) {
+			WRITE_ONCE(chip->jeita_health,
+				   POWER_SUPPLY_HEALTH_GOOD);
+			notify = true;
+		}
+		chip->fake_chg_retries = 0;
+		if (notify)
+			power_supply_changed(chip->chg_psy);
 		return;
 	}
 
@@ -1641,6 +1676,9 @@ static void smb2_jeita_work(struct work_struct *work)
 	}
 	temp = val.intval;
 
+	cp_running = READ_ONCE(chip->cp_active) ||
+		     READ_ONCE(chip->cp_requested);
+
 	/*
 	 * Software charge-complete latch, consumed by smb2_get_prop_status().
 	 * The fuel gauge reports capacity and a current with positive =
@@ -1648,23 +1686,25 @@ static void smb2_jeita_work(struct work_struct *work)
 	 * again once the pack drops or charging resumes hard. Notify on every
 	 * change so the fuel gauge (and UPower) pick the new status up.
 	 */
-	rc = power_supply_get_property(batt_psy, POWER_SUPPLY_PROP_CAPACITY,
-				       &val);
-	if (!power_supply_get_property(batt_psy,
-				       POWER_SUPPLY_PROP_CURRENT_NOW, &val))
-		cur = val.intval;
+	cap_rc = power_supply_get_property(batt_psy, POWER_SUPPLY_PROP_CAPACITY,
+					   &cap_val);
+	cur_rc = power_supply_get_property(batt_psy,
+					   POWER_SUPPLY_PROP_CURRENT_NOW,
+					   &cur_val);
+	if (!cur_rc)
+		cur = cur_val.intval;
 
-	if (!rc) {
-		int cap = val.intval;
-		bool full = chip->charge_full;
+	if (!cap_rc && !cur_rc && !cp_running) {
+		int cap = cap_val.intval;
+		bool full = READ_ONCE(chip->charge_full);
 
 		if (cap >= 100 && cur < 400000 && cur > -200000)
 			full = true;
 		else if (cap <= 98 || cur >= 500000 || cur <= -200000)
 			full = false;
 
-		if (full != chip->charge_full) {
-			chip->charge_full = full;
+		if (full != READ_ONCE(chip->charge_full)) {
+			WRITE_ONCE(chip->charge_full, full);
 			power_supply_changed(chip->chg_psy);
 		}
 	}
@@ -1677,29 +1717,50 @@ static void smb2_jeita_work(struct work_struct *work)
 	 * scheduled APSD rerun (minutes), re-run the classification
 	 * ourselves after two consecutive observations.
 	 */
-	if (cur <= -100000) {
+	if (!cur_rc && !READ_ONCE(chip->charge_full) && !cp_running &&
+	    temp >= SMB2_JEITA_HARD_COLD && temp < SMB2_JEITA_HARD_HOT &&
+	    cur <= -100000) {
 		if (chip->fake_chg_retries++ >= 1) {
+			unsigned int icl_ua = READ_ONCE(chip->icl_ua);
+
 			chip->fake_chg_retries = 0;
-			power_supply_put(batt_psy);
+			if (!icl_ua)
+				icl_ua = chip->is_smb5 ? 1500000 :
+							 SDP_CURRENT_UA;
 			dev_info(chip->dev,
-				 "fake charging detected (batt %d uA): re-applying the ICL\n",
-				 cur);
+				 "fake charging detected (batt %d uA): re-applying ICL %u uA\n",
+				 cur, icl_ua);
 			/*
 			 * Re-running APSD does not help - an attached adapter's
 			 * APSD cycle never completes again (measured) - but
 			 * re-programming the limit re-asserts the software
-			 * override and restores the charging current.
+			 * override and restores the classified input limit.
+			 * Fall through so JEITA enforcement and rescheduling
+			 * still run.
 			 */
-			smb2_set_current_limit(chip,
-					       chip->is_smb5 ? 3000000 :
-								DCP_CURRENT_UA);
-			return;
+			smb2_set_current_limit(chip, icl_ua);
 		}
 	} else {
 		chip->fake_chg_retries = 0;
 	}
 
 	power_supply_put(batt_psy);
+
+	if (temp < SMB2_JEITA_HARD_COLD)
+		health = POWER_SUPPLY_HEALTH_COLD;
+	else if (temp >= SMB2_JEITA_HARD_HOT)
+		health = POWER_SUPPLY_HEALTH_OVERHEAT;
+	else if (temp >= SMB2_JEITA_TEMP_WARM)
+		health = POWER_SUPPLY_HEALTH_WARM;
+	else if (temp < SMB2_JEITA_TEMP_MID)
+		health = POWER_SUPPLY_HEALTH_COOL;
+	else
+		health = POWER_SUPPLY_HEALTH_GOOD;
+
+	if (health != READ_ONCE(chip->jeita_health)) {
+		WRITE_ONCE(chip->jeita_health, health);
+		power_supply_changed(chip->chg_psy);
+	}
 
 	if (temp < SMB2_JEITA_HARD_COLD || temp >= SMB2_JEITA_HARD_HOT) {
 		regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
@@ -1709,6 +1770,13 @@ static void smb2_jeita_work(struct work_struct *work)
 			 temp);
 		goto resched;
 	}
+
+	/*
+	 * Do not re-enable the SMB5 buck while the LN8000 charge pump owns
+	 * the battery path on the 9V rail.
+	 */
+	if (READ_ONCE(chip->cp_active) || READ_ONCE(chip->cp_requested))
+		goto resched;
 
 	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
 			   CHARGING_ENABLE_CMD_BIT, CHARGING_ENABLE_CMD_BIT);
@@ -1757,6 +1825,18 @@ static int smb2_get_prop_health(struct smb2_chip *chip, int *val)
 	if (rc < 0) {
 		dev_err(chip->dev, "Couldn't read charger status rc=%d\n", rc);
 		return rc;
+	}
+
+	/*
+	 * On SMB5 (PM8150B), BATTERY_CHARGER_STATUS_2 uses a different bit
+	 * layout (bat_ov at BIT(1); BIT(3) is not hot-soft-limit), and HW
+	 * JEITA soft-limit ADC codes are unprogrammed on nabu.
+	 */
+	if (chip->is_smb5) {
+		*val = (stat & chip->bat_ov_bit) ?
+		       POWER_SUPPLY_HEALTH_OVERVOLTAGE :
+		       READ_ONCE(chip->jeita_health);
+		return 0;
 	}
 
 	switch (stat) {
@@ -1818,10 +1898,14 @@ static int smb2_set_property(struct power_supply *psy,
 			     const union power_supply_propval *val)
 {
 	struct smb2_chip *chip = power_supply_get_drvdata(psy);
+	int rc;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		return smb2_set_current_limit(chip, val->intval);
+		rc = smb2_set_current_limit(chip, val->intval);
+		if (!rc)
+			WRITE_ONCE(chip->icl_ua, val->intval);
+		return rc;
 	default:
 		dev_err(chip->dev, "No setter for property: %d\n", psp);
 		return -EINVAL;
@@ -1847,7 +1931,7 @@ static irqreturn_t smb2_handle_batt_overvoltage(int irq, void *data)
 	regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
 		    &status);
 
-	if (status & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
+	if (status & chip->bat_ov_bit) {
 		/* The hardware stops charging automatically */
 		dev_err(chip->dev, "battery overvoltage detected\n");
 		power_supply_changed(chip->chg_psy);
@@ -1876,8 +1960,14 @@ static irqreturn_t smb2_handle_usb_plugin(int irq, void *data)
 	int online = 0;
 
 	chip->apsd_retries = 0;
-	if (!smb2_get_prop_usb_online(chip, &online))
+	if (!smb2_get_prop_usb_online(chip, &online)) {
+		if (!online) {
+			WRITE_ONCE(chip->charge_full, false);
+			WRITE_ONCE(chip->jeita_health, POWER_SUPPLY_HEALTH_GOOD);
+			chip->fake_chg_retries = 0;
+		}
 		smb2_sync_usb_extcon(chip, online);
+	}
 	power_supply_changed(chip->chg_psy);
 
 	schedule_delayed_work(&chip->status_change_work,
@@ -1908,7 +1998,7 @@ static irqreturn_t smb2_handle_wdog_bark(int irq, void *data)
 
 	power_supply_changed(chip->chg_psy);
 
-	rc = regmap_write(chip->regmap, BARK_BITE_WDOG_PET,
+	rc = regmap_write(chip->regmap, chip->base + BARK_BITE_WDOG_PET,
 			  BARK_BITE_WDOG_PET_BIT);
 	if (rc < 0)
 		dev_err(chip->dev, "Couldn't pet the dog rc=%d\n", rc);
@@ -2438,15 +2528,16 @@ static void smb2_cp_restore_5v(struct smb2_chip *chip)
 
 static void smb2_cp_stop(struct smb2_chip *chip, const char *why)
 {
-	if (!chip->cp_active && !chip->cp_requested)
+	if (!READ_ONCE(chip->cp_active) && !READ_ONCE(chip->cp_requested))
 		return;
 
 	dev_info(chip->dev, "cp: stop (%s), back to 5V charging\n", why);
 
-	if (chip->cp_active)
+	if (READ_ONCE(chip->cp_active))
 		smb2_cp_set(chip, POWER_SUPPLY_PROP_PRESENT, 0);
-	chip->cp_active = false;
-	chip->cp_requested = false;
+	WRITE_ONCE(chip->cp_active, false);
+	WRITE_ONCE(chip->cp_requested, false);
+	chip->cp_ibat_ua = 0;
 	chip->cp_taper = 0;
 	/*
 	 * The automatic probe is once per plug session: after a taper or a
@@ -2467,7 +2558,7 @@ static int smb2_cp_start(struct smb2_chip *chip)
 	unsigned int vbus = 0;
 	int rc, i, temp = 0, cap = 0;
 
-	if (chip->cp_active)
+	if (READ_ONCE(chip->cp_active))
 		return 0;
 
 	if (smb2_cp_psy_get(chip)) {
@@ -2579,6 +2670,14 @@ static int smb2_cp_start(struct smb2_chip *chip)
 	smb2_cp_set(chip, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 		    SMB2_CP_IIN_UA);
 
+	/*
+	 * Mark the pump requested before disabling the buck so smb2_jeita_work
+	 * cannot re-enable the buck mid-handoff and smb2_cp_stop() restores 5V
+	 * charging if enabling the pump fails.
+	 */
+	WRITE_ONCE(chip->charge_full, false);
+	WRITE_ONCE(chip->cp_requested, true);
+
 	/* 3. the buck must not charge from the same 9V rail */
 	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
 			   CHARGING_ENABLE_CMD_BIT, 0);
@@ -2591,8 +2690,8 @@ static int smb2_cp_start(struct smb2_chip *chip)
 		return rc;
 	}
 
-	chip->cp_active = true;
-	chip->cp_requested = true;
+	chip->cp_ibat_ua = 0;
+	WRITE_ONCE(chip->cp_active, true);
 	chip->cp_taper = 0;
 	power_supply_changed(chip->chg_psy);
 	dev_info(chip->dev, "cp: running, VBUS %u uV, IIN %u uA, VFLOAT %u uV\n",
@@ -2699,7 +2798,7 @@ static void smb2_cp_work(struct work_struct *work)
 
 	/* Hard protection in case the pump's own loop misbehaves. */
 	if (chip->cp_ibat_ua > 4200000) {
-		dev_warn(chip->dev, "cp: battery current %u uA too high\n",
+		dev_warn(chip->dev, "cp: battery current %d uA too high\n",
 			 chip->cp_ibat_ua);
 		smb2_cp_stop(chip, "over-current");
 		return;
@@ -2932,6 +3031,8 @@ static int smb2_probe(struct platform_device *pdev)
 	chip->power_path_reg = data->power_path_reg;
 	chip->bat_ov_bit = data->bat_ov_bit;
 	chip->is_smb5 = data->is_smb5;
+	chip->icl_ua = chip->is_smb5 ? 1500000 : SDP_CURRENT_UA;
+	chip->jeita_health = POWER_SUPPLY_HEALTH_GOOD;
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap)
@@ -3078,6 +3179,18 @@ static int smb2_probe(struct platform_device *pdev)
 		chip->typec_force = USB_ROLE_NONE;
 		chip->typec_mode = -1;	/* force the first poll to program DRP */
 		chip->typec_dbg_left = 20;
+		rc = devm_delayed_work_autocancel(chip->dev, &chip->typec_work,
+						  smb2_typec_poll);
+		if (rc)
+			return dev_err_probe(chip->dev, rc,
+					     "Failed to init Type-C work\n");
+		rc = devm_delayed_work_autocancel(chip->dev, &chip->cp_work,
+						  smb2_cp_work);
+		if (rc)
+			return dev_err_probe(chip->dev, rc,
+					     "Failed to init CP work\n");
+		smb2_typec_init(chip);
+		chip->cp_auto = cp_auto;
 		if (device_create_file(chip->dev, &dev_attr_typec_regs))
 			dev_warn(chip->dev, "no typec_regs attribute\n");
 		if (device_create_file(chip->dev, &dev_attr_typec_role))
@@ -3090,17 +3203,6 @@ static int smb2_probe(struct platform_device *pdev)
 			dev_warn(chip->dev, "no icl_ua attribute\n");
 		if (device_create_file(chip->dev, &dev_attr_aicl))
 			dev_warn(chip->dev, "no aicl attribute\n");
-		smb2_typec_init(chip);
-		INIT_DELAYED_WORK(&chip->typec_work, smb2_typec_poll);
-		INIT_DELAYED_WORK(&chip->cp_work, smb2_cp_work);
-		/*
-		 * Try the pump once per plug session (see cp_auto).  A plain
-		 * DCP 5V adapter cannot bring VBUS up to 9V; the failed attempt
-		 * falls back to the 5V path through smb2_cp_restore_5v(), which
-		 * re-applies the DCP limit and re-runs APSD, and cp_failed stops
-		 * it from looping.  cp_enable still forces it by hand.
-		 */
-		chip->cp_auto = cp_auto;
 		/* Automatic role detection is a 2 s poll.  The old "no polling"
 		 * default existed only because the Type-C registers were read at
 		 * the wrong address; with that fixed the poll is what makes the
