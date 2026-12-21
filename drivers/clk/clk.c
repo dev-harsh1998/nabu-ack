@@ -18,6 +18,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -217,6 +218,21 @@ static void clk_pm_runtime_init(struct clk_core *core)
 		hlist_add_head(&core->rpm_node, &clk_rpm_list);
 		mutex_unlock(&clk_rpm_list_lock);
 	}
+}
+
+/*
+ * pmdomain auto-assigns genpd_sync_state() to drivers that register a genpd
+ * provider without their own ->sync_state() callback. That callback only
+ * invokes of_genpd_sync_state() and never calls clk_sync_state(), so do not
+ * treat it as a clock sync_state opt-in.
+ */
+static bool clk_dev_has_sync_state(struct device *dev)
+{
+	if (!dev)
+		return false;
+	if (dev->driver && dev->driver->sync_state)
+		return !dev_has_genpd_default_sync_state(dev);
+	return dev->bus && dev->bus->sync_state;
 }
 
 /***           locking             ***/
@@ -1453,7 +1469,7 @@ static void __init clk_unprepare_unused_subtree(struct clk_core *core)
 	hlist_for_each_entry(child, &core->children, child_node)
 		clk_unprepare_unused_subtree(child);
 
-	if (dev_has_sync_state(core->dev) &&
+	if (clk_dev_has_sync_state(core->dev) &&
 	    !(core->flags & CLK_DONT_HOLD_STATE))
 		return;
 
@@ -1483,7 +1499,7 @@ static void __init clk_disable_unused_subtree(struct clk_core *core)
 	hlist_for_each_entry(child, &core->children, child_node)
 		clk_disable_unused_subtree(child);
 
-	if (dev_has_sync_state(core->dev) &&
+	if (clk_dev_has_sync_state(core->dev) &&
 	    !(core->flags & CLK_DONT_HOLD_STATE))
 		return;
 
@@ -2109,7 +2125,7 @@ static void clk_core_hold_state(struct clk_core *core)
 	if (core->need_sync || !core->boot_enabled)
 		return;
 
-	if (core->orphan || !dev_has_sync_state(core->dev))
+	if (core->orphan || !clk_dev_has_sync_state(core->dev))
 		return;
 
 	if (core->flags & CLK_DONT_HOLD_STATE)

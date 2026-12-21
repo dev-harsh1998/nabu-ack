@@ -2656,6 +2656,11 @@ static void genpd_sync_state(struct device *dev)
 	return of_genpd_sync_state(dev->of_node);
 }
 
+bool dev_has_genpd_default_sync_state(struct device *dev)
+{
+	return dev && dev->driver && dev->driver->sync_state == genpd_sync_state;
+}
+
 /**
  * of_genpd_add_provider_simple() - Register a simple PM domain provider
  * @np: Device node pointer associated with the PM domain provider.

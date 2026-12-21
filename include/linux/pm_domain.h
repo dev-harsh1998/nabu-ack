@@ -465,6 +465,7 @@ struct generic_pm_domain *of_genpd_remove_last(struct device_node *np);
 int of_genpd_parse_idle_states(struct device_node *dn,
 			       struct genpd_power_state **states, int *n);
 void of_genpd_sync_state(struct device_node *np);
+bool dev_has_genpd_default_sync_state(struct device *dev);
 
 int genpd_dev_pm_attach(struct device *dev);
 struct device *genpd_dev_pm_attach_by_id(struct device *dev,
@@ -511,6 +512,11 @@ static inline int of_genpd_parse_idle_states(struct device_node *dn,
 }
 
 static inline void of_genpd_sync_state(struct device_node *np) {}
+
+static inline bool dev_has_genpd_default_sync_state(struct device *dev)
+{
+	return false;
+}
 
 static inline int genpd_dev_pm_attach(struct device *dev)
 {
