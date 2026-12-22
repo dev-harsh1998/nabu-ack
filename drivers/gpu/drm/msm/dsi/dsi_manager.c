@@ -11,6 +11,7 @@
 #include "msm_kms.h"
 #include "dsi.h"
 #include "drm/drm_notifier.h"
+#include <linux/export.h>
 #include <linux/workqueue.h>
 
 #define DSI_CLOCK_MASTER	DSI_0
@@ -281,22 +282,16 @@ static void dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
 }
 
 /* blank-notify deferral work to prevent KMS atomic commit deadlock */
-static struct work_struct dsi_blank_work;
-static bool dsi_blank_work_inited;
-
 static void dsi_blank_work_fn(struct work_struct *work)
 {
 	enum drm_notifier_data blank = MI_DRM_BLANK_UNBLANK;
 
 	mi_drm_notifier_call_chain(MI_DRM_EVENT_BLANK, &blank);
 }
+static DECLARE_WORK(dsi_blank_work, dsi_blank_work_fn);
 
 static void dsi_mgr_bridge_enable(struct drm_bridge *bridge)
 {
-	if (!dsi_blank_work_inited) {
-		INIT_WORK(&dsi_blank_work, dsi_blank_work_fn);
-		dsi_blank_work_inited = true;
-	}
 	schedule_work(&dsi_blank_work);
 }
 
@@ -368,6 +363,7 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge)
 
 	DBG("id=%d", id);
 
+	cancel_work_sync(&dsi_blank_work);
 	notifier_data = MI_DRM_BLANK_POWERDOWN;
 	mi_drm_notifier_call_chain(MI_DRM_EARLY_EVENT_BLANK, &notifier_data);
 
@@ -715,6 +711,9 @@ static int msm_dsi_manager_dfps_apply(struct msm_dsi *master,
  * still in effect; doing it after DB=0 lets the panel process one frame
  * with the new timings but the old internal state - the 60 -> 120 repeat.
  */
+int (*msm_dfps_sync_pen_hook)(u32 fps);
+EXPORT_SYMBOL_GPL(msm_dfps_sync_pen_hook);
+
 void msm_dsi_manager_dfps_pen(struct drm_device *dev, u32 fps)
 {
 	struct msm_dsi *master;

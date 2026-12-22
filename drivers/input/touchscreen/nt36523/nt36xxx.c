@@ -64,6 +64,9 @@ return:
 *******************************************************/
 static void nvt_irq_enable(bool enable)
 {
+	if (ts->client->irq <= 0)
+		return;
+
 	if (enable) {
 		if (!ts->irq_enabled) {
 			enable_irq(ts->client->irq);
@@ -333,6 +336,11 @@ int32_t nvt_check_spi_dma_tx_info(void)
 	const int32_t retry = 200;
 
 	for (i = 0; i < retry; i++) {
+		if (nvt_should_abort_spi(ts)) {
+			NVT_LOG("abort spi dma tx check (panel off/suspending)\n");
+			return -ECANCELED;
+		}
+
 		//---set xdata index to EVENT BUF ADDR---
 		nvt_set_page(ts->mmap->SPI_DMA_TX_INFO);
 
@@ -409,6 +417,9 @@ int32_t nvt_check_fw_reset_state(RST_COMPLETE_STATE check_reset_state)
 	nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_RESET_COMPLETE);
 
 	while (1) {
+		if (nvt_should_abort_spi(ts))
+			return -ECANCELED;
+
 		//---read reset state---
 		buf[0] = EVENT_MAP_RESET_COMPLETE;
 		buf[1] = 0x00;
@@ -811,7 +822,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		 * golden CRC = 0, and it stays dead until the next resume.
 		 * The next unblank runs a full firmware download anyway.
 		 */
-		if (!bTouchIsAwake)
+		if (!bTouchIsAwake || nvt_should_abort_spi(ts))
 			goto out_unlock;
 
 		if (point_data[1] == 0xFD) {
@@ -1032,7 +1043,7 @@ static ssize_t pen_store(struct kobject *kobj, struct kobj_attribute *attr,
 
 	mutex_lock(&ts->lock);
 	ts->pen_input_dev_enable = enable;
-	if (bTouchIsAwake && !READ_ONCE(ts->dev_pm_suspend))
+	if (bTouchIsAwake && !nvt_should_abort_spi(ts))
 		disable_pen_input_device(!enable);
 	release_pen_event();
 	mutex_unlock(&ts->lock);
@@ -1066,6 +1077,9 @@ return:
 static int32_t nvt_ts_probe(struct spi_device *client)
 {
 	int32_t ret = 0;
+#ifdef CONFIG_DRM
+	enum drm_notifier_data blank_state = MI_DRM_BLANK_POWERDOWN;
+#endif
 
 	NVT_LOG("probe start\n");
 
@@ -1127,12 +1141,6 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 
 	mutex_init(&ts->lock);
 	mutex_init(&ts->xbuf_lock);
-
-	//---eng reset before TP_RESX high
-	nvt_eng_reset();
-
-	// need 10ms delay after POR(power on reset)
-	msleep(10);
 
 	//---check chip version trim---
 	ret = nvt_ts_check_chip_ver_trim(CHIP_VER_TRIM_ADDR);
@@ -1272,30 +1280,26 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 
 	//---set int-pin & request irq---
 	client->irq = gpio_to_irq(ts->irq_gpio);
-	if (client->irq) {
+	if (client->irq > 0) {
 		NVT_LOG("int_trigger_type=%d\n", ts->int_trigger_type);
-		ts->irq_enabled = true;
+		ts->irq_enabled = false;
 		ret = request_threaded_irq(client->irq, NULL, nvt_ts_work_func,
-					   ts->int_trigger_type | IRQF_ONESHOT,
+					   ts->int_trigger_type | IRQF_ONESHOT |
+					   IRQF_NO_AUTOEN,
 					   NVT_SPI_NAME, ts);
 		if (ret != 0) {
 			NVT_ERR("request irq failed. ret=%d\n", ret);
 			goto err_int_request_failed;
-		} else {
-			nvt_irq_enable(false);
-			NVT_LOG("request irq %d succeed\n", client->irq);
 		}
+		NVT_LOG("request irq %d succeed\n", client->irq);
 	}
 
-	ts->ic_state = NVT_IC_INIT;
+	ts->ic_state = NVT_IC_SUSPEND_OUT;
 	ts->dev_pm_suspend = false;
 	ts->pm_irq_disabled = false;
 	ts->gesture_command_delayed = -1;
 	init_completion(&ts->dev_pm_suspend_completion);
-
-	ret = nvt_update_firmware(ts->fw_name);
-	if (ret)
-		NVT_ERR("download firmware failed\n");
+	atomic_set(&ts->panel_awake, -1);
 
 	ts->event_wq =
 		alloc_workqueue("nvt-event-queue",
@@ -1309,20 +1313,9 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	INIT_WORK(&ts->suspend_work, nvt_suspend_work);
 
 	mutex_lock(&ts->lock);
-	bTouchIsAwake = 1;
+	bTouchIsAwake = 0;
 	ts->pen_input_dev_enable = true;
-	if (ts->pen_support)
-		disable_pen_input_device(false);
 	mutex_unlock(&ts->lock);
-
-#ifdef CONFIG_DRM
-	ts->drm_notif.notifier_call = nvt_drm_notifier_callback;
-	ret = mi_drm_register_client(&ts->drm_notif);
-	if (ret) {
-		NVT_ERR("register drm_notifier failed. ret=%d\n", ret);
-		goto err_register_drm_notif_failed;
-	}
-#endif
 
 	if (ts->pen_support) {
 		ts->tp_kobj = touchpanel_sysfs_get();
@@ -1335,20 +1328,46 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 		}
 	}
 
-	NVT_LOG("end\n");
+#ifdef CONFIG_DRM
+	ts->drm_notif.notifier_call = nvt_drm_notifier_callback;
+	ret = mi_drm_register_client_get_state(&ts->drm_notif, &blank_state);
+	if (ret) {
+		NVT_ERR("register drm_notifier failed. ret=%d\n", ret);
+		goto err_register_drm_notif_failed;
+	}
 
-	nvt_irq_enable(true);
+	/*
+	 * Defer firmware upload until the panel is actually powered/prepared.
+	 * If the panel was already unblanked before probe (e.g. fbdev/recovery
+	 * or module reload), kick off resume_work now.
+	 */
+	if (blank_state == MI_DRM_BLANK_UNBLANK) {
+		if (atomic_cmpxchg(&ts->panel_awake, -1, 1) == -1)
+			queue_work(ts->event_wq, &ts->resume_work);
+	} else {
+		atomic_cmpxchg(&ts->panel_awake, -1, 0);
+	}
+#else
+	atomic_set(&ts->panel_awake, 1);
+	queue_work(ts->event_wq, &ts->resume_work);
+#endif
+
+	NVT_LOG("end\n");
 
 	return 0;
 
 #ifdef CONFIG_DRM
-	if (mi_drm_unregister_client(&ts->drm_notif))
-		NVT_ERR("Error occurred while unregistering drm_notifier.\n");
 err_register_drm_notif_failed:
 #endif
+	if (ts->tp_kobj) {
+		sysfs_remove_file(ts->tp_kobj, &pen_attr.attr);
+		touchpanel_sysfs_put(ts->tp_kobj);
+		ts->tp_kobj = NULL;
+	}
 	destroy_workqueue(ts->event_wq);
 err_alloc_work_thread_failed:
-	free_irq(client->irq, ts);
+	if (client->irq > 0)
+		free_irq(client->irq, ts);
 err_int_request_failed:
 	if (ts->pen_support) {
 		input_unregister_device(ts->pen_input_dev);
@@ -1416,11 +1435,13 @@ static void nvt_ts_remove(struct spi_device *client)
 	if (mi_drm_unregister_client(&ts->drm_notif))
 		NVT_ERR("Error occurred while unregistering drm_notifier.\n");
 #endif
+	atomic_set(&ts->panel_awake, 0);
 	destroy_workqueue(ts->event_wq);
 
 	bTouchIsAwake = 0;
 	nvt_irq_enable(false);
-	free_irq(client->irq, ts);
+	if (client->irq > 0)
+		free_irq(client->irq, ts);
 
 	mutex_destroy(&ts->xbuf_lock);
 	mutex_destroy(&ts->lock);
@@ -1464,6 +1485,7 @@ static void nvt_ts_shutdown(struct spi_device *client)
 		NVT_ERR("Error occurred while unregistering drm_notifier.\n");
 #endif
 
+	atomic_set(&ts->panel_awake, 0);
 	destroy_workqueue(ts->event_wq);
 	bTouchIsAwake = 0;
 	nvt_irq_enable(false);
@@ -1497,11 +1519,13 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	nvt_irq_enable(false);
 
 	mutex_lock(&ts->lock);
-	nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
-	/*---write command to enter "deep sleep mode"---*/
-	buf[0] = EVENT_MAP_HOST_CMD;
-	buf[1] = 0x11;
-	CTP_SPI_WRITE(ts->client, buf, 2);
+	if (!READ_ONCE(ts->dev_pm_suspend)) {
+		nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
+		/*---write command to enter "deep sleep mode"---*/
+		buf[0] = EVENT_MAP_HOST_CMD;
+		buf[1] = 0x11;
+		CTP_SPI_WRITE(ts->client, buf, 2);
+	}
 
 	/* release all touches */
 	for (i = 0; i < ts->max_touch_num; i++) {
@@ -1513,7 +1537,8 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	input_report_key(ts->input_dev, BTN_TOUCH, 0);
 	input_sync(ts->input_dev);
 
-	msleep(50);
+	if (!READ_ONCE(ts->dev_pm_suspend))
+		msleep(50);
 	/* release pen event */
 	release_pen_event();
 	if (likely(ts->ic_state == NVT_IC_SUSPEND_IN))
@@ -1544,6 +1569,12 @@ static int32_t nvt_ts_resume(struct device *dev)
 		return 0;
 	}
 
+	if (nvt_should_abort_spi(ts)) {
+		NVT_LOG("Skip resume while panel off or suspending\n");
+		mutex_unlock(&ts->lock);
+		return 0;
+	}
+
 	NVT_LOG("resume start\n");
 	ts->ic_state = NVT_IC_RESUME_IN;
 	mutex_unlock(&ts->lock);
@@ -1551,14 +1582,37 @@ static int32_t nvt_ts_resume(struct device *dev)
 	nvt_irq_enable(false);
 
 	mutex_lock(&ts->lock);
+	if (nvt_should_abort_spi(ts)) {
+		NVT_LOG("Abort resume before FW download\n");
+		ts->ic_state = NVT_IC_SUSPEND_OUT;
+		mutex_unlock(&ts->lock);
+		return 0;
+	}
+
 	/* Panel prepare always resets the TDDI; download firmware directly */
 	ret = nvt_update_firmware(ts->fw_name);
-	if (ret)
+	if (ret) {
 		NVT_ERR("download firmware failed (%d)\n", ret);
+		ts->ic_state = NVT_IC_SUSPEND_OUT;
+		mutex_unlock(&ts->lock);
+		return ret;
+	}
 
 	ret = nvt_check_fw_reset_state(RESET_STATE_REK);
+	if (ret == -ECANCELED) {
+		ts->ic_state = NVT_IC_SUSPEND_OUT;
+		mutex_unlock(&ts->lock);
+		return ret;
+	}
 	if (ret)
 		NVT_ERR("reset-state check failed (%d)\n", ret);
+
+	if (nvt_should_abort_spi(ts)) {
+		NVT_LOG("Abort resume finish while panel off or suspending\n");
+		ts->ic_state = NVT_IC_SUSPEND_OUT;
+		mutex_unlock(&ts->lock);
+		return 0;
+	}
 
 	bTouchIsAwake = 1;
 
@@ -1582,25 +1636,30 @@ static int32_t nvt_ts_resume(struct device *dev)
 static int nvt_drm_notifier_callback(struct notifier_block *self,
 				     unsigned long event, void *data)
 {
-	int blank = *(enum drm_notifier_data *)data;
+	enum drm_notifier_data blank;
 	struct nvt_ts_data *ts_data =
 		container_of(self, struct nvt_ts_data, drm_notif);
 
-	if (data && ts_data) {
-		if (event == MI_DRM_EARLY_EVENT_BLANK) {
-			if (blank == MI_DRM_BLANK_POWERDOWN) {
-				NVT_LOG("event=%lu, *blank=%d\n", event, blank);
-				flush_workqueue(ts_data->event_wq);
-				queue_work(ts_data->event_wq,
-					   &ts_data->suspend_work);
-			}
-		} else if (event == MI_DRM_EVENT_BLANK) {
-			if (blank == MI_DRM_BLANK_UNBLANK) {
-				NVT_LOG("event=%lu, *blank=%d\n", event, blank);
-				flush_workqueue(ts_data->event_wq);
-				queue_work(ts_data->event_wq,
-					   &ts_data->resume_work);
-			}
+	if (!data || !ts_data)
+		return 0;
+
+	blank = *(enum drm_notifier_data *)data;
+
+	if (event == MI_DRM_EARLY_EVENT_BLANK) {
+		if (blank == MI_DRM_BLANK_POWERDOWN) {
+			NVT_LOG("event=%lu, *blank=%d\n", event, blank);
+			atomic_set(&ts_data->panel_awake, 0);
+			cancel_work_sync(&ts_data->resume_work);
+			queue_work(ts_data->event_wq,
+				   &ts_data->suspend_work);
+		}
+	} else if (event == MI_DRM_EVENT_BLANK) {
+		if (blank == MI_DRM_BLANK_UNBLANK) {
+			NVT_LOG("event=%lu, *blank=%d\n", event, blank);
+			atomic_set(&ts_data->panel_awake, 1);
+			flush_workqueue(ts_data->event_wq);
+			queue_work(ts_data->event_wq,
+				   &ts_data->resume_work);
 		}
 	}
 
@@ -1622,6 +1681,8 @@ static int nvt_pm_suspend(struct device *dev)
 		return 0;
 
 	WRITE_ONCE(ts->dev_pm_suspend, true);
+	if (ts->event_wq)
+		flush_workqueue(ts->event_wq);
 	if (ts->client->irq > 0 && !ts->pm_irq_disabled) {
 		disable_irq(ts->client->irq);
 		ts->pm_irq_disabled = true;
@@ -1636,7 +1697,7 @@ static int nvt_pm_resume(struct device *dev)
 		return 0;
 
 	WRITE_ONCE(ts->dev_pm_suspend, false);
-	if (ts->pm_irq_disabled) {
+	if (ts->client->irq > 0 && ts->pm_irq_disabled) {
 		enable_irq(ts->client->irq);
 		ts->pm_irq_disabled = false;
 	}
@@ -1644,10 +1705,28 @@ static int nvt_pm_resume(struct device *dev)
 	return 0;
 }
 
+static void nvt_pm_complete(struct device *dev)
+{
+	bool need_resume = false;
+
+	if (!ts || !ts->event_wq)
+		return;
+
+	mutex_lock(&ts->lock);
+	if (atomic_read(&ts->panel_awake) == 1 && !bTouchIsAwake &&
+	    !READ_ONCE(ts->dev_pm_suspend))
+		need_resume = true;
+	mutex_unlock(&ts->lock);
+
+	if (need_resume)
+		queue_work(ts->event_wq, &ts->resume_work);
+}
+
 static const struct dev_pm_ops nvt_dev_pm_ops = {
 	.prepare = nvt_pm_prepare,
 	.suspend = nvt_pm_suspend,
 	.resume = nvt_pm_resume,
+	.complete = nvt_pm_complete,
 };
 
 static const struct spi_device_id nvt_ts_id[] = { { NVT_SPI_NAME, 0 }, {} };

@@ -13,10 +13,28 @@
  *
  */
 
+#include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <drm/drm_notifier.h>
 
 static BLOCKING_NOTIFIER_HEAD(mi_drm_notifier_list);
+static DEFINE_MUTEX(mi_drm_state_lock);
+static enum drm_notifier_data mi_drm_blank_state = MI_DRM_BLANK_POWERDOWN;
+
+int mi_drm_register_client_get_state(struct notifier_block *nb,
+				     enum drm_notifier_data *state)
+{
+	int ret;
+
+	mutex_lock(&mi_drm_state_lock);
+	ret = blocking_notifier_chain_register(&mi_drm_notifier_list, nb);
+	if (!ret && state)
+		*state = mi_drm_blank_state;
+	mutex_unlock(&mi_drm_state_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL(mi_drm_register_client_get_state);
 
 /**
  * mi_drm_register_client - register a client notifier
@@ -28,7 +46,7 @@ static BLOCKING_NOTIFIER_HEAD(mi_drm_notifier_list);
  */
 int mi_drm_register_client(struct notifier_block *nb)
 {
-	return blocking_notifier_chain_register(&mi_drm_notifier_list, nb);
+	return mi_drm_register_client_get_state(nb, NULL);
 }
 EXPORT_SYMBOL(mi_drm_register_client);
 
@@ -41,7 +59,13 @@ EXPORT_SYMBOL(mi_drm_register_client);
  */
 int mi_drm_unregister_client(struct notifier_block *nb)
 {
-	return blocking_notifier_chain_unregister(&mi_drm_notifier_list, nb);
+	int ret;
+
+	mutex_lock(&mi_drm_state_lock);
+	ret = blocking_notifier_chain_unregister(&mi_drm_notifier_list, nb);
+	mutex_unlock(&mi_drm_state_lock);
+
+	return ret;
 }
 EXPORT_SYMBOL(mi_drm_unregister_client);
 
@@ -53,6 +77,22 @@ EXPORT_SYMBOL(mi_drm_unregister_client);
  */
 int mi_drm_notifier_call_chain(unsigned long val, void *v)
 {
-	return blocking_notifier_call_chain(&mi_drm_notifier_list, val, v);
+	int ret;
+
+	mutex_lock(&mi_drm_state_lock);
+	if (v) {
+		enum drm_notifier_data blank = *(enum drm_notifier_data *)v;
+
+		if (val == MI_DRM_EVENT_BLANK &&
+		    blank == MI_DRM_BLANK_UNBLANK)
+			mi_drm_blank_state = MI_DRM_BLANK_UNBLANK;
+		else if (val == MI_DRM_EARLY_EVENT_BLANK &&
+			 blank == MI_DRM_BLANK_POWERDOWN)
+			mi_drm_blank_state = MI_DRM_BLANK_POWERDOWN;
+	}
+	ret = blocking_notifier_call_chain(&mi_drm_notifier_list, val, v);
+	mutex_unlock(&mi_drm_state_lock);
+
+	return ret;
 }
 EXPORT_SYMBOL(mi_drm_notifier_call_chain);

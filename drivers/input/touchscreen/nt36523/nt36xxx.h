@@ -19,6 +19,7 @@
 #ifndef _LINUX_NVT_TOUCH_H
 #define _LINUX_NVT_TOUCH_H
 
+#include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/input.h>
 #include <linux/of.h>
@@ -91,6 +92,7 @@ struct nvt_ts_data {
 #ifdef CONFIG_DRM
 	struct notifier_block drm_notif;
 #endif
+	atomic_t panel_awake;
 	const struct nvt_ts_mem_map *mmap;
 	const char *fw_name;
 	int ic_state;
@@ -149,6 +151,12 @@ typedef enum {
 
 //---extern structures---
 extern struct nvt_ts_data *ts;
+
+static inline bool nvt_should_abort_spi(struct nvt_ts_data *ts_data)
+{
+	return atomic_read(&ts_data->panel_awake) != 1 ||
+	       READ_ONCE(ts_data->dev_pm_suspend);
+}
 
 //---extern functions---
 int32_t CTP_SPI_READ(struct spi_device *client, uint8_t *buf, uint16_t len);

@@ -31,6 +31,8 @@ enum drm_notifier_data {
 };
 
 int mi_drm_register_client(struct notifier_block *nb);
+int mi_drm_register_client_get_state(struct notifier_block *nb,
+				     enum drm_notifier_data *state);
 int mi_drm_unregister_client(struct notifier_block *nb);
 int mi_drm_notifier_call_chain(unsigned long val, void *v);
 

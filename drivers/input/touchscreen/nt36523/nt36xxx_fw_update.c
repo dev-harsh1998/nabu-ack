@@ -648,6 +648,11 @@ static int32_t nvt_download_firmware_hw_crc(void)
 	start = ktime_get();
 
 	while (1) {
+		if (nvt_should_abort_spi(ts)) {
+			ret = -ECANCELED;
+			break;
+		}
+
 		/* bootloader reset to reset MCU */
 		nvt_bootloader_reset();
 
@@ -696,6 +701,11 @@ static int32_t nvt_download_firmware_hw_crc(void)
 		}
 
 fail:
+		if (nvt_should_abort_spi(ts)) {
+			ret = -ECANCELED;
+			break;
+		}
+
 		retry++;
 		if(unlikely(retry > 2)) {
 			NVT_ERR("error, retry=%d\n", retry);
@@ -725,6 +735,11 @@ static int32_t nvt_download_firmware(void)
 	start = ktime_get();
 
 	while (1) {
+		if (nvt_should_abort_spi(ts)) {
+			ret = -ECANCELED;
+			break;
+		}
+
 		/*
 		 * Send eng reset cmd before download FW
 		 * Keep TP_RESX low when send eng reset cmd
@@ -761,6 +776,11 @@ static int32_t nvt_download_firmware(void)
 		}
 
 fail:
+		if (nvt_should_abort_spi(ts)) {
+			ret = -ECANCELED;
+			break;
+		}
+
 		retry++;
 		if(unlikely(retry > 2)) {
 			NVT_ERR("error, retry=%d\n", retry);
@@ -804,7 +824,10 @@ int32_t nvt_update_firmware(const char *firmware_name)
 	else
 		ret = nvt_download_firmware();
 	if (ret) {
-		NVT_ERR("Download Firmware failed. (%d)\n", ret);
+		if (ret == -ECANCELED)
+			NVT_LOG("Download Firmware aborted (panel off/suspending)\n");
+		else
+			NVT_ERR("Download Firmware failed. (%d)\n", ret);
 		goto download_fail;
 	}
 
