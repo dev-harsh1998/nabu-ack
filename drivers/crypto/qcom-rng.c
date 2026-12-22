@@ -121,8 +121,13 @@ static int qcom_hwrng_init(struct hwrng *hwrng)
 static int qcom_hwrng_read(struct hwrng *hwrng, void *data, size_t max, bool wait)
 {
 	struct qcom_rng *qrng = container_of(hwrng, struct qcom_rng, hwrng);
+	int ret;
 
-	return qcom_rng_read(qrng, data, max);
+	mutex_lock(&qrng->lock);
+	ret = qcom_rng_read(qrng, data, max);
+	mutex_unlock(&qrng->lock);
+
+	return ret;
 }
 
 static void qcom_hwrng_cleanup(struct hwrng *hwrng)
@@ -255,6 +260,11 @@ static struct qcom_rng_match_data qcom_prng_ee_match_data = {
 	.hwrng_support = false,
 };
 
+static struct qcom_rng_match_data qcom_sm8150_prng_ee_match_data = {
+	.skip_init = true,
+	.hwrng_support = true,
+};
+
 static struct qcom_rng_match_data qcom_trng_match_data = {
 	.skip_init = true,
 	.hwrng_support = true,
@@ -268,6 +278,7 @@ MODULE_DEVICE_TABLE(acpi, qcom_rng_acpi_match);
 
 static const struct of_device_id __maybe_unused qcom_rng_of_match[] = {
 	{ .compatible = "qcom,prng", .data = &qcom_prng_match_data },
+	{ .compatible = "qcom,sm8150-prng-ee", .data = &qcom_sm8150_prng_ee_match_data },
 	{ .compatible = "qcom,prng-ee", .data = &qcom_prng_ee_match_data },
 	{ .compatible = "qcom,trng", .data = &qcom_trng_match_data },
 	{}
