@@ -10,6 +10,7 @@
 #include <linux/acpi.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/slab.h>
 #include <linux/dma-mapping.h>
@@ -346,13 +347,62 @@ static void geni_se_irq_clear(struct geni_se *se)
  * This function is used to initialize the GENI serial engine, configure
  * receive watermark and ready-for-receive watermarks.
  */
+static void geni_enable_interrupts(struct geni_se *se);
+
 void geni_se_init(struct geni_se *se, u32 rx_wm, u32 rx_rfr)
 {
 	u32 val;
 
+	/*
+	 * nabu: deep suspend can power down the QUP wrapper and reset the
+	 * common SE control state that was programmed by the boot firmware.
+	 * Restore it before the protocol driver (re)initialises the engine.
+	 * Earlycon builds a zeroed geni_se with only se.base set and must keep
+	 * the old path without wrapper access or sleeping.
+	 */
+	if (se->wrapper) {
+		geni_setbits32(se->wrapper->base + QUPV3_COMMON_CFG,
+			       FAST_SWITCH_TO_HIGH_DISABLE);
+		geni_setbits32(se->wrapper->base + QUPV3_SE_AHB_M_CFG,
+			       AHB_M_CLK_CGC_ON);
+		geni_setbits32(se->wrapper->base + QUPV3_COMMON_CGC_CTRL,
+			       COMMON_CSR_SLV_CLK_CGC_ON);
+	}
+
 	geni_se_irq_clear(se);
 	geni_se_io_init(se->base);
 	geni_se_io_set_mode(se->base);
+
+	if (se->wrapper) {
+		/* These were only programmed by the firmware-load path before. */
+		geni_setbits32(se->base + SE_GENI_CLK_CTRL, SER_CLK_SEL);
+		geni_setbits32(se->base + SE_DMA_IF_EN, DMA_IF_EN);
+
+		/*
+		 * nabu: after the SE clocks were suspended/resumed the internal
+		 * DMA FSMs can be left in a state where the first DMA-backed
+		 * command is rejected (M_ILLEGAL_CMD / M_TX_FIFO_RD_ERR).  Reset
+		 * both DMA FSMs and drop any stale descriptors before re-enabling
+		 * the engine.
+		 */
+		writel(0xffffffff, se->base + SE_DMA_TX_IRQ_CLR);
+		writel(0xffffffff, se->base + SE_DMA_RX_IRQ_CLR);
+		writel(1, se->base + SE_DMA_TX_FSM_RST);
+		writel(1, se->base + SE_DMA_RX_FSM_RST);
+		usleep_range(1000, 2000);
+		writel(0xffffffff, se->base + SE_DMA_TX_IRQ_CLR);
+		writel(0xffffffff, se->base + SE_DMA_RX_IRQ_CLR);
+		writel(0, se->base + SE_DMA_TX_PTR_L);
+		writel(0, se->base + SE_DMA_TX_PTR_H);
+		writel(0, se->base + SE_DMA_TX_ATTR);
+		writel(0, se->base + SE_DMA_TX_LEN);
+		writel(0, se->base + SE_DMA_RX_PTR_L);
+		writel(0, se->base + SE_DMA_RX_PTR_H);
+		writel(0, se->base + SE_DMA_RX_ATTR);
+		writel(0, se->base + SE_DMA_RX_LEN);
+
+		geni_enable_interrupts(se);
+	}
 
 	writel_relaxed(rx_wm, se->base + SE_GENI_RX_WATERMARK_REG);
 	writel_relaxed(rx_rfr, se->base + SE_GENI_RX_RFR_WATERMARK_REG);
@@ -444,12 +494,18 @@ void geni_se_select_mode(struct geni_se *se, enum geni_se_xfer_mode mode)
 
 	switch (mode) {
 	case GENI_SE_FIFO:
+		geni_clrbits32(se->base + SE_FIFO_IF_DISABLE,
+			       FIFO_IF_DISABLE);
 		geni_se_select_fifo_mode(se);
 		break;
 	case GENI_SE_DMA:
+		geni_setbits32(se->base + SE_FIFO_IF_DISABLE,
+			       FIFO_IF_DISABLE);
 		geni_se_select_dma_mode(se);
 		break;
 	case GENI_GPI_DMA:
+		geni_setbits32(se->base + SE_FIFO_IF_DISABLE,
+			       FIFO_IF_DISABLE);
 		geni_se_select_gpi_mode(se);
 		break;
 	case GENI_SE_INVALID:

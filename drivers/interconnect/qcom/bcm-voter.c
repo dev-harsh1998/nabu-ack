@@ -10,6 +10,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 
+#include <soc/qcom/cmd-db.h>
 #include <soc/qcom/rpmh.h>
 #include <soc/qcom/tcs.h>
 
@@ -367,6 +368,35 @@ out:
 }
 EXPORT_SYMBOL_GPL(qcom_icc_bcm_voter_commit);
 
+/*
+ * nabu: ALC is in the command DB as a BCM but no icc node maps to it, so
+ * Linux never replaces the vote the bootloader left in the AP RSC.  Program
+ * the downstream active-only (12, 0) vote and a zero sleep vote instead of
+ * keeping the bootloader vote across suspend.
+ */
+static void bcm_voter_clear_alc(struct bcm_voter *voter)
+{
+	struct tcs_cmd cmd;
+	u32 addr;
+
+	if (!of_machine_is_compatible("xiaomi,nabu"))
+		return;
+
+	addr = cmd_db_read_addr("ALC");
+	if (!addr)
+		return;
+
+	tcs_cmd_gen(&cmd, 12, 0, addr, true,
+		    voter->tcs_wait & BIT(QCOM_ICC_BUCKET_AMC));
+	if (rpmh_write(voter->dev, RPMH_ACTIVE_ONLY_STATE, &cmd, 1))
+		pr_err("bcm-voter: ALC active write failed\n");
+
+	tcs_cmd_gen(&cmd, 0, 0, addr, true,
+		    voter->tcs_wait & BIT(QCOM_ICC_BUCKET_SLEEP));
+	if (rpmh_write(voter->dev, RPMH_SLEEP_STATE, &cmd, 1))
+		pr_err("bcm-voter: ALC sleep write failed\n");
+}
+
 static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
@@ -385,6 +415,8 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 	mutex_init(&voter->lock);
 	INIT_LIST_HEAD(&voter->commit_list);
 	INIT_LIST_HEAD(&voter->ws_list);
+
+	bcm_voter_clear_alc(voter);
 
 	mutex_lock(&bcm_voter_lock);
 	list_add_tail(&voter->voter_node, &bcm_voters);

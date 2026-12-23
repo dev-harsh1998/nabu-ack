@@ -16,6 +16,7 @@
 #include <linux/soc/qcom/geni-se.h>
 #include <linux/spi/spi.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 
 /* SPI SE specific registers and respective register fields */
 #define SE_SPI_CPHA		0x224
@@ -619,6 +620,9 @@ static int spi_geni_grab_gpi_chan(struct spi_geni_master *mas)
 {
 	int ret;
 
+	if (mas->tx && mas->rx)
+		return 0;
+
 	mas->tx = dma_request_chan(mas->dev, "tx");
 	if (IS_ERR(mas->tx)) {
 		ret = dev_err_probe(mas->dev, PTR_ERR(mas->tx),
@@ -657,7 +661,11 @@ static int spi_geni_init(struct spi_geni_master *mas)
 	u32 spi_tx_cfg, fifo_disable;
 	int ret = -ENXIO;
 
-	pm_runtime_get_sync(mas->dev);
+	ret = pm_runtime_resume_and_get(mas->dev);
+	if (ret) {
+		dev_err(mas->dev, "Failed to resume: %d\n", ret);
+		return ret;
+	}
 
 	proto = geni_se_read_proto(se);
 
@@ -1224,11 +1232,28 @@ static int __maybe_unused spi_geni_suspend(struct device *dev)
 static int __maybe_unused spi_geni_resume(struct device *dev)
 {
 	struct spi_controller *spi = dev_get_drvdata(dev);
+	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
 	int ret;
 
 	ret = pm_runtime_force_resume(dev);
 	if (ret)
 		return ret;
+
+	/*
+	 * nabu: deep suspend powers down the QUP wrapper and loses the serial
+	 * engine setup (FIFO/packing/mode registers).  Reinitialize it before
+	 * the controller starts queueing transfers again.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_MEM) {
+		mas->cur_speed_hz = 0;
+		mas->last_mode = ~0U;
+		ret = spi_geni_init(mas);
+		if (ret) {
+			dev_err(dev, "Failed to reinitialize SPI after resume: %d\n",
+				ret);
+			return ret;
+		}
+	}
 
 	ret = spi_controller_resume(spi);
 	if (ret)

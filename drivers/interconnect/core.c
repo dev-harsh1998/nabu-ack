@@ -17,6 +17,9 @@
 #include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/overflow.h>
+#include <linux/workqueue.h>
+#include <linux/jiffies.h>
+#include <linux/atomic.h>
 
 #include "internal.h"
 
@@ -32,6 +35,58 @@ static bool synced_state;
 static DEFINE_MUTEX(icc_lock);
 static DEFINE_MUTEX(icc_bw_lock);
 static struct dentry *icc_debugfs_dir;
+
+static int aggregate_requests(struct icc_node *node);
+
+/*
+ * nabu: defer the icc_sync_state() vote update until the display driver has
+ * taken over from the bootloader splash and is voting its own bandwidth.
+ * Updating the bootloader's maximum votes too early leaves the still-scanning
+ * bootloader display as an unvoted DDR master and hangs the interconnect.
+ */
+#define NABU_ICC_SYNC_DELAY_MS	20000
+static atomic_t nabu_icc_sync_done = ATOMIC_INIT(0);
+
+static void icc_do_sync_state(struct work_struct *work)
+{
+	struct icc_provider *p;
+	struct icc_node *n;
+
+	mutex_lock(&icc_lock);
+	mutex_lock(&icc_bw_lock);
+	synced_state = true;
+	list_for_each_entry(p, &icc_providers, provider_list) {
+		struct icc_node *first = NULL;
+		bool changed = false;
+
+		/*
+		 * Drop the boot-time bandwidth floor and recompute the nodes that
+		 * carried it.  On this tree the qcom provider has no get_bw(), so
+		 * the floor is the INT_MAX sentinel from icc_node_add(), not a
+		 * measured bootloader value; keeping it would pin active votes at
+		 * maximum forever.
+		 *
+		 * Commit the shared qnoc voter only once per provider: per-node
+		 * commits would queue thousands of duplicate WAKE/SLEEP batches in
+		 * the RPMh batch_cache now that WAKE and SLEEP differ.
+		 */
+		list_for_each_entry(n, &p->nodes, node_list) {
+			if (!first)
+				first = n;
+			if (n->init_avg || n->init_peak) {
+				n->init_avg = 0;
+				n->init_peak = 0;
+				aggregate_requests(n);
+				changed = true;
+			}
+		}
+		if (changed && first)
+			p->set(first, first);
+	}
+	mutex_unlock(&icc_bw_lock);
+	mutex_unlock(&icc_lock);
+}
+static DECLARE_DELAYED_WORK(icc_sync_delayed_work, icc_do_sync_state);
 
 static void icc_summary_show_one(struct seq_file *s, struct icc_node *n)
 {
@@ -1196,8 +1251,6 @@ static int of_count_icc_providers(struct device_node *np)
 
 void icc_sync_state(struct device *dev)
 {
-	struct icc_provider *p;
-	struct icc_node *n;
 	static int count;
 
 	count++;
@@ -1205,22 +1258,11 @@ void icc_sync_state(struct device *dev)
 	if (count < providers_count)
 		return;
 
-	mutex_lock(&icc_lock);
-	mutex_lock(&icc_bw_lock);
-	synced_state = true;
-	list_for_each_entry(p, &icc_providers, provider_list) {
-		dev_dbg(p->dev, "interconnect provider is in synced state\n");
-		list_for_each_entry(n, &p->nodes, node_list) {
-			if (n->init_avg || n->init_peak) {
-				n->init_avg = 0;
-				n->init_peak = 0;
-				aggregate_requests(n);
-				p->set(n, n);
-			}
-		}
-	}
-	mutex_unlock(&icc_bw_lock);
-	mutex_unlock(&icc_lock);
+	if (atomic_cmpxchg(&nabu_icc_sync_done, 0, 1) != 0)
+		return;
+
+	schedule_delayed_work(&icc_sync_delayed_work,
+			      msecs_to_jiffies(NABU_ICC_SYNC_DELAY_MS));
 }
 EXPORT_SYMBOL_GPL(icc_sync_state);
 

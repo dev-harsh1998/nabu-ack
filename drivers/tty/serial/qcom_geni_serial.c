@@ -22,6 +22,7 @@
 #include <linux/serial.h>
 #include <linux/serial_core.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/tty.h>
 #include <linux/tty_flip.h>
 #include <dt-bindings/interconnect/qcom,icc.h>
@@ -844,6 +845,19 @@ static void qcom_geni_serial_stop_rx_dma(struct uart_port *uport)
 	if (done) {
 		writel(RX_EOT | RX_DMA_DONE,
 				uport->membase + SE_DMA_RX_IRQ_CLR);
+
+		/*
+		 * nabu: the DMA transfer can finish before the secondary
+		 * sequencer has actually retired the cancelled command.
+		 * Wait for it, abort if needed and clear the S status bits
+		 * so the UART engine is idle before clocks are turned off.
+		 */
+		qcom_geni_serial_poll_bit(uport, SE_GENI_S_IRQ_STATUS,
+				S_CMD_CANCEL_EN, true);
+		writel(readl(uport->membase + SE_GENI_S_IRQ_STATUS),
+				uport->membase + SE_GENI_S_IRQ_CLEAR);
+		if (qcom_geni_serial_secondary_active(uport))
+			qcom_geni_serial_abort_rx(uport);
 	} else {
 		qcom_geni_serial_abort_rx(uport);
 
@@ -1168,6 +1182,23 @@ static void qcom_geni_serial_shutdown(struct uart_port *uport)
 	qcom_geni_serial_stop_rx(uport);
 
 	qcom_geni_serial_cancel_tx_cmd(uport);
+
+	/*
+	 * nabu: make sure no DMA/sequencer interrupt or stale FSM state is
+	 * carried into a clock-off/suspend transition.  Otherwise the UART
+	 * protocol engine can reject the first TX command after resume.
+	 */
+	writel(0xffffffff, uport->membase + SE_GENI_M_IRQ_CLEAR);
+	writel(0xffffffff, uport->membase + SE_GENI_S_IRQ_CLEAR);
+	writel(0xffffffff, uport->membase + SE_DMA_TX_IRQ_CLR);
+	writel(0xffffffff, uport->membase + SE_DMA_RX_IRQ_CLR);
+	writel(1, uport->membase + SE_DMA_TX_FSM_RST);
+	writel(1, uport->membase + SE_DMA_RX_FSM_RST);
+	udelay(10);
+	writel(0xffffffff, uport->membase + SE_GENI_M_IRQ_CLEAR);
+	writel(0xffffffff, uport->membase + SE_GENI_S_IRQ_CLEAR);
+	writel(0xffffffff, uport->membase + SE_DMA_TX_IRQ_CLR);
+	writel(0xffffffff, uport->membase + SE_DMA_RX_IRQ_CLR);
 	uart_port_unlock_irq(uport);
 }
 
@@ -1890,6 +1921,17 @@ static int qcom_geni_serial_resume(struct device *dev)
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
 	struct uart_port *uport = &port->uport;
 	struct qcom_geni_private_data *private_data = uport->private_data;
+
+	/*
+	 * nabu: deep suspend powers down the QUP wrapper and loses the serial
+	 * engine configuration.  Make the next startup reprogram it instead of
+	 * trusting the stale port->setup flag.  Only do this when the port was
+	 * actually suspended for a platform mem entry; wakeup-armed ports and
+	 * s2idle resumes keep their existing setup.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_MEM &&
+	    !uart_console(uport) && uport->suspended)
+		port->setup = false;
 
 	ret = uart_resume_port(private_data->drv, uport);
 	if (console_suspend_enabled || !uart_console(uport))
