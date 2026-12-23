@@ -58,9 +58,7 @@
 };
 
 &pm8150b_adc {
-	/* Battery voltage: the only way to get a state of charge on this
-	 * tablet, since the PM8150B has no fuel gauge and the base DTS ships
-	 * no OCV table. */
+	/* Battery voltage channel used by ln8000 / auxiliary monitoring. */
 	channel@84 {
 		reg = <ADC5_VBAT_SNS>;
 		qcom,pre-scaling = <1 3>;
@@ -120,7 +118,6 @@
 	 * boot and restarts the SOC algorithm. Without it the hardware SOC
 	 * register reports a meaningless, near-full value.
 	 */
-	qcom,fg-force-load-profile;
 	qcom,fg-batt-capacity-mah = <8720>;
 	qcom,fg-profile-data = [
 		09 00 9B DB 1B D5 75 DA 68 D5 00 00 99 B5 42 83
