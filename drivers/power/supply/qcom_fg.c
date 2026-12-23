@@ -12,6 +12,7 @@
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/types.h>
@@ -818,7 +819,8 @@ static ssize_t hw_soc_show(struct device *dev, struct device_attribute *attr,
 
 	return sysfs_emit(buf,
 			  "hw_soc=%d sw_soc=%d charge_now_uah=%d current_ua=%d\n",
-			  pct, chip->soc_pct, chip->charge_now_uah, cur);
+			  pct, READ_ONCE(chip->soc_pct),
+			  READ_ONCE(chip->charge_now_uah), cur);
 }
 static DEVICE_ATTR_RO(hw_soc);
 
@@ -1345,7 +1347,7 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		val->intval = chip->batt_info->charge_full_design_uah;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
-		val->intval = chip->charge_now_uah;
+		val->intval = READ_ONCE(chip->charge_now_uah);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		val->intval = qcom_fg_design_uah(chip);
@@ -1355,7 +1357,7 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		 * Use the same nominal voltage as ENERGY_FULL, otherwise a full
 		 * pack at 4.4 V reports more energy than ENERGY_FULL.
 		 */
-		val->intval = (s64)chip->charge_now_uah * 3850000 / 1000000;
+		val->intval = (s64)READ_ONCE(chip->charge_now_uah) * 3850000 / 1000000;
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_FULL:
 		val->intval = (s64)qcom_fg_design_uah(chip) * 3850000 / 1000000;
@@ -1490,8 +1492,9 @@ static int qcom_fg_clear_ima(struct qcom_fg_chip *chip,
 
 	if (run_err_clr_seq) {
 		ret = qcom_fg_iacs_clear_sequence(chip);
-		if (!ret)
-			return -EAGAIN;
+		if (ret)
+			return ret;
+		return -EAGAIN;
 	}
 
 	return 0;
@@ -1716,21 +1719,22 @@ static int qcom_fg_gen4_set_address(struct qcom_fg_chip *chip, u16 word)
 /*
  * Gen4 SRAM transactions. The address register takes 16-bit word addresses
  * and the data registers hold 16-bit words, matching the vendor driver.
+ * Caller must hold chip->sram_lock.
  */
-static int qcom_fg_gen4_sram_rw(struct qcom_fg_chip *chip, bool write,
+#define GEN4_IMA_MAX_RETRIES		3
+
+static int __qcom_fg_gen4_sram_rw(struct qcom_fg_chip *chip, bool write,
 		u16 word, u8 offset, u8 *val, int len)
 {
 	u8 *ptr = val, num_bytes, byte_en, dummy = 0;
 	bool burst = (offset + len) > GEN4_BYTES_PER_WORD;
-	int ret, i;
+	int ret, rel_ret, i, retries = 0;
 
-	mutex_lock(&chip->sram_lock);
+	lockdep_assert_held(&chip->sram_lock);
 
 	ret = qcom_fg_gen4_mem_access(chip, true);
-	if (ret) {
-		mutex_unlock(&chip->sram_lock);
+	if (ret)
 		return ret;
-	}
 
 	ret = qcom_fg_sram_config_access(chip, write, burst);
 	if (ret) {
@@ -1789,8 +1793,34 @@ static int qcom_fg_gen4_sram_rw(struct qcom_fg_chip *chip, bool write,
 		}
 
 		ret = qcom_fg_clear_ima(chip, false);
-		if (ret && ret != -EAGAIN)
+		if (ret == -EAGAIN) {
+			if (++retries > GEN4_IMA_MAX_RETRIES) {
+				dev_err(chip->dev,
+					"IMA exception retries exhausted at word %u\n",
+					word);
+				goto release;
+			}
+			ret = qcom_fg_gen4_iacs_ready(chip);
+			if (ret)
+				goto release;
+			ret = qcom_fg_sram_config_access(chip, write,
+					(offset + len) > GEN4_BYTES_PER_WORD);
+			if (ret)
+				goto release;
+			ret = qcom_fg_gen4_iacs_ready(chip);
+			if (ret)
+				goto release;
+			ret = qcom_fg_gen4_set_address(chip, word);
+			if (ret)
+				goto release;
+			ret = qcom_fg_gen4_iacs_ready(chip);
+			if (ret)
+				goto release;
+			continue;
+		}
+		if (ret)
 			goto release;
+		retries = 0;
 
 		ptr += num_bytes;
 		len -= num_bytes;
@@ -1814,7 +1844,30 @@ static int qcom_fg_gen4_sram_rw(struct qcom_fg_chip *chip, bool write,
 	ret = 0;
 
 release:
-	qcom_fg_gen4_mem_access(chip, false);
+	rel_ret = qcom_fg_gen4_mem_access(chip, false);
+	if (rel_ret) {
+		dev_err(chip->dev, "failed to release FG SRAM access: %d\n",
+			rel_ret);
+		if (!ret)
+			ret = rel_ret;
+	}
+	return ret;
+}
+
+static int qcom_fg_gen4_sram_rw(struct qcom_fg_chip *chip, bool write,
+		u16 word, u8 offset, u8 *val, int len)
+{
+	int ret;
+
+	if (offset >= GEN4_BYTES_PER_WORD || len < 0)
+		return -EINVAL;
+	if (!len)
+		return 0;
+	if (!val)
+		return -EINVAL;
+
+	mutex_lock(&chip->sram_lock);
+	ret = __qcom_fg_gen4_sram_rw(chip, write, word, offset, val, len);
 	mutex_unlock(&chip->sram_lock);
 	return ret;
 }
@@ -1837,14 +1890,19 @@ static int qcom_fg_gen4_sram_masked_write(struct qcom_fg_chip *chip,
 	u8 reg;
 	int ret;
 
-	ret = qcom_fg_gen4_sram_read(chip, word, offset, &reg, 1);
-	if (ret)
-		return ret;
+	if (offset >= GEN4_BYTES_PER_WORD)
+		return -EINVAL;
 
-	reg &= ~mask;
-	reg |= val & mask;
+	mutex_lock(&chip->sram_lock);
+	ret = __qcom_fg_gen4_sram_rw(chip, false, word, offset, &reg, 1);
+	if (!ret) {
+		reg &= ~mask;
+		reg |= val & mask;
+		ret = __qcom_fg_gen4_sram_rw(chip, true, word, offset, &reg, 1);
+	}
+	mutex_unlock(&chip->sram_lock);
 
-	return qcom_fg_gen4_sram_write(chip, word, offset, &reg, 1);
+	return ret;
 }
 
 /* Encode and store a value using a vendor SRAM parameter scaling. */
@@ -1867,26 +1925,60 @@ static int qcom_fg_gen4_sram_encode(struct qcom_fg_chip *chip, u16 word,
 static int qcom_fg_gen4_restart(struct qcom_fg_chip *chip)
 {
 	u8 val;
-	int ret, i;
+	bool was_ready;
+	int ret, clear_ret, i;
+
+	ret = qcom_fg_read(chip, &val, BATT_SOC_INT_RT_STS, 1);
+	if (ret)
+		return ret;
+	was_ready = !!(val & SOC_READY_BIT);
 
 	ret = qcom_fg_masked_write(chip, BATT_SOC_RESTART, RESTART_GO_BIT,
 			RESTART_GO_BIT);
 	if (ret)
 		return ret;
 
-	for (i = 0; i < 100; i++) {
+	/*
+	 * If SOC_READY_BIT was already asserted (e.g. second back-to-back
+	 * restart), wait briefly for hardware to deassert it before polling
+	 * for the new ready transition.
+	 */
+	if (was_ready) {
+		for (i = 0; i < 25; i++) {
+			ret = qcom_fg_read(chip, &val, BATT_SOC_INT_RT_STS, 1);
+			if (ret)
+				goto clear_go;
+			if (!(val & SOC_READY_BIT))
+				break;
+			usleep_range(2000, 3000);
+		}
+	}
+
+	for (i = 0; i < 150; i++) {
 		ret = qcom_fg_read(chip, &val, BATT_SOC_INT_RT_STS, 1);
 		if (ret)
-			break;
+			goto clear_go;
 		if (val & SOC_READY_BIT)
 			break;
 		msleep(10);
 	}
 
-	if (i == 100)
+	if (i == 150) {
 		dev_warn(chip->dev, "SOC ready timed out\n");
+		ret = -ETIMEDOUT;
+	}
 
-	return qcom_fg_masked_write(chip, BATT_SOC_RESTART, RESTART_GO_BIT, 0);
+clear_go:
+	clear_ret = qcom_fg_masked_write(chip, BATT_SOC_RESTART,
+			RESTART_GO_BIT, 0);
+	if (clear_ret) {
+		dev_err(chip->dev, "failed to clear RESTART_GO_BIT: %d\n",
+			clear_ret);
+		if (!ret)
+			ret = clear_ret;
+	}
+
+	return ret;
 }
 
 static int qcom_fg_gen4_write_params(struct qcom_fg_chip *chip)
@@ -1981,7 +2073,7 @@ static int qcom_fg_gen4_load_profile(struct qcom_fg_chip *chip, bool *loaded)
 	struct device_node *np = chip->dev->of_node;
 	const u8 *profile;
 	u8 val, zero[2] = {};
-	int plen, ret;
+	int plen = 0, ret;
 
 	*loaded = false;
 	profile = of_get_property(np, "qcom,fg-profile-data", &plen);
@@ -2012,7 +2104,12 @@ static int qcom_fg_gen4_load_profile(struct qcom_fg_chip *chip, bool *loaded)
 		dev_dbg(chip->dev,
 			"profile integrity probe: rc=%d value=%#x\n", rc,
 			integrity);
-		if (!rc && (integrity & PROFILE_LOAD_BIT)) {
+		if (rc) {
+			dev_err(chip->dev,
+				"failed to read profile integrity: %d\n", rc);
+			return rc;
+		}
+		if (integrity & PROFILE_LOAD_BIT) {
 			dev_info(chip->dev,
 				 "battery profile already present (integrity=%#x), keeping gauge state\n",
 				 integrity);
@@ -2042,27 +2139,38 @@ static int qcom_fg_gen4_load_profile(struct qcom_fg_chip *chip, bool *loaded)
 	ret = qcom_fg_gen4_sram_write(chip, FIRST_LOG_CURRENT_WORD,
 			FIRST_LOG_CURRENT_OFFSET, zero, 2);
 	if (ret)
-		return ret;
+		goto err_clear_sys_cfg;
 
 	/* Mark the profile valid and ask the gauge to restart. */
 	val = PROFILE_LOAD_BIT | HLOS_RESTART_BIT;
 	ret = qcom_fg_gen4_sram_write(chip, PROFILE_INTEGRITY_WORD,
 			PROFILE_INTEGRITY_OFFSET, &val, 1);
 	if (ret)
-		return ret;
+		goto err_clear_sys_cfg;
 
 	ret = qcom_fg_gen4_restart(chip);
 	if (ret)
-		return ret;
+		goto err_clear_integrity;
 
 	ret = qcom_fg_gen4_sram_masked_write(chip, SYS_CONFIG_WORD,
 			SYS_CONFIG_OFFSET, BIT(0), 0);
 	if (ret)
-		return ret;
+		goto err_clear_integrity;
 
 	*loaded = true;
 	dev_info(chip->dev, "battery profile loaded, gauge restarted\n");
 	return 0;
+
+err_clear_integrity:
+	if (qcom_fg_gen4_sram_masked_write(chip, PROFILE_INTEGRITY_WORD,
+			PROFILE_INTEGRITY_OFFSET,
+			PROFILE_LOAD_BIT | HLOS_RESTART_BIT, 0))
+		dev_warn(chip->dev, "failed to clear profile integrity after error\n");
+err_clear_sys_cfg:
+	if (qcom_fg_gen4_sram_masked_write(chip, SYS_CONFIG_WORD,
+			SYS_CONFIG_OFFSET, BIT(0), 0))
+		dev_warn(chip->dev, "failed to clear SYS_CONFIG side-load bit\n");
+	return ret;
 }
 
 /*
@@ -2075,18 +2183,44 @@ static int qcom_fg_gen4_load_profile(struct qcom_fg_chip *chip, bool *loaded)
  * (148 mAh in -> +6% of 8720 mAh).  Seed it with the pack's design capacity;
  * the algorithm keeps maintaining it from there.
  */
-static int qcom_fg_gen4_seed_capacity(struct qcom_fg_chip *chip)
+static int qcom_fg_gen4_seed_capacity(struct qcom_fg_chip *chip, bool force)
 {
 	struct device_node *np = chip->dev->of_node;
 	u16 cap_mah = 8720;
+	u8 buf[2];
 	u32 v;
 	int ret;
 
-	if (!of_property_read_u32(np, "qcom,fg-batt-capacity-mah", &v))
+	if (!of_property_read_u32(np, "qcom,fg-batt-capacity-mah", &v) &&
+	    v > 0 && v <= U16_MAX)
 		cap_mah = v;
 
+	if (!force) {
+		u16 cur;
+
+		ret = qcom_fg_gen4_sram_read(chip, FG4_ACT_BATT_CAP_WORD, 0,
+					     buf, sizeof(buf));
+		if (ret)
+			return ret;
+
+		cur = buf[0] | ((u16)buf[1] << 8);
+		if ((u32)cur >= cap_mah / 2 &&
+		    (u32)cur <= (u32)cap_mah + cap_mah / 2) {
+			dev_info(chip->dev,
+				 "keeping learned gauge capacity %u mAh (design %u mAh)\n",
+				 cur, cap_mah);
+			return 0;
+		}
+		dev_info(chip->dev,
+			 "gauge capacity %u mAh out of range, re-seeding to %u mAh\n",
+			 cur, cap_mah);
+	}
+
+	buf[0] = cap_mah & 0xff;
+	buf[1] = cap_mah >> 8;
+
 	ret = qcom_fg_gen4_sram_write(chip, FG4_ACT_BATT_CAP_WORD, 0,
-				      (u8 *)&cap_mah, 2);
+				      buf, sizeof(buf));
 	if (!ret)
 		dev_info(chip->dev, "gauge capacity seeded to %u mAh\n",
 			 cap_mah);
@@ -2105,12 +2239,12 @@ static int qcom_fg_gen4_write_esr_thresh(struct qcom_fg_chip *chip)
 {
 	struct device_node *np = chip->dev->of_node;
 	u32 ma = FG4_ESR_PULSE_DEFAULT_MA;
+	u64 scaled;
 	u8 raw;
 
 	of_property_read_u32(np, "qcom,fg-esr-pulse-thresh-ma", &ma);
-	raw = DIV_ROUND_CLOSEST(ma * FG4_ESR_PULSE_NUMR, FG4_ESR_PULSE_DENR);
-	if (!raw)
-		raw = 1;
+	scaled = DIV_ROUND_CLOSEST_ULL((u64)ma * FG4_ESR_PULSE_NUMR, FG4_ESR_PULSE_DENR);
+	raw = clamp_t(u64, scaled, 1, U8_MAX);
 
 	return qcom_fg_gen4_sram_write(chip, FG4_ESR_PULSE_THRESH_WORD,
 				       1, &raw, 1);
@@ -2151,6 +2285,7 @@ static void qcom_fg_soc_update(struct qcom_fg_chip *chip)
 	s64 now = ktime_get_boottime_ns();
 	s64 dt_ns = now - chip->soc_last_ns;
 	s32 design = qcom_fg_design_uah(chip);
+	s32 charge = READ_ONCE(chip->charge_now_uah);
 	int cur_ua = 0, hw_pct = 0, pct;
 	s32 target, step;
 
@@ -2159,7 +2294,7 @@ static void qcom_fg_soc_update(struct qcom_fg_chip *chip)
 	if (dt_ns > 0 && dt_ns <= 120 * NSEC_PER_SEC &&
 	    !chip->ops->get_current(chip, &cur_ua)) {
 		/* get_current() reports positive while discharging */
-		chip->charge_now_uah -=
+		charge -=
 			(s32)((s64)cur_ua * dt_ns / (3600LL * NSEC_PER_SEC));
 	}
 
@@ -2170,10 +2305,11 @@ static void qcom_fg_soc_update(struct qcom_fg_chip *chip)
 
 	target = (s32)((s64)design * clamp(hw_pct, 0, 100) / 100);
 	step = abs(cur_ua) < NABU_SOC_REST_UA ? 8 : 32;
-	chip->charge_now_uah += (target - chip->charge_now_uah) / step;
-	chip->charge_now_uah = clamp(chip->charge_now_uah, 0, design);
+	charge += (target - charge) / step;
+	charge = clamp(charge, 0, design);
+	WRITE_ONCE(chip->charge_now_uah, charge);
 
-	pct = DIV_ROUND_CLOSEST((s64)chip->charge_now_uah * 100, design);
+	pct = DIV_ROUND_CLOSEST((s64)charge * 100, design);
 	WRITE_ONCE(chip->soc_pct, clamp(pct, 0, 100));
 }
 
@@ -2196,7 +2332,7 @@ static void qcom_fg_soc_init(struct qcom_fg_chip *chip)
 		pct = 50;
 
 	pct = clamp(pct, 0, 100);
-	chip->charge_now_uah = (s32)((s64)design * pct / 100);
+	WRITE_ONCE(chip->charge_now_uah, (s32)((s64)design * pct / 100));
 	chip->soc_last_ns = ktime_get_boottime_ns();
 	WRITE_ONCE(chip->soc_pct, pct);
 
@@ -2210,14 +2346,19 @@ static int qcom_fg_gen4_write_ki_threshs(struct qcom_fg_chip *chip)
 	struct device_node *np = chip->dev->of_node;
 	u32 lo_med = FG4_KI_THR_LO_MED_DEFAULT_MA;
 	u32 med_hi = FG4_KI_THR_MED_HI_DEFAULT_MA;
+	u64 lo_scaled, hi_scaled;
 	u8 lo_raw, hi_raw;
 	int ret;
 
 	of_property_read_u32(np, "qcom,ki-coeff-chg-low-med-thresh-ma", &lo_med);
 	of_property_read_u32(np, "qcom,ki-coeff-chg-med-hi-thresh-ma", &med_hi);
 
-	lo_raw = DIV_ROUND_CLOSEST(lo_med * FG4_KI_THR_NUMR, FG4_KI_THR_DENR);
-	hi_raw = DIV_ROUND_CLOSEST(med_hi * FG4_KI_THR_NUMR, FG4_KI_THR_DENR);
+	lo_scaled = DIV_ROUND_CLOSEST_ULL((u64)lo_med * FG4_KI_THR_NUMR,
+					  FG4_KI_THR_DENR);
+	hi_scaled = DIV_ROUND_CLOSEST_ULL((u64)med_hi * FG4_KI_THR_NUMR,
+					  FG4_KI_THR_DENR);
+	lo_raw = clamp_t(u64, lo_scaled, 0, U8_MAX);
+	hi_raw = clamp_t(u64, hi_scaled, 0, U8_MAX);
 
 	ret = qcom_fg_gen4_sram_write(chip, FG4_KI_THR_LO_MED_WORD,
 				      FG4_KI_THR_LO_MED_OFFSET, &lo_raw, 1);
@@ -2253,7 +2394,7 @@ static int qcom_fg_gen4_configure(struct qcom_fg_chip *chip)
 		dev_warn(chip->dev, "failed to write ESR pulse threshold: %d\n",
 			 ret);
 
-	ret = qcom_fg_gen4_seed_capacity(chip);
+	ret = qcom_fg_gen4_seed_capacity(chip, reloaded);
 	if (ret)
 		dev_warn(chip->dev, "failed to seed battery capacity: %d\n",
 			 ret);
@@ -2275,8 +2416,16 @@ static int qcom_fg_gen4_configure(struct qcom_fg_chip *chip)
 		if (ret)
 			dev_warn(chip->dev, "failed to restart gauge: %d\n", ret);
 
-		/* In case the restart reset the learned-capacity word. */
-		ret = qcom_fg_gen4_seed_capacity(chip);
+		/* Re-apply model parameters in case the restart reset them. */
+		ret = qcom_fg_gen4_write_ki_threshs(chip);
+		if (ret)
+			dev_warn(chip->dev,
+				 "failed to rewrite KI thresholds: %d\n", ret);
+		ret = qcom_fg_gen4_write_esr_thresh(chip);
+		if (ret)
+			dev_warn(chip->dev,
+				 "failed to rewrite ESR pulse threshold: %d\n", ret);
+		ret = qcom_fg_gen4_seed_capacity(chip, true);
 		if (ret)
 			dev_warn(chip->dev,
 				 "failed to re-seed battery capacity: %d\n", ret);
@@ -2445,22 +2594,6 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		}
 	}
 
-	/* Get soc-delta IRQ */
-	irq = of_irq_get_byname(pdev->dev.of_node, "soc-delta");
-	if (irq < 0) {
-		dev_err(&pdev->dev, "Failed to get irq soc-delta byname: %d\n",
-			irq);
-		return irq;
-	}
-
-	ret = devm_request_threaded_irq(chip->dev, irq, NULL,
-					qcom_fg_handle_soc_delta,
-					IRQF_ONESHOT, "soc-delta", chip);
-	if (ret < 0) {
-		dev_err(&pdev->dev, "Failed to request soc-delta IRQ: %d\n", ret);
-		return ret;
-	}
-
 	/* Optional: Get charger power supply for status checking */
 	chip->chg_psy = power_supply_get_by_reference(dev_fwnode(chip->dev),
 						      "power-supplies");
@@ -2488,6 +2621,26 @@ static int qcom_fg_probe(struct platform_device *pdev)
 			dev_warn(chip->dev,
 				 "PM8150B fuel gauge profile setup failed: %d\n",
 				 ret);
+	}
+
+	/* Get soc-delta IRQ after gauge profile/restarts have settled */
+	irq = of_irq_get_byname(pdev->dev.of_node, "soc-delta");
+	if (irq < 0) {
+		dev_err(&pdev->dev, "Failed to get irq soc-delta byname: %d\n",
+			irq);
+		if (chip->chg_psy)
+			power_supply_put(chip->chg_psy);
+		return irq;
+	}
+
+	ret = devm_request_threaded_irq(chip->dev, irq, NULL,
+					qcom_fg_handle_soc_delta,
+					IRQF_ONESHOT, "soc-delta", chip);
+	if (ret < 0) {
+		dev_err(&pdev->dev, "Failed to request soc-delta IRQ: %d\n", ret);
+		if (chip->chg_psy)
+			power_supply_put(chip->chg_psy);
+		return ret;
 	}
 
 	if (chip->chg_psy) {
@@ -2568,6 +2721,34 @@ static void qcom_fg_remove(struct platform_device *pdev)
 	return;
 }
 
+static int qcom_fg_suspend(struct device *dev)
+{
+	struct qcom_fg_chip *chip = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&chip->soc_work);
+	if (chip->chg_psy)
+		cancel_delayed_work_sync(&chip->status_changed_work);
+
+	return 0;
+}
+
+static int qcom_fg_resume(struct device *dev)
+{
+	struct qcom_fg_chip *chip = dev_get_drvdata(dev);
+
+	/*
+	 * Reset the integration timestamp so a short (<120 s) suspend does
+	 * not integrate post-resume wake current across the sleep interval;
+	 * the hardware SOC anchor reconciles sleep drain.
+	 */
+	chip->soc_last_ns = ktime_get_boottime_ns();
+	schedule_delayed_work(&chip->soc_work, msecs_to_jiffies(1000));
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(qcom_fg_pm_ops, qcom_fg_suspend, qcom_fg_resume);
+
 static const struct of_device_id fg_match_id_table[] = {
 	{ .compatible = "qcom,pmi8994-fg", .data = &ops_fg },
 	{ .compatible = "qcom,pmi8998-fg", .data = &ops_fg_gen3 },
@@ -2582,6 +2763,7 @@ static struct platform_driver qcom_fg_driver = {
 	.driver = {
 		.name = "qcom-fg",
 		.of_match_table = fg_match_id_table,
+		.pm = pm_sleep_ptr(&qcom_fg_pm_ops),
 	},
 };
 
