@@ -10,17 +10,18 @@
 #include <linux/acpi.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
-#include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/slab.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/soc/qcom/geni-se.h>
+#include <linux/spinlock.h>
 
 /**
  * DOC: Overview
@@ -101,6 +102,7 @@ struct geni_wrapper {
 	void __iomem *base;
 	struct clk_bulk_data clks[MAX_CLKS];
 	unsigned int num_clks;
+	spinlock_t lock;
 };
 
 /**
@@ -358,20 +360,32 @@ void geni_se_init(struct geni_se *se, u32 rx_wm, u32 rx_rfr)
 	 * common SE control state that was programmed by the boot firmware.
 	 * Restore it before the protocol driver (re)initialises the engine.
 	 * Earlycon builds a zeroed geni_se with only se.base set and must keep
-	 * the old path without wrapper access or sleeping.
+	 * the old path without wrapper access or DMA FSM resets.
 	 */
 	if (se->wrapper) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&se->wrapper->lock, flags);
 		geni_setbits32(se->wrapper->base + QUPV3_COMMON_CFG,
 			       FAST_SWITCH_TO_HIGH_DISABLE);
 		geni_setbits32(se->wrapper->base + QUPV3_SE_AHB_M_CFG,
 			       AHB_M_CLK_CGC_ON);
 		geni_setbits32(se->wrapper->base + QUPV3_COMMON_CGC_CTRL,
 			       COMMON_CSR_SLV_CLK_CGC_ON);
+		spin_unlock_irqrestore(&se->wrapper->lock, flags);
+
+		/*
+		 * Keep SE/DMA interrupts masked while resetting the DMA FSMs
+		 * so TX_RESET_DONE / RX_RESET_DONE cannot trigger a level IRQ
+		 * storm before status bits are cleared.
+		 */
+		writel_relaxed(0, se->base + SE_IRQ_EN);
+		writel_relaxed(0, se->base + SE_GSI_EVENT_EN);
+		writel_relaxed(0xffffffff, se->base + SE_DMA_TX_IRQ_EN_CLR);
+		writel_relaxed(0xffffffff, se->base + SE_DMA_RX_IRQ_EN_CLR);
 	}
 
-	geni_se_irq_clear(se);
 	geni_se_io_init(se->base);
-	geni_se_io_set_mode(se->base);
 
 	if (se->wrapper) {
 		/* These were only programmed by the firmware-load path before. */
@@ -389,7 +403,10 @@ void geni_se_init(struct geni_se *se, u32 rx_wm, u32 rx_rfr)
 		writel(0xffffffff, se->base + SE_DMA_RX_IRQ_CLR);
 		writel(1, se->base + SE_DMA_TX_FSM_RST);
 		writel(1, se->base + SE_DMA_RX_FSM_RST);
-		usleep_range(1000, 2000);
+		readl_poll_timeout_atomic(se->base + SE_DMA_TX_IRQ_STAT, val,
+					  val & TX_RESET_DONE, 10, 2000);
+		readl_poll_timeout_atomic(se->base + SE_DMA_RX_IRQ_STAT, val,
+					  val & RX_RESET_DONE, 10, 2000);
 		writel(0xffffffff, se->base + SE_DMA_TX_IRQ_CLR);
 		writel(0xffffffff, se->base + SE_DMA_RX_IRQ_CLR);
 		writel(0, se->base + SE_DMA_TX_PTR_L);
@@ -400,9 +417,13 @@ void geni_se_init(struct geni_se *se, u32 rx_wm, u32 rx_rfr)
 		writel(0, se->base + SE_DMA_RX_PTR_H);
 		writel(0, se->base + SE_DMA_RX_ATTR);
 		writel(0, se->base + SE_DMA_RX_LEN);
-
-		geni_enable_interrupts(se);
 	}
+
+	geni_se_irq_clear(se);
+	geni_se_io_set_mode(se->base);
+
+	if (se->wrapper)
+		geni_enable_interrupts(se);
 
 	writel_relaxed(rx_wm, se->base + SE_GENI_RX_WATERMARK_REG);
 	writel_relaxed(rx_rfr, se->base + SE_GENI_RX_RFR_WATERMARK_REG);
@@ -499,7 +520,7 @@ void geni_se_select_mode(struct geni_se *se, enum geni_se_xfer_mode mode)
 		geni_se_select_fifo_mode(se);
 		break;
 	case GENI_SE_DMA:
-		geni_setbits32(se->base + SE_FIFO_IF_DISABLE,
+		geni_clrbits32(se->base + SE_FIFO_IF_DISABLE,
 			       FIFO_IF_DISABLE);
 		geni_se_select_dma_mode(se);
 		break;
@@ -1426,6 +1447,7 @@ static int geni_se_probe(struct platform_device *pdev)
 	if (!wrapper)
 		return -ENOMEM;
 
+	spin_lock_init(&wrapper->lock);
 	wrapper->dev = dev;
 	wrapper->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(wrapper->base))

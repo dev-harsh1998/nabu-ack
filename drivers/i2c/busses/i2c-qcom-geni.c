@@ -16,6 +16,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/soc/qcom/geni-se.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/units.h>
 
 #define SE_I2C_TX_TRANS_LEN		0x26c
@@ -100,6 +101,7 @@ struct geni_i2c_dev {
 	bool no_dma;
 	bool gpi_mode;
 	bool abort_done;
+	bool need_reinit;
 };
 
 struct geni_i2c_desc {
@@ -1013,6 +1015,27 @@ static int __maybe_unused geni_i2c_runtime_resume(struct device *dev)
 	if (ret)
 		goto out_clk_disable;
 
+	/*
+	 * nabu: deep suspend powers down the QUP wrapper and loses the serial
+	 * engine setup.  Reinitialize it here while clocks are on and gi2c->irq
+	 * is still masked.
+	 */
+	if (gi2c->need_reinit) {
+		gi2c->need_reinit = false;
+		if (gi2c->gpi_mode) {
+			u32 rx_depth = geni_se_get_rx_fifo_depth(&gi2c->se);
+
+			geni_se_init(&gi2c->se,
+				     rx_depth > 2 ? rx_depth - 3 : 0,
+				     rx_depth > 2 ? rx_depth - 2 : 0);
+			geni_se_select_mode(&gi2c->se, GENI_GPI_DMA);
+		} else {
+			geni_se_init(&gi2c->se, gi2c->tx_wm, gi2c->tx_wm + 1);
+			geni_se_config_packing(&gi2c->se, BITS_PER_BYTE,
+					       PACKING_BYTES_PW, true, true, true);
+		}
+	}
+
 	enable_irq(gi2c->irq);
 	gi2c->suspended = 0;
 
@@ -1044,6 +1067,9 @@ static int __maybe_unused geni_i2c_suspend_noirq(struct device *dev)
 static int __maybe_unused geni_i2c_resume_noirq(struct device *dev)
 {
 	struct geni_i2c_dev *gi2c = dev_get_drvdata(dev);
+
+	if (pm_suspend_target_state == PM_SUSPEND_MEM)
+		gi2c->need_reinit = true;
 
 	i2c_mark_adapter_resumed(&gi2c->adap);
 	return 0;

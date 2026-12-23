@@ -852,8 +852,8 @@ static void qcom_geni_serial_stop_rx_dma(struct uart_port *uport)
 		 * Wait for it, abort if needed and clear the S status bits
 		 * so the UART engine is idle before clocks are turned off.
 		 */
-		qcom_geni_serial_poll_bit(uport, SE_GENI_S_IRQ_STATUS,
-				S_CMD_CANCEL_EN, true);
+		qcom_geni_serial_poll_bit(uport, SE_GENI_STATUS,
+				S_GENI_CMD_ACTIVE, false);
 		writel(readl(uport->membase + SE_GENI_S_IRQ_STATUS),
 				uport->membase + SE_GENI_S_IRQ_CLEAR);
 		if (qcom_geni_serial_secondary_active(uport))
@@ -1175,6 +1175,8 @@ static int setup_fifos(struct qcom_geni_serial_port *port)
 
 static void qcom_geni_serial_shutdown(struct uart_port *uport)
 {
+	u32 val;
+
 	disable_irq(uport->irq);
 
 	uart_port_lock_irq(uport);
@@ -1188,13 +1190,17 @@ static void qcom_geni_serial_shutdown(struct uart_port *uport)
 	 * carried into a clock-off/suspend transition.  Otherwise the UART
 	 * protocol engine can reject the first TX command after resume.
 	 */
-	writel(0xffffffff, uport->membase + SE_GENI_M_IRQ_CLEAR);
-	writel(0xffffffff, uport->membase + SE_GENI_S_IRQ_CLEAR);
-	writel(0xffffffff, uport->membase + SE_DMA_TX_IRQ_CLR);
-	writel(0xffffffff, uport->membase + SE_DMA_RX_IRQ_CLR);
-	writel(1, uport->membase + SE_DMA_TX_FSM_RST);
-	writel(1, uport->membase + SE_DMA_RX_FSM_RST);
-	udelay(10);
+	if (readl(uport->membase + SE_GENI_DMA_MODE_EN)) {
+		writel(0xffffffff, uport->membase + SE_DMA_TX_IRQ_CLR);
+		writel(0xffffffff, uport->membase + SE_DMA_RX_IRQ_CLR);
+		writel(1, uport->membase + SE_DMA_TX_FSM_RST);
+		writel(1, uport->membase + SE_DMA_RX_FSM_RST);
+		readl_poll_timeout_atomic(uport->membase + SE_DMA_TX_IRQ_STAT,
+					  val, val & TX_RESET_DONE, 10, 1000);
+		readl_poll_timeout_atomic(uport->membase + SE_DMA_RX_IRQ_STAT,
+					  val, val & RX_RESET_DONE, 10, 1000);
+	}
+
 	writel(0xffffffff, uport->membase + SE_GENI_M_IRQ_CLEAR);
 	writel(0xffffffff, uport->membase + SE_GENI_S_IRQ_CLEAR);
 	writel(0xffffffff, uport->membase + SE_DMA_TX_IRQ_CLR);
@@ -1912,6 +1918,11 @@ static int qcom_geni_serial_suspend(struct device *dev)
 	if (ret && irq_masked)
 		enable_irq(uport->irq);
 
+	if (!ret && !uart_console(uport) && !uport->suspended) {
+		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ACTIVE_ONLY);
+		geni_icc_set_bw(&port->se);
+	}
+
 	return ret;
 }
 
@@ -1921,6 +1932,7 @@ static int qcom_geni_serial_resume(struct device *dev)
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
 	struct uart_port *uport = &port->uport;
 	struct qcom_geni_private_data *private_data = uport->private_data;
+	bool was_unsuspended = !uart_console(uport) && !uport->suspended;
 
 	/*
 	 * nabu: deep suspend powers down the QUP wrapper and loses the serial
@@ -1937,7 +1949,7 @@ static int qcom_geni_serial_resume(struct device *dev)
 	if (console_suspend_enabled || !uart_console(uport))
 		enable_irq(uport->irq);
 
-	if (uart_console(uport)) {
+	if (uart_console(uport) || was_unsuspended) {
 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);
 		geni_icc_set_bw(&port->se);
 	}

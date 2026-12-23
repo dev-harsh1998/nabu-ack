@@ -85,6 +85,7 @@ static void icc_do_sync_state(struct work_struct *work)
 	}
 	mutex_unlock(&icc_bw_lock);
 	mutex_unlock(&icc_lock);
+	pr_info("interconnect: boot bandwidth floor cleared\n");
 }
 static DECLARE_DELAYED_WORK(icc_sync_delayed_work, icc_do_sync_state);
 
@@ -1251,18 +1252,18 @@ static int of_count_icc_providers(struct device_node *np)
 
 void icc_sync_state(struct device *dev)
 {
-	static int count;
+	static atomic_t count = ATOMIC_INIT(0);
 
-	count++;
-
-	if (count < providers_count)
+	if (atomic_inc_return(&count) < providers_count)
 		return;
 
 	if (atomic_cmpxchg(&nabu_icc_sync_done, 0, 1) != 0)
 		return;
 
-	schedule_delayed_work(&icc_sync_delayed_work,
-			      msecs_to_jiffies(NABU_ICC_SYNC_DELAY_MS));
+	pr_info("interconnect: all %d providers synced, deferring vote update by %u ms\n",
+		providers_count, NABU_ICC_SYNC_DELAY_MS);
+	queue_delayed_work(system_freezable_wq, &icc_sync_delayed_work,
+			   msecs_to_jiffies(NABU_ICC_SYNC_DELAY_MS));
 }
 EXPORT_SYMBOL_GPL(icc_sync_state);
 

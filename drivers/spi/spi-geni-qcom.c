@@ -99,6 +99,8 @@ struct spi_geni_master {
 	int irq;
 	bool cs_flag;
 	bool abort_failed;
+	bool initialized;
+	bool gpi_mode;
 	struct dma_chan *tx;
 	struct dma_chan *rx;
 	int cur_xfer_mode;
@@ -659,7 +661,7 @@ static int spi_geni_init(struct spi_geni_master *mas)
 	struct geni_se *se = &mas->se;
 	unsigned int proto, major, minor, ver;
 	u32 spi_tx_cfg, fifo_disable;
-	int ret = -ENXIO;
+	int ret;
 
 	ret = pm_runtime_resume_and_get(mas->dev);
 	if (ret) {
@@ -672,6 +674,7 @@ static int spi_geni_init(struct spi_geni_master *mas)
 	if (spi->target) {
 		if (proto != GENI_SE_SPI_SLAVE) {
 			dev_err(mas->dev, "Invalid proto %d\n", proto);
+			ret = -ENXIO;
 			goto out_pm;
 		}
 		spi_slv_setup(mas);
@@ -683,6 +686,7 @@ static int spi_geni_init(struct spi_geni_master *mas)
 		}
 	} else if (proto != GENI_SE_SPI) {
 		dev_err(mas->dev, "Invalid proto %d\n", proto);
+		ret = -ENXIO;
 		goto out_pm;
 	}
 	mas->tx_fifo_depth = geni_se_get_tx_fifo_depth(se);
@@ -706,12 +710,16 @@ static int spi_geni_init(struct spi_geni_master *mas)
 	else
 		mas->oversampling = 1;
 
-	fifo_disable = readl(se->base + GENI_IF_DISABLE_RO) & FIFO_IF_DISABLE;
+	if (mas->initialized)
+		fifo_disable = mas->gpi_mode ? 1 : 0;
+	else
+		fifo_disable = readl(se->base + GENI_IF_DISABLE_RO) & FIFO_IF_DISABLE;
 	switch (fifo_disable) {
 	case 1:
 		ret = spi_geni_grab_gpi_chan(mas);
 		if (!ret) { /* success case */
 			mas->cur_xfer_mode = GENI_GPI_DMA;
+			mas->gpi_mode = true;
 			geni_se_select_mode(se, GENI_GPI_DMA);
 			dev_dbg(mas->dev, "Using GPI DMA mode for SPI\n");
 			break;
@@ -727,6 +735,7 @@ static int spi_geni_init(struct spi_geni_master *mas)
 
 	case 0:
 		mas->cur_xfer_mode = GENI_SE_FIFO;
+		mas->gpi_mode = false;
 		geni_se_select_mode(se, GENI_SE_FIFO);
 		/* setup_fifo_params assumes that these registers start with a zero value */
 		writel(0, se->base + SE_SPI_LOOPBACK);
@@ -744,6 +753,8 @@ static int spi_geni_init(struct spi_geni_master *mas)
 		spi_tx_cfg &= ~CS_TOGGLE;
 		writel(spi_tx_cfg, se->base + SE_SPI_TRANS_CFG);
 	}
+
+	mas->initialized = true;
 
 out_pm:
 	pm_runtime_put(mas->dev);
@@ -1245,9 +1256,13 @@ static int __maybe_unused spi_geni_resume(struct device *dev)
 	 * the controller starts queueing transfers again.
 	 */
 	if (pm_suspend_target_state == PM_SUSPEND_MEM) {
+		disable_irq(mas->irq);
 		mas->cur_speed_hz = 0;
 		mas->last_mode = ~0U;
+		mas->cur_bits_per_word = 0;
+		mas->cs_flag = false;
 		ret = spi_geni_init(mas);
+		enable_irq(mas->irq);
 		if (ret) {
 			dev_err(dev, "Failed to reinitialize SPI after resume: %d\n",
 				ret);
