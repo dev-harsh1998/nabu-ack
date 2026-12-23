@@ -757,7 +757,8 @@ static int spi_geni_init(struct spi_geni_master *mas)
 	mas->initialized = true;
 
 out_pm:
-	pm_runtime_put(mas->dev);
+	pm_runtime_mark_last_busy(mas->dev);
+	pm_runtime_put_autosuspend(mas->dev);
 	return ret;
 }
 
@@ -977,13 +978,14 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 	struct spi_controller *spi = data;
 	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
 	struct geni_se *se = &mas->se;
-	u32 m_irq, dma_tx_status, dma_rx_status;
+	u32 m_irq, s_irq, dma_tx_status, dma_rx_status;
 
 	m_irq = readl(se->base + SE_GENI_M_IRQ_STATUS);
+	s_irq = readl_relaxed(se->base + SE_GENI_S_IRQ_STATUS);
 	dma_tx_status = readl_relaxed(se->base + SE_DMA_TX_IRQ_STAT);
 	dma_rx_status = readl_relaxed(se->base + SE_DMA_RX_IRQ_STAT);
 
-	if (!m_irq && !dma_tx_status && !dma_rx_status)
+	if (!m_irq && !s_irq && !dma_tx_status && !dma_rx_status)
 		return IRQ_NONE;
 
 	if (m_irq & (M_CMD_OVERRUN_EN | M_ILLEGAL_CMD_EN | M_CMD_FAILURE_EN |
@@ -1048,6 +1050,18 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 			spi_finalize_current_transfer(spi);
 			mas->cur_xfer = NULL;
 		}
+	} else {
+		if (dma_tx_status)
+			writel(dma_tx_status, se->base + SE_DMA_TX_IRQ_CLR);
+		if (dma_rx_status)
+			writel(dma_rx_status, se->base + SE_DMA_RX_IRQ_CLR);
+	}
+
+	if (mas->cur_xfer_mode == GENI_SE_FIFO) {
+		if (dma_tx_status)
+			writel(dma_tx_status, se->base + SE_DMA_TX_IRQ_CLR);
+		if (dma_rx_status)
+			writel(dma_rx_status, se->base + SE_DMA_RX_IRQ_CLR);
 	}
 
 	if (m_irq & M_CMD_CANCEL_EN)
@@ -1068,6 +1082,8 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 	 *   _after_ you've handled the condition and always safe to do so
 	 *   since they'll re-assert if they're still happening.
 	 */
+	if (s_irq)
+		writel(s_irq, se->base + SE_GENI_S_IRQ_CLEAR);
 	writel(m_irq, se->base + SE_GENI_M_IRQ_CLEAR);
 
 	spin_unlock(&mas->lock);

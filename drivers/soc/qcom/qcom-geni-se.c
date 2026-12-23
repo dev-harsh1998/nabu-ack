@@ -283,6 +283,14 @@ struct se_fw_hdr {
 #define geni_setbits32(_addr, _v) writel(readl(_addr) |  (_v), _addr)
 #define geni_clrbits32(_addr, _v) writel(readl(_addr) & ~(_v), _addr)
 
+static void geni_setbits32_if_needed(void __iomem *addr, u32 bits)
+{
+	u32 val = readl(addr);
+
+	if ((val & bits) != bits)
+		writel(val | bits, addr);
+}
+
 /**
  * geni_se_get_qup_hw_version() - Read the QUP wrapper Hardware version
  * @se:	Pointer to the corresponding serial engine.
@@ -366,12 +374,12 @@ void geni_se_init(struct geni_se *se, u32 rx_wm, u32 rx_rfr)
 		unsigned long flags;
 
 		spin_lock_irqsave(&se->wrapper->lock, flags);
-		geni_setbits32(se->wrapper->base + QUPV3_COMMON_CFG,
-			       FAST_SWITCH_TO_HIGH_DISABLE);
-		geni_setbits32(se->wrapper->base + QUPV3_SE_AHB_M_CFG,
-			       AHB_M_CLK_CGC_ON);
-		geni_setbits32(se->wrapper->base + QUPV3_COMMON_CGC_CTRL,
-			       COMMON_CSR_SLV_CLK_CGC_ON);
+		geni_setbits32_if_needed(se->wrapper->base + QUPV3_COMMON_CFG,
+					 FAST_SWITCH_TO_HIGH_DISABLE);
+		geni_setbits32_if_needed(se->wrapper->base + QUPV3_SE_AHB_M_CFG,
+					 AHB_M_CLK_CGC_ON);
+		geni_setbits32_if_needed(se->wrapper->base + QUPV3_COMMON_CGC_CTRL,
+					 COMMON_CSR_SLV_CLK_CGC_ON);
 		spin_unlock_irqrestore(&se->wrapper->lock, flags);
 
 		/*
@@ -383,14 +391,16 @@ void geni_se_init(struct geni_se *se, u32 rx_wm, u32 rx_rfr)
 		writel_relaxed(0, se->base + SE_GSI_EVENT_EN);
 		writel_relaxed(0xffffffff, se->base + SE_DMA_TX_IRQ_EN_CLR);
 		writel_relaxed(0xffffffff, se->base + SE_DMA_RX_IRQ_EN_CLR);
+		geni_clrbits32(se->base + SE_GENI_DMA_MODE_EN, GENI_DMA_MODE_EN);
 	}
 
 	geni_se_io_init(se->base);
 
 	if (se->wrapper) {
 		/* These were only programmed by the firmware-load path before. */
-		geni_setbits32(se->base + SE_GENI_CLK_CTRL, SER_CLK_SEL);
-		geni_setbits32(se->base + SE_DMA_IF_EN, DMA_IF_EN);
+		if (!(readl_relaxed(se->base + SE_GENI_CLK_CTRL_RO) & SER_CLK_SEL))
+			geni_setbits32(se->base + SE_GENI_CLK_CTRL, SER_CLK_SEL);
+		geni_setbits32_if_needed(se->base + SE_DMA_IF_EN, DMA_IF_EN);
 
 		/*
 		 * nabu: after the SE clocks were suspended/resumed the internal
@@ -409,21 +419,12 @@ void geni_se_init(struct geni_se *se, u32 rx_wm, u32 rx_rfr)
 					  val & RX_RESET_DONE, 10, 2000);
 		writel(0xffffffff, se->base + SE_DMA_TX_IRQ_CLR);
 		writel(0xffffffff, se->base + SE_DMA_RX_IRQ_CLR);
-		writel(0, se->base + SE_DMA_TX_PTR_L);
-		writel(0, se->base + SE_DMA_TX_PTR_H);
-		writel(0, se->base + SE_DMA_TX_ATTR);
-		writel(0, se->base + SE_DMA_TX_LEN);
-		writel(0, se->base + SE_DMA_RX_PTR_L);
-		writel(0, se->base + SE_DMA_RX_PTR_H);
-		writel(0, se->base + SE_DMA_RX_ATTR);
-		writel(0, se->base + SE_DMA_RX_LEN);
+
+		geni_enable_interrupts(se);
 	}
 
 	geni_se_irq_clear(se);
 	geni_se_io_set_mode(se->base);
-
-	if (se->wrapper)
-		geni_enable_interrupts(se);
 
 	writel_relaxed(rx_wm, se->base + SE_GENI_RX_WATERMARK_REG);
 	writel_relaxed(rx_rfr, se->base + SE_GENI_RX_RFR_WATERMARK_REG);
@@ -434,7 +435,7 @@ void geni_se_init(struct geni_se *se, u32 rx_wm, u32 rx_rfr)
 
 	val = readl_relaxed(se->base + SE_GENI_S_IRQ_EN);
 	val |= S_COMMON_GENI_S_IRQ_EN;
-	writel_relaxed(val, se->base + SE_GENI_S_IRQ_EN);
+	writel(val, se->base + SE_GENI_S_IRQ_EN);
 }
 EXPORT_SYMBOL_GPL(geni_se_init);
 
@@ -515,18 +516,21 @@ void geni_se_select_mode(struct geni_se *se, enum geni_se_xfer_mode mode)
 
 	switch (mode) {
 	case GENI_SE_FIFO:
-		geni_clrbits32(se->base + SE_FIFO_IF_DISABLE,
-			       FIFO_IF_DISABLE);
+		if (readl_relaxed(se->base + GENI_IF_DISABLE_RO) & FIFO_IF_DISABLE)
+			geni_clrbits32(se->base + SE_FIFO_IF_DISABLE,
+				       FIFO_IF_DISABLE);
 		geni_se_select_fifo_mode(se);
 		break;
 	case GENI_SE_DMA:
-		geni_clrbits32(se->base + SE_FIFO_IF_DISABLE,
-			       FIFO_IF_DISABLE);
+		if (readl_relaxed(se->base + GENI_IF_DISABLE_RO) & FIFO_IF_DISABLE)
+			geni_clrbits32(se->base + SE_FIFO_IF_DISABLE,
+				       FIFO_IF_DISABLE);
 		geni_se_select_dma_mode(se);
 		break;
 	case GENI_GPI_DMA:
-		geni_setbits32(se->base + SE_FIFO_IF_DISABLE,
-			       FIFO_IF_DISABLE);
+		if (!(readl_relaxed(se->base + GENI_IF_DISABLE_RO) & FIFO_IF_DISABLE))
+			geni_setbits32(se->base + SE_FIFO_IF_DISABLE,
+				       FIFO_IF_DISABLE);
 		geni_se_select_gpi_mode(se);
 		break;
 	case GENI_SE_INVALID:

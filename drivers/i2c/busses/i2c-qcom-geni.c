@@ -328,9 +328,9 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
 	if (m_stat)
 		writel_relaxed(m_stat, base + SE_GENI_M_IRQ_CLEAR);
 
-	if (dma && dm_tx_st)
+	if (dm_tx_st)
 		writel_relaxed(dm_tx_st, base + SE_DMA_TX_IRQ_CLR);
-	if (dma && dm_rx_st)
+	if (dm_rx_st)
 		writel_relaxed(dm_rx_st, base + SE_DMA_RX_IRQ_CLR);
 
 	/* if this is err with done-bit not set, handle that through timeout. */
@@ -1023,11 +1023,6 @@ static int __maybe_unused geni_i2c_runtime_resume(struct device *dev)
 	if (gi2c->need_reinit) {
 		gi2c->need_reinit = false;
 		if (gi2c->gpi_mode) {
-			u32 rx_depth = geni_se_get_rx_fifo_depth(&gi2c->se);
-
-			geni_se_init(&gi2c->se,
-				     rx_depth > 2 ? rx_depth - 3 : 0,
-				     rx_depth > 2 ? rx_depth - 2 : 0);
 			geni_se_select_mode(&gi2c->se, GENI_GPI_DMA);
 		} else {
 			geni_se_init(&gi2c->se, gi2c->tx_wm, gi2c->tx_wm + 1);
