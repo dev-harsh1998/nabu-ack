@@ -44,4 +44,6 @@ struct icc_path {
 struct icc_path *icc_get(struct device *dev, const char *src, const char *dst);
 int icc_debugfs_client_init(struct dentry *icc_dir);
 
+void icc_flush_sync_state(void);
+
 #endif

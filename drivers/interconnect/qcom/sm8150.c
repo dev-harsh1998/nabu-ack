@@ -10,8 +10,10 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/suspend.h>
 #include <dt-bindings/interconnect/qcom,sm8150.h>
 
+#include "../internal.h"
 #include "bcm-voter.h"
 #include "icc-rpmh.h"
 #include "sm8150.h"
@@ -1325,7 +1327,7 @@ static struct qcom_icc_bcm bcm_mm1 = {
 
 static struct qcom_icc_bcm bcm_sh2 = {
 	.name = "SH2",
-	.keepalive = false,
+	.keepalive = true,
 	.num_nodes = 1,
 	.nodes = { &qns_gem_noc_snoc },
 };
@@ -1339,7 +1341,7 @@ static struct qcom_icc_bcm bcm_mm2 = {
 
 static struct qcom_icc_bcm bcm_sh3 = {
 	.name = "SH3",
-	.keepalive = false,
+	.keepalive = true,
 	.num_nodes = 2,
 	.nodes = { &acm_gpu_tcu, &acm_sys_tcu },
 };
@@ -1353,7 +1355,7 @@ static struct qcom_icc_bcm bcm_mm3 = {
 
 static struct qcom_icc_bcm bcm_sh4 = {
 	.name = "SH4",
-	.keepalive = false,
+	.keepalive = true,
 	.num_nodes = 1,
 	.nodes = { &qnm_cmpnoc },
 };
@@ -1374,7 +1376,7 @@ static struct qcom_icc_bcm bcm_sn0 = {
 
 static struct qcom_icc_bcm bcm_co0 = {
 	.name = "CO0",
-	.keepalive = false,
+	.keepalive = true,
 	.num_nodes = 1,
 	.nodes = { &qns_cdsp_mem_noc },
 };
@@ -1462,7 +1464,7 @@ static struct qcom_icc_bcm bcm_cn0 = {
 
 static struct qcom_icc_bcm bcm_qup0 = {
 	.name = "QUP0",
-	.keepalive = false,
+	.keepalive = true,
 	.num_nodes = 3,
 	.nodes = { &qhm_qup0, &qhm_qup1, &qhm_qup2 },
 };
@@ -1872,6 +1874,27 @@ static struct platform_driver qnoc_driver = {
 	},
 };
 module_platform_driver(qnoc_driver);
+
+#if defined(CONFIG_PM_SLEEP) && !defined(MODULE)
+static int nabu_icc_pm_notify(struct notifier_block *nb,
+			      unsigned long action, void *data)
+{
+	if (action == PM_SUSPEND_PREPARE)
+		icc_flush_sync_state();
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block nabu_icc_pm_nb = {
+	.notifier_call = nabu_icc_pm_notify,
+};
+
+static int __init nabu_icc_pm_init(void)
+{
+	return register_pm_notifier(&nabu_icc_pm_nb);
+}
+late_initcall(nabu_icc_pm_init);
+#endif
 
 MODULE_DESCRIPTION("Qualcomm SM8150 NoC driver");
 MODULE_LICENSE("GPL v2");

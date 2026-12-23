@@ -45,34 +45,36 @@ static int aggregate_requests(struct icc_node *node);
  * bootloader display as an unvoted DDR master and hangs the interconnect.
  */
 #define NABU_ICC_SYNC_DELAY_MS	20000
+static atomic_t nabu_icc_sync_scheduled = ATOMIC_INIT(0);
 static atomic_t nabu_icc_sync_done = ATOMIC_INIT(0);
 
 static void icc_do_sync_state(struct work_struct *work)
 {
 	struct icc_provider *p;
 	struct icc_node *n;
+	u64 changed_mask = 0;
+	unsigned int idx;
+	bool cleared = false;
 
 	mutex_lock(&icc_lock);
 	mutex_lock(&icc_bw_lock);
+	if (synced_state)
+		goto out_unlock;
+
 	synced_state = true;
+	cleared = true;
+
+	/*
+	 * Pass 1: drop the boot-time INT_MAX floor and re-aggregate every node
+	 * across all providers before issuing any hardware commit. This ensures
+	 * cross-provider BCMs (e.g. SN3, QUP0, MM1) and hierarchical NoCs never
+	 * commit with stale INT_MAX values from sibling providers.
+	 */
+	idx = 0;
 	list_for_each_entry(p, &icc_providers, provider_list) {
-		struct icc_node *first = NULL;
 		bool changed = false;
 
-		/*
-		 * Drop the boot-time bandwidth floor and recompute the nodes that
-		 * carried it.  On this tree the qcom provider has no get_bw(), so
-		 * the floor is the INT_MAX sentinel from icc_node_add(), not a
-		 * measured bootloader value; keeping it would pin active votes at
-		 * maximum forever.
-		 *
-		 * Commit the shared qnoc voter only once per provider: per-node
-		 * commits would queue thousands of duplicate WAKE/SLEEP batches in
-		 * the RPMh batch_cache now that WAKE and SLEEP differ.
-		 */
 		list_for_each_entry(n, &p->nodes, node_list) {
-			if (!first)
-				first = n;
 			if (n->init_avg || n->init_peak) {
 				n->init_avg = 0;
 				n->init_peak = 0;
@@ -80,14 +82,42 @@ static void icc_do_sync_state(struct work_struct *work)
 				changed = true;
 			}
 		}
-		if (changed && first)
-			p->set(first, first);
+		if (changed && idx < 64)
+			changed_mask |= 1ULL << idx;
+		idx++;
 	}
+
+	/*
+	 * Pass 2: commit all changed providers. For qnoc providers sharing
+	 * apps_bcm_voter, the first call commits all BCMs atomically in one
+	 * VCD-sorted RPMh batch and drains commit_list; subsequent calls become
+	 * O(1) no-ops, while direct providers (osm_l3) update each node cleanly.
+	 */
+	idx = 0;
+	list_for_each_entry(p, &icc_providers, provider_list) {
+		if (p->set && (idx >= 64 || (changed_mask & (1ULL << idx)))) {
+			list_for_each_entry(n, &p->nodes, node_list)
+				p->set(n, n);
+		}
+		idx++;
+	}
+
+out_unlock:
 	mutex_unlock(&icc_bw_lock);
 	mutex_unlock(&icc_lock);
-	pr_info("interconnect: boot bandwidth floor cleared\n");
+	if (cleared)
+		pr_info("interconnect: boot bandwidth floor cleared\n");
 }
 static DECLARE_DELAYED_WORK(icc_sync_delayed_work, icc_do_sync_state);
+
+void icc_flush_sync_state(void)
+{
+	if (atomic_read_acquire(&nabu_icc_sync_done) &&
+	    cancel_delayed_work_sync(&icc_sync_delayed_work)) {
+		pr_info("interconnect: flushing deferred sync_state before suspend\n");
+		icc_do_sync_state(NULL);
+	}
+}
 
 static void icc_summary_show_one(struct seq_file *s, struct icc_node *n)
 {
@@ -1257,13 +1287,14 @@ void icc_sync_state(struct device *dev)
 	if (atomic_inc_return(&count) < providers_count)
 		return;
 
-	if (atomic_cmpxchg(&nabu_icc_sync_done, 0, 1) != 0)
+	if (atomic_cmpxchg(&nabu_icc_sync_scheduled, 0, 1) != 0)
 		return;
 
 	pr_info("interconnect: all %d providers synced, deferring vote update by %u ms\n",
 		providers_count, NABU_ICC_SYNC_DELAY_MS);
 	queue_delayed_work(system_freezable_wq, &icc_sync_delayed_work,
 			   msecs_to_jiffies(NABU_ICC_SYNC_DELAY_MS));
+	atomic_set_release(&nabu_icc_sync_done, 1);
 }
 EXPORT_SYMBOL_GPL(icc_sync_state);
 

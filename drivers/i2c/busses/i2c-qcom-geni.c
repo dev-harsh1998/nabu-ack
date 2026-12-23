@@ -101,6 +101,8 @@ struct geni_i2c_dev {
 	bool no_dma;
 	bool gpi_mode;
 	bool abort_done;
+	bool rx_reset_done;
+	bool tx_reset_done;
 	bool need_reinit;
 };
 
@@ -250,6 +252,7 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
 	void __iomem *base = gi2c->se.base;
 	int j, p;
 	u32 m_stat;
+	u32 s_stat;
 	u32 rx_st;
 	u32 dm_tx_st;
 	u32 dm_rx_st;
@@ -259,11 +262,17 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
 
 	spin_lock(&gi2c->lock);
 	m_stat = readl_relaxed(base + SE_GENI_M_IRQ_STATUS);
+	s_stat = readl_relaxed(base + SE_GENI_S_IRQ_STATUS);
 	rx_st = readl_relaxed(base + SE_GENI_RX_FIFO_STATUS);
 	dm_tx_st = readl_relaxed(base + SE_DMA_TX_IRQ_STAT);
 	dm_rx_st = readl_relaxed(base + SE_DMA_RX_IRQ_STAT);
 	dma = readl_relaxed(base + SE_GENI_DMA_MODE_EN);
 	cur = gi2c->cur;
+
+	if (!m_stat && !s_stat && !dm_tx_st && !dm_rx_st) {
+		spin_unlock(&gi2c->lock);
+		return IRQ_NONE;
+	}
 
 	if (!cur ||
 	    m_stat & (M_CMD_FAILURE_EN | M_CMD_ABORT_EN) ||
@@ -326,12 +335,20 @@ static irqreturn_t geni_i2c_irq(int irq, void *dev)
 	}
 
 	if (m_stat)
-		writel_relaxed(m_stat, base + SE_GENI_M_IRQ_CLEAR);
+		writel(m_stat, base + SE_GENI_M_IRQ_CLEAR);
+	if (s_stat)
+		writel(s_stat, base + SE_GENI_S_IRQ_CLEAR);
 
-	if (dm_tx_st)
-		writel_relaxed(dm_tx_st, base + SE_DMA_TX_IRQ_CLR);
-	if (dm_rx_st)
-		writel_relaxed(dm_rx_st, base + SE_DMA_RX_IRQ_CLR);
+	if (dm_tx_st) {
+		if (dm_tx_st & TX_RESET_DONE)
+			gi2c->tx_reset_done = true;
+		writel(dm_tx_st, base + SE_DMA_TX_IRQ_CLR);
+	}
+	if (dm_rx_st) {
+		if (dm_rx_st & RX_RESET_DONE)
+			gi2c->rx_reset_done = true;
+		writel(dm_rx_st, base + SE_DMA_RX_IRQ_CLR);
+	}
 
 	/* if this is err with done-bit not set, handle that through timeout. */
 	if (m_stat & M_CMD_DONE_EN || m_stat & M_CMD_ABORT_EN ||
@@ -366,31 +383,39 @@ static void geni_i2c_abort_xfer(struct geni_i2c_dev *gi2c)
 
 static void geni_i2c_rx_fsm_rst(struct geni_i2c_dev *gi2c)
 {
-	u32 val;
 	unsigned long time_left = RST_TIMEOUT;
+	unsigned long flags;
 
-	writel_relaxed(1, gi2c->se.base + SE_DMA_RX_FSM_RST);
+	spin_lock_irqsave(&gi2c->lock, flags);
+	gi2c->rx_reset_done = false;
+	reinit_completion(&gi2c->done);
+	writel(1, gi2c->se.base + SE_DMA_RX_FSM_RST);
+	spin_unlock_irqrestore(&gi2c->lock, flags);
+
 	do {
 		time_left = wait_for_completion_timeout(&gi2c->done, time_left);
-		val = readl_relaxed(gi2c->se.base + SE_DMA_RX_IRQ_STAT);
-	} while (!(val & RX_RESET_DONE) && time_left);
+	} while (!READ_ONCE(gi2c->rx_reset_done) && time_left);
 
-	if (!(val & RX_RESET_DONE))
+	if (!READ_ONCE(gi2c->rx_reset_done))
 		dev_err(gi2c->se.dev, "Timeout resetting RX_FSM\n");
 }
 
 static void geni_i2c_tx_fsm_rst(struct geni_i2c_dev *gi2c)
 {
-	u32 val;
 	unsigned long time_left = RST_TIMEOUT;
+	unsigned long flags;
 
-	writel_relaxed(1, gi2c->se.base + SE_DMA_TX_FSM_RST);
+	spin_lock_irqsave(&gi2c->lock, flags);
+	gi2c->tx_reset_done = false;
+	reinit_completion(&gi2c->done);
+	writel(1, gi2c->se.base + SE_DMA_TX_FSM_RST);
+	spin_unlock_irqrestore(&gi2c->lock, flags);
+
 	do {
 		time_left = wait_for_completion_timeout(&gi2c->done, time_left);
-		val = readl_relaxed(gi2c->se.base + SE_DMA_TX_IRQ_STAT);
-	} while (!(val & TX_RESET_DONE) && time_left);
+	} while (!READ_ONCE(gi2c->tx_reset_done) && time_left);
 
-	if (!(val & TX_RESET_DONE))
+	if (!READ_ONCE(gi2c->tx_reset_done))
 		dev_err(gi2c->se.dev, "Timeout resetting TX_FSM\n");
 }
 
@@ -717,6 +742,7 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
 	else
 		ret = geni_i2c_fifo_xfer(gi2c, msgs, num);
 
+	pm_runtime_mark_last_busy(gi2c->se.dev);
 	pm_runtime_put_autosuspend(gi2c->se.dev);
 	gi2c->cur = NULL;
 	gi2c->err = 0;
@@ -1047,11 +1073,16 @@ out_icc_disable:
 static int __maybe_unused geni_i2c_suspend_noirq(struct device *dev)
 {
 	struct geni_i2c_dev *gi2c = dev_get_drvdata(dev);
+	int ret;
 
 	i2c_mark_adapter_suspended(&gi2c->adap);
 
 	if (!gi2c->suspended) {
-		geni_i2c_runtime_suspend(dev);
+		ret = geni_i2c_runtime_suspend(dev);
+		if (ret) {
+			i2c_mark_adapter_resumed(&gi2c->adap);
+			return ret;
+		}
 		pm_runtime_disable(dev);
 		pm_runtime_set_suspended(dev);
 		pm_runtime_enable(dev);

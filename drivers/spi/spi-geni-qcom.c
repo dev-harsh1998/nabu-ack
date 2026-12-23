@@ -996,6 +996,10 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 	spin_lock(&mas->lock);
 
 	if (mas->cur_xfer_mode == GENI_SE_FIFO) {
+		if (dma_tx_status)
+			writel(dma_tx_status, se->base + SE_DMA_TX_IRQ_CLR);
+		if (dma_rx_status)
+			writel(dma_rx_status, se->base + SE_DMA_RX_IRQ_CLR);
 		if ((m_irq & M_RX_FIFO_WATERMARK_EN) || (m_irq & M_RX_FIFO_LAST_EN))
 			geni_spi_handle_rx(mas);
 
@@ -1051,13 +1055,6 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 			mas->cur_xfer = NULL;
 		}
 	} else {
-		if (dma_tx_status)
-			writel(dma_tx_status, se->base + SE_DMA_TX_IRQ_CLR);
-		if (dma_rx_status)
-			writel(dma_rx_status, se->base + SE_DMA_RX_IRQ_CLR);
-	}
-
-	if (mas->cur_xfer_mode == GENI_SE_FIFO) {
 		if (dma_tx_status)
 			writel(dma_tx_status, se->base + SE_DMA_TX_IRQ_CLR);
 		if (dma_rx_status)

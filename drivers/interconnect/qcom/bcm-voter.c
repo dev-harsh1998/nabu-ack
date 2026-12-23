@@ -391,6 +391,11 @@ static void bcm_voter_clear_alc(struct bcm_voter *voter)
 	if (rpmh_write(voter->dev, RPMH_ACTIVE_ONLY_STATE, &cmd, 1))
 		pr_err("bcm-voter: ALC active write failed\n");
 
+	tcs_cmd_gen(&cmd, 12, 0, addr, true,
+		    voter->tcs_wait & BIT(QCOM_ICC_BUCKET_WAKE));
+	if (rpmh_write(voter->dev, RPMH_WAKE_ONLY_STATE, &cmd, 1))
+		pr_err("bcm-voter: ALC wake write failed\n");
+
 	tcs_cmd_gen(&cmd, 0, 0, addr, true,
 		    voter->tcs_wait & BIT(QCOM_ICC_BUCKET_SLEEP));
 	if (rpmh_write(voter->dev, RPMH_SLEEP_STATE, &cmd, 1))
