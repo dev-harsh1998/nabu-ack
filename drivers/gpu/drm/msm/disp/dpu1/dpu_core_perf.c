@@ -95,11 +95,22 @@ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
 	struct drm_plane *plane;
 	struct dpu_plane_state *pstate;
 	struct drm_display_mode *mode;
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+	u32 num_mixers;
 	u64 mode_clk;
 
 	mode = &state->adjusted_mode;
+	num_mixers = cstate->num_mixers ? cstate->num_mixers : 1;
 
+	/*
+	 * Each layer mixer drives one horizontal slice of the mode in
+	 * parallel, so the MDP core clock only has to sustain one slice.
+	 * SM8150 has two layer mixers for the dual-DSI panel; without this
+	 * division a 1600x2560@120 mode asks for ~556 MHz, which is above the
+	 * hardware's 460 MHz OPP and gets clamped there.
+	 */
 	mode_clk = (u64)mode->vtotal * mode->hdisplay * drm_mode_vrefresh(mode);
+	mode_clk = div_u64(mode_clk, num_mixers);
 
 	drm_atomic_crtc_for_each_plane(plane, crtc) {
 		pstate = to_dpu_plane_state(plane->state);
