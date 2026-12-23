@@ -683,6 +683,8 @@
 		interrupt-parent = <&tlmm>;
 		interrupts = <81 IRQ_TYPE_LEVEL_LOW>;
 		reset-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l41_br_int>;
 		#sound-dai-cells = <1>;
 		sound-name-prefix = "BR";
 		cirrus,subsystem-id = "nabu";
@@ -690,7 +692,7 @@
 		cirrus,boost-ind-nanohenry = <1000>;
 		cirrus,boost-cap-microfarad = <15>;
 		cirrus,asp-sdout-hiz = <3>;
-		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-src-select = <2>;
 		cirrus,gpio2-output-enable;
 	};
 
@@ -700,6 +702,8 @@
 		interrupt-parent = <&tlmm>;
 		interrupts = <90 IRQ_TYPE_LEVEL_LOW>;
 		reset-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l41_tr_int>;
 		#sound-dai-cells = <1>;
 		sound-name-prefix = "TR";
 		cirrus,subsystem-id = "nabu";
@@ -707,7 +711,7 @@
 		cirrus,boost-ind-nanohenry = <1000>;
 		cirrus,boost-cap-microfarad = <15>;
 		cirrus,asp-sdout-hiz = <3>;
-		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-src-select = <2>;
 		cirrus,gpio2-output-enable;
 	};
 
@@ -717,6 +721,8 @@
 		interrupt-parent = <&tlmm>;
 		interrupts = <91 IRQ_TYPE_LEVEL_LOW>;
 		reset-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l41_bl_int>;
 		#sound-dai-cells = <1>;
 		sound-name-prefix = "BL";
 		cirrus,subsystem-id = "nabu";
@@ -724,7 +730,7 @@
 		cirrus,boost-ind-nanohenry = <1000>;
 		cirrus,boost-cap-microfarad = <15>;
 		cirrus,asp-sdout-hiz = <3>;
-		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-src-select = <2>;
 		cirrus,gpio2-output-enable;
 	};
 
@@ -734,6 +740,8 @@
 		interrupt-parent = <&tlmm>;
 		interrupts = <93 IRQ_TYPE_LEVEL_LOW>;
 		reset-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l41_tl_int>;
 		#sound-dai-cells = <1>;
 		sound-name-prefix = "TL";
 		cirrus,subsystem-id = "nabu";
@@ -741,7 +749,7 @@
 		cirrus,boost-ind-nanohenry = <1000>;
 		cirrus,boost-cap-microfarad = <15>;
 		cirrus,asp-sdout-hiz = <3>;
-		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-src-select = <2>;
 		cirrus,gpio2-output-enable;
 	};
 };
@@ -1000,6 +1008,38 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
+	};
+
+	cs35l41_br_int: cs35l41-br-int-state {
+		pins = "gpio81";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	cs35l41_tr_int: cs35l41-tr-int-state {
+		pins = "gpio90";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	cs35l41_bl_int: cs35l41-bl-int-state {
+		pins = "gpio91";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	cs35l41_tl_int: cs35l41-tl-int-state {
+		pins = "gpio93";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
 	};
 
 	quat_tdm_active: quat-tdm-active-state {
