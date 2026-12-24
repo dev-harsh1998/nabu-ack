@@ -31,6 +31,7 @@ struct q6afe_dai_data {
 	struct q6afe_port *port[AFE_PORT_MAX];
 	struct q6afe_port_config port_config[AFE_PORT_MAX];
 	bool is_port_started[AFE_PORT_MAX];
+	bool stop_pending[AFE_PORT_MAX];
 	bool resume_port[AFE_PORT_MAX];
 	struct q6afe_dai_priv_data priv[AFE_PORT_MAX];
 };
@@ -368,28 +369,33 @@ static int q6dma_hw_params(struct snd_pcm_substream *substream,
 
 	return 0;
 }
-static void q6afe_dai_shutdown(struct snd_pcm_substream *substream,
-				struct snd_soc_dai *dai)
+
+static int q6afe_dai_stop(struct snd_soc_dai *dai)
 {
 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	int rc;
 
-	dai_data->resume_port[dai->id] = false;
-	if (!dai_data->is_port_started[dai->id])
-		return;
+	if (!dai_data->is_port_started[dai->id] && !dai_data->stop_pending[dai->id])
+		return 0;
 
 	rc = q6afe_port_stop(dai_data->port[dai->id]);
-	if (rc < 0 && rc != -EALREADY) {
+	dai_data->is_port_started[dai->id] = false;
+	dai_data->stop_pending[dai->id] = rc < 0 && rc != -EALREADY;
+	if (dai_data->stop_pending[dai->id]) {
 		dev_err(dai->dev, "fail to close AFE port (%d)\n", rc);
-		/* Keep is_port_started set: the DSP may still be running the
-		 * port, and clearing the flag here would make every later
-		 * prepare() skip the stop and hit ADSP_EALREADY forever.
-		 */
-		return;
+		return rc;
 	}
 
-	dai_data->is_port_started[dai->id] = false;
+	return 0;
+}
 
+static void q6afe_dai_shutdown(struct snd_pcm_substream *substream,
+			       struct snd_soc_dai *dai)
+{
+	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
+
+	data->resume_port[dai->id] = false;
+	q6afe_dai_stop(dai);
 }
 
 static int q6afe_dai_start(struct snd_soc_dai *dai)
@@ -397,15 +403,9 @@ static int q6afe_dai_start(struct snd_soc_dai *dai)
 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	int rc;
 
-	if (dai_data->is_port_started[dai->id]) {
-		/* stop the port and restart with new port config */
-		rc = q6afe_port_stop(dai_data->port[dai->id]);
-		if (rc < 0 && rc != -EALREADY) {
-			dev_err(dai->dev, "fail to close AFE port (%d)\n", rc);
-			return rc;
-		}
-		dai_data->is_port_started[dai->id] = false;
-	}
+	rc = q6afe_dai_stop(dai);
+	if (rc)
+		return rc;
 
 	switch (dai->id) {
 	case HDMI_RX:
@@ -452,10 +452,18 @@ static int q6afe_dai_start(struct snd_soc_dai *dai)
 		 */
 		dev_warn(dai->dev, "AFE port %x already running, resyncing\n",
 			 dai->id);
-		q6afe_port_stop(dai_data->port[dai->id]);
+		dai_data->stop_pending[dai->id] = true;
+		rc = q6afe_dai_stop(dai);
+		if (rc)
+			return rc;
 		rc = q6afe_port_start(dai_data->port[dai->id]);
 	}
 	if (rc < 0) {
+		/* A lost START reply can leave a live port. It needs a STOP
+		 * at shutdown, retry or suspend, but must not be resumed.
+		 */
+		if (rc == -ETIMEDOUT || rc == -EALREADY)
+			dai_data->stop_pending[dai->id] = true;
 		dev_err(dai->dev, "fail to start AFE port %x\n", dai->id);
 		return rc;
 	}
@@ -478,7 +486,6 @@ int q6afe_dai_set_sleep(struct snd_soc_dai *dai, bool sleep)
 {
 	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
 	int id = dai->id;
-	int ret;
 
 	if (id < 0 || id >= AFE_PORT_MAX || !data || !data->port[id])
 		return -ENODEV;
@@ -488,18 +495,11 @@ int q6afe_dai_set_sleep(struct snd_soc_dai *dai, bool sleep)
 		data->resume_port[id] = false;
 		return q6afe_dai_start(dai);
 	}
-	if (!data->is_port_started[id])
-		return 0;
-
 	/* A timed-out STOP may still reach the DSP. Resynchronize an
 	 * in-use port on abort, but never restart a failed past shutdown.
 	 */
-	data->resume_port[id] = snd_soc_dai_active(dai);
-	ret = q6afe_port_stop(data->port[id]);
-	if (ret && ret != -EALREADY)
-		return ret;
-	data->is_port_started[id] = false;
-	return 0;
+	data->resume_port[id] = data->is_port_started[id] && snd_soc_dai_active(dai);
+	return q6afe_dai_stop(dai);
 }
 EXPORT_SYMBOL_GPL(q6afe_dai_set_sleep);
 
@@ -744,6 +744,7 @@ static int msm_dai_q6_dai_remove(struct snd_soc_dai *dai)
 	q6afe_port_put(dai_data->port[dai->id]);
 	dai_data->port[dai->id] = NULL;
 	dai_data->is_port_started[dai->id] = false;
+	dai_data->stop_pending[dai->id] = false;
 	dai_data->resume_port[dai->id] = false;
 
 	return 0;
@@ -751,6 +752,7 @@ static int msm_dai_q6_dai_remove(struct snd_soc_dai *dai)
 
 static const struct snd_soc_dai_ops q6afe_usb_ops = {
 	.probe		= msm_dai_q6_dai_probe,
+	.remove		= msm_dai_q6_dai_remove,
 	.prepare	= q6afe_dai_prepare,
 	.hw_params	= q6afe_usb_hw_params,
 	/*

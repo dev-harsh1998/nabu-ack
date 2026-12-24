@@ -31,6 +31,7 @@ struct sm8150_snd_data {
 	struct snd_soc_card *card;
 	uint32_t quat_tdm_clk_count;
 	bool tdm_clock_suspended;
+	bool tdm_clock_uncertain;
 	struct sdw_stream_runtime *sruntime[AFE_PORT_MAX];
 };
 
@@ -327,11 +328,18 @@ static int sm8150_dai_init(struct snd_soc_pcm_runtime *rtd)
 
 static int sm8150_tdm_clock(struct snd_soc_dai *dai, bool enable)
 {
+	struct sm8150_snd_data *data = snd_soc_card_get_drvdata(dai->component->card);
 	int ret;
 
 	ret = snd_soc_dai_set_sysclk(dai, Q6AFE_LPASS_CLK_ID_QUAD_TDM_IBIT,
 				     enable ? 12288000 : 0, SNDRV_PCM_STREAM_PLAYBACK);
-	return ret == -EALREADY ? 0 : ret;
+	if (!ret || ret == -EALREADY) {
+		data->tdm_clock_uncertain = false;
+		return 0;
+	}
+	if (!enable || ret == -ETIMEDOUT)
+		data->tdm_clock_uncertain = true;
+	return ret;
 }
 
 static int sm8150_snd_startup(struct snd_pcm_substream *substream)
@@ -378,7 +386,7 @@ static void sm8150_snd_shutdown(struct snd_pcm_substream *substream)
 	switch (cpu_dai->id) {
 	case QUATERNARY_TDM_RX_0:
 		if (data->quat_tdm_clk_count && !--data->quat_tdm_clk_count) {
-			if (!data->tdm_clock_suspended)
+			if (!data->tdm_clock_suspended || data->tdm_clock_uncertain)
 				sm8150_tdm_clock(cpu_dai, false);
 			data->tdm_clock_suspended = false;
 		}
@@ -668,9 +676,12 @@ static int sm8150_pm_ports(struct snd_soc_card *card, bool sleep)
 		ret = q6afe_dai_set_sleep(dai, sleep);
 		if (ret)
 			goto failed;
-		if (sleep && tdm && !data->tdm_clock_suspended) {
-			/* Restore even if the acknowledgment is lost. */
-			data->tdm_clock_suspended = true;
+		if (sleep && dai->id == QUATERNARY_TDM_RX_0 &&
+		    ((tdm && !data->tdm_clock_suspended) || data->tdm_clock_uncertain)) {
+			/* Retry a failed shutdown even with no remaining users.
+			 * Only a clock still in use needs restoration on abort.
+			 */
+			data->tdm_clock_suspended = tdm;
 			ret = sm8150_tdm_clock(dai, false);
 			if (ret)
 				goto failed;

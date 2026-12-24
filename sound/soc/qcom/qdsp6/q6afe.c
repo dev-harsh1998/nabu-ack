@@ -1038,6 +1038,8 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt, u32 *client_
 		afe->pending_cmd = 0;
 		return ret;
 	}
+	if (pkt->hdr.opcode == AFE_PORT_CMD_DEVICE_STOP && afe->status == ADSP_ENOTEXIST)
+		return 0;
 	/* Preserve the port resynchronization in q6afe-dai. */
 	if (afe->status == ADSP_EALREADY)
 		return -EALREADY;
