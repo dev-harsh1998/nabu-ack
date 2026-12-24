@@ -107,6 +107,14 @@ struct slim_framer {
 
 #define to_slim_framer(d) container_of(d, struct slim_framer, dev)
 
+struct slim_reply {
+	struct completion *comp;
+	u8 *buf;
+	u8 len;
+	bool async;
+	const struct slim_msg_txn *owner;
+};
+
 /**
  * struct slim_msg_txn - Message to be sent by the controller.
  *			This structure has packet header,
@@ -121,8 +129,7 @@ struct slim_framer {
  * @la: Logical address of the device this message is going to.
  *	(Not used when destination type is broadcast.)
  * @msg: Elemental access message to be read/written
- * @comp: completion if read/write is synchronous, used internally
- *	for tid based transactions.
+ * @reply: response storage and completion for TID based transactions
  */
 struct slim_msg_txn {
 	u8			rl;
@@ -133,7 +140,7 @@ struct slim_msg_txn {
 	u8			tid;
 	u8			la;
 	struct slim_val_inf	*msg;
-	struct	completion	*comp;
+	struct slim_reply	reply;
 };
 
 /* Frequently used message transaction structures */
@@ -432,6 +439,7 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn);
 int slim_ctrl_clk_pause(struct slim_controller *ctrl, bool wakeup, u8 restart);
 int slim_alloc_txn_tid(struct slim_controller *ctrl, struct slim_msg_txn *txn);
 void slim_free_txn_tid(struct slim_controller *ctrl, struct slim_msg_txn *txn);
+void slim_cancel_replies(struct slim_controller *ctrl);
 
 static inline bool slim_tid_txn(u8 mt, u8 mc)
 {

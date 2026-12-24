@@ -299,6 +299,8 @@ int slim_unregister_controller(struct slim_controller *ctrl)
 {
 	/* Remove all clients */
 	device_for_each_child(ctrl->dev, NULL, slim_ctrl_remove_device);
+	slim_cancel_replies(ctrl);
+	ida_destroy(&ctrl->laddr_ida);
 	ida_free(&ctrl_ida, ctrl->id);
 
 	return 0;

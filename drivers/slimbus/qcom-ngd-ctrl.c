@@ -616,6 +616,8 @@ static void qcom_slim_ngd_rx(struct qcom_slim_ngd_ctrl *ctrl, u8 *buf)
 	    mt == SLIM_MSG_MT_SRC_REFERRED_USER) ||
 		(mc == SLIM_USR_MC_GENERIC_ACK &&
 		 mt == SLIM_MSG_MT_SRC_REFERRED_USER)) {
+		if (len < 4)
+			return;
 		slim_msg_response(&ctrl->ctrl, &buf[4], buf[3], len - 4);
 		pm_runtime_mark_last_busy(ctrl->ctrl.dev);
 	}
@@ -791,7 +793,6 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	int ret, i;
 	unsigned long time_left;
 	u8 wbuf[SLIM_MSGQ_BUF_LEN];
-	u8 rbuf[SLIM_MSGQ_BUF_LEN];
 	u32 *pbuf;
 	u8 *puc;
 	u8 la = txn->la;
@@ -844,7 +845,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		if (txn->mc != SLIM_USR_MC_DISCONNECT_PORT)
 			wbuf[i++] = txn->msg->wbuf[1];
 
-		txn->comp = &done;
+		txn->reply = (struct slim_reply) { .comp = &done };
 		ret = slim_alloc_txn_tid(sctrl, txn);
 		if (ret) {
 			dev_err(ctrl->dev, "Unable to allocate TID\n");
@@ -855,7 +856,6 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 
 		txn->msg->num_bytes = i;
 		txn->msg->wbuf = wbuf;
-		txn->msg->rbuf = rbuf;
 		txn->rl = txn->msg->num_bytes + 4;
 	}
 
@@ -884,26 +884,21 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	if (txn->msg && txn->msg->wbuf)
 		memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
 
-	if (READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_DOWN)
-		return -ESHUTDOWN;
-
 	mutex_lock(&ctrl->tx_lock);
 	if (READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_DOWN) {
-		mutex_unlock(&ctrl->tx_lock);
-		return -ESHUTDOWN;
+		ret = -ESHUTDOWN;
+		goto out;
 	}
 	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
-	if (ret) {
-		mutex_unlock(&ctrl->tx_lock);
-		return ret;
-	}
+	if (ret)
+		goto out;
 
 	time_left = wait_for_completion_timeout(&tx_sent, HZ);
 	if (!time_left) {
 		dev_err(sctrl->dev, "TX timed out:MC:0x%x,mt:0x%x", txn->mc,
 					txn->mt);
-		mutex_unlock(&ctrl->tx_lock);
-		return -ETIMEDOUT;
+		ret = -ETIMEDOUT;
+		goto out;
 	}
 
 	if (usr_msg) {
@@ -911,43 +906,54 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		if (!time_left) {
 			dev_err(sctrl->dev, "TX timed out:MC:0x%x,mt:0x%x",
 				txn->mc, txn->mt);
-			mutex_unlock(&ctrl->tx_lock);
-			return -ETIMEDOUT;
+			ret = -ETIMEDOUT;
 		}
 	}
 
+out:
+	if (ret && usr_msg)
+		slim_free_txn_tid(sctrl, txn);
 	mutex_unlock(&ctrl->tx_lock);
-	return 0;
+	return ret;
 }
 
 static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
-				       struct slim_msg_txn *txn)
+				       struct slim_msg_txn *txn, u8 *tid)
 {
 	DECLARE_COMPLETION_ONSTACK(done);
 	int ret;
 	unsigned long time_left;
 
-	ret = pm_runtime_get_sync(ctrl->dev);
+	ret = pm_runtime_resume_and_get(ctrl->dev);
 	if (ret < 0)
-		goto pm_put;
+		return ret;
 
-	txn->comp = &done;
+	txn->reply = (struct slim_reply) { .comp = &done };
+	if (txn->mc == SLIM_USR_MC_ADDR_QUERY) {
+		txn->reply.buf = txn->msg->rbuf;
+		txn->reply.len = 7; /* six-byte enumeration address and logical address */
+	}
+	ret = slim_alloc_txn_tid(ctrl, txn);
+	if (ret)
+		goto pm_put;
+	*tid = txn->tid;
 
 	ret = qcom_slim_ngd_xfer_msg(ctrl, txn);
 	if (ret)
-		goto pm_put;
+		goto cancel;
 
 	time_left = wait_for_completion_timeout(&done, HZ);
 	if (!time_left) {
 		dev_err(ctrl->dev, "TX timed out:MC:0x%x,mt:0x%x", txn->mc,
 				txn->mt);
 		ret = -ETIMEDOUT;
-		goto pm_put;
 	}
-	return 0;
-
+cancel:
+	if (ret)
+		slim_free_txn_tid(ctrl, txn);
 pm_put:
-	pm_runtime_put(ctrl->dev);
+	pm_runtime_mark_last_busy(ctrl->dev);
+	pm_runtime_put_autosuspend(ctrl->dev);
 
 	return ret;
 }
@@ -1006,9 +1012,11 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	struct slim_controller *ctrl = sdev->ctrl;
 	struct slim_val_inf msg =  {0};
 	u8 wbuf[SLIM_MSGQ_BUF_LEN];
-	u8 rbuf[SLIM_MSGQ_BUF_LEN];
 	struct slim_msg_txn txn = {0,};
 	int i, ret;
+
+	if (!rt->num_ports || rt->num_ports > SLIM_MSG_RL_MASK - 8)
+		return -EINVAL;
 
 	txn.mt = SLIM_MSG_MT_DEST_REFERRED_USER;
 	txn.dt = SLIM_MSG_DEST_LOGICALADDR;
@@ -1017,7 +1025,6 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	txn.msg = &msg;
 	txn.msg->num_bytes = 0;
 	txn.msg->wbuf = wbuf;
-	txn.msg->rbuf = rbuf;
 
 	for (i = 0; i < rt->num_ports; i++) {
 		struct slim_port *port = &rt->ports[i];
@@ -1051,23 +1058,16 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 			else
 				wbuf[txn.msg->num_bytes++] =  port->ch.prrate;
 
-			ret = slim_alloc_txn_tid(ctrl, &txn);
-			if (ret) {
-				dev_err(&sdev->dev, "Fail to allocate TID\n");
-				return -ENXIO;
-			}
-			wbuf[txn.msg->num_bytes++] = txn.tid;
+			txn.msg->num_bytes++; /* TID at byte 4 */
 		}
 		wbuf[txn.msg->num_bytes++] = port->ch.id;
 	}
 
 	txn.mc = SLIM_USR_MC_DEF_ACT_CHAN;
 	txn.rl = txn.msg->num_bytes + 4;
-	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
+	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn, &wbuf[4]);
 	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
-		dev_err(&sdev->dev, "TX timed out:MC:0x%x,mt:0x%x", txn.mc,
-				txn.mt);
+		dev_err(&sdev->dev, "Define channel failed: %d\n", ret);
 		return ret;
 	}
 
@@ -1076,21 +1076,7 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	wbuf[1] = sdev->laddr;
 	txn.rl = txn.msg->num_bytes + 4;
 
-	ret = slim_alloc_txn_tid(ctrl, &txn);
-	if (ret) {
-		dev_err(ctrl->dev, "Fail to allocate TID\n");
-		return ret;
-	}
-
-	wbuf[0] = txn.tid;
-	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
-	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
-		dev_err(&sdev->dev, "TX timed out:MC:0x%x,mt:0x%x", txn.mc,
-				txn.mt);
-	}
-
-	return ret;
+	return qcom_slim_ngd_xfer_msg_sync(ctrl, &txn, &wbuf[0]);
 }
 
 static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
@@ -1115,18 +1101,11 @@ static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
 	txn.msg->wbuf = wbuf;
 	txn.msg->rbuf = rbuf;
 
-	ret = slim_alloc_txn_tid(ctrl, &txn);
-	if (ret < 0)
-		return ret;
-
-	wbuf[0] = (u8)txn.tid;
 	memcpy(&wbuf[1], ea, sizeof(*ea));
 
-	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn);
-	if (ret) {
-		slim_free_txn_tid(ctrl, &txn);
+	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn, &wbuf[0]);
+	if (ret)
 		return ret;
-	}
 
 	if (!memcmp(rbuf, failed_ea, 6))
 		return -ENXIO;
