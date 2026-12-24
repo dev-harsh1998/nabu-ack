@@ -1241,7 +1241,8 @@ struct action_ops {
 /*
  *  this functions is core for handling of linked stream
  *  Note: the stream state might be changed also on failure
- *  Note2: call with calling stream lock + link lock
+ *  Note2: use the stream and group locks for trigger actions, or hold
+ *  snd_pcm_link_rwsem for the buffer-serialized actions.
  */
 static int snd_pcm_action_group(const struct action_ops *ops,
 				struct snd_pcm_substream *substream,
@@ -1250,13 +1251,22 @@ static int snd_pcm_action_group(const struct action_ops *ops,
 {
 	struct snd_pcm_substream *s = NULL;
 	struct snd_pcm_substream *s1;
-	int res = 0, depth = 1;
+	int res = 0, depth = 1, buffers = 0;
 
 	snd_pcm_group_for_each_entry(s, substream) {
-		if (s != substream) {
-			if (!stream_lock)
-				mutex_lock_nested(&s->runtime->buffer_mutex, depth);
-			else if (s->pcm->nonatomic)
+		if (!stream_lock) {
+			/* PREPARE and RESET can enter through any peer. Take
+			 * all buffer locks in list order and exclude active
+			 * copies on every member, including linked siblings.
+			 */
+			if (!atomic_dec_unless_positive(&s->runtime->buffer_accessing)) {
+				res = -EBUSY;
+				goto _unlock;
+			}
+			mutex_lock_nested(&s->runtime->buffer_mutex, buffers);
+			buffers++;
+		} else if (s != substream) {
+			if (s->pcm->nonatomic)
 				mutex_lock_nested(&s->self_group.mutex, depth);
 			else
 				spin_lock_nested(&s->self_group.lock, depth);
@@ -1286,10 +1296,13 @@ static int snd_pcm_action_group(const struct action_ops *ops,
  _unlock:
 	/* unlock streams */
 	snd_pcm_group_for_each_entry(s1, substream) {
-		if (s1 != substream) {
-			if (!stream_lock)
-				mutex_unlock(&s1->runtime->buffer_mutex);
-			else if (s1->pcm->nonatomic)
+		if (!stream_lock) {
+			if (!buffers)
+				break;
+			snd_pcm_buffer_access_unlock(s1->runtime);
+			buffers--;
+		} else if (s1 != substream) {
+			if (s1->pcm->nonatomic)
 				mutex_unlock(&s1->self_group.mutex);
 			else
 				spin_unlock(&s1->self_group.lock);
@@ -1421,13 +1434,12 @@ static int snd_pcm_action_nonatomic(const struct action_ops *ops,
 
 	/* Guarantee the group members won't change during non-atomic action */
 	guard(rwsem_read)(&snd_pcm_link_rwsem);
+	if (snd_pcm_stream_linked(substream))
+		return snd_pcm_action_group(ops, substream, state, false);
 	res = snd_pcm_buffer_access_lock(substream->runtime);
 	if (res < 0)
 		return res;
-	if (snd_pcm_stream_linked(substream))
-		res = snd_pcm_action_group(ops, substream, state, false);
-	else
-		res = snd_pcm_action_single(ops, substream, state);
+	res = snd_pcm_action_single(ops, substream, state);
 	snd_pcm_buffer_access_unlock(substream->runtime);
 	return res;
 }
@@ -1444,7 +1456,7 @@ static int snd_pcm_pre_start(struct snd_pcm_substream *substream,
 	 * PREPARED state while replacing the DMA ring. Those operations
 	 * check the state under this stream lock after taking buffer_mutex.
 	 */
-	if (mutex_is_locked(&runtime->buffer_mutex))
+	if (atomic_read(&runtime->buffer_accessing) < 0)
 		return -EBUSY;
 	if (runtime->state != SNDRV_PCM_STATE_PREPARED)
 		return -EBADFD;
@@ -1970,7 +1982,11 @@ static int snd_pcm_pre_prepare(struct snd_pcm_substream *substream,
 	if (runtime->state == SNDRV_PCM_STATE_OPEN ||
 	    runtime->state == SNDRV_PCM_STATE_DISCONNECTED)
 		return -EBADFD;
-	if (snd_pcm_running(substream))
+	/* snd_pcm_prepare() drops paused and suspended streams first. If
+	 * either state reappears here a trigger raced that initial check.
+	 */
+	if (snd_pcm_running(substream) || runtime->state == SNDRV_PCM_STATE_PAUSED ||
+	    runtime->state == SNDRV_PCM_STATE_SUSPENDED)
 		return -EBUSY;
 	substream->f_flags = f_flags;
 	return 0;
@@ -2049,7 +2065,7 @@ static int snd_pcm_pre_drain_init(struct snd_pcm_substream *substream,
 	struct snd_pcm_runtime *runtime = substream->runtime;
 
 	if (runtime->state == SNDRV_PCM_STATE_PREPARED &&
-	    mutex_is_locked(&runtime->buffer_mutex))
+	    atomic_read(&runtime->buffer_accessing) < 0)
 		return -EBUSY;
 	switch (runtime->state) {
 	case SNDRV_PCM_STATE_OPEN:
