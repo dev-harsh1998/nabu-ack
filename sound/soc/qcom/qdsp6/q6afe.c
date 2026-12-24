@@ -6,7 +6,7 @@
 #include <linux/slab.h>
 #include <linux/kernel.h>
 #include <linux/uaccess.h>
-#include <linux/wait.h>
+#include <linux/completion.h>
 #include <linux/jiffies.h>
 #include <linux/sched.h>
 #include <linux/module.h>
@@ -376,8 +376,12 @@ struct q6afe {
 	struct device *dev;
 	struct q6core_svc_api_info ainfo;
 	struct mutex lock;
-	struct aprv2_ibasic_rsp_result_t result;
-	wait_queue_head_t wait;
+	spinlock_t cmd_lock; /* pending command and reply shared with APR */
+	struct completion cmd_done;
+	u32 token;
+	u32 pending_cmd;
+	u32 status;
+	u32 client_handle;
 	struct list_head port_list;
 	spinlock_t port_list_lock;
 };
@@ -631,10 +635,8 @@ struct afe_param_id_slot_mapping_cfg {
 } __packed;
 
 struct q6afe_port {
-	wait_queue_head_t wait;
 	union afe_port_config port_cfg;
-	struct afe_param_id_slot_mapping_cfg *scfg;
-	struct aprv2_ibasic_rsp_result_t result;
+	struct afe_param_id_slot_mapping_cfg scfg;
 	int token;
 	int id;
 	int cfg_type;
@@ -938,7 +940,6 @@ static void q6afe_port_free(struct kref *ref)
 	spin_lock_irqsave(&afe->port_list_lock, flags);
 	list_del(&port->node);
 	spin_unlock_irqrestore(&afe->port_list_lock, flags);
-	kfree(port->scfg);
 	kfree(port);
 }
 
@@ -950,9 +951,8 @@ static struct q6afe_port *q6afe_find_port(struct q6afe *afe, int token)
 
 	spin_lock_irqsave(&afe->port_list_lock, flags);
 	list_for_each_entry(p, &afe->port_list, node)
-		if (p->token == token) {
+		if (p->token == token && kref_get_unless_zero(&p->refcount)) {
 			ret = p;
-			kref_get(&p->refcount);
 			break;
 		}
 
@@ -963,50 +963,38 @@ static struct q6afe_port *q6afe_find_port(struct q6afe *afe, int token)
 static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 {
 	struct q6afe *afe = dev_get_drvdata(&adev->dev);
-	struct aprv2_ibasic_rsp_result_t *res;
-	struct apr_hdr *hdr = &data->hdr;
-	struct q6afe_port *port;
+	const struct aprv2_ibasic_rsp_result_t *res = data->payload;
+	const struct apr_hdr *hdr = &data->hdr;
 
-	if (!data->payload_size)
+	/* Commands are serialized at the service. A late reply must not
+	 * acquire a reference to a port which is closing or has been reused.
+	 */
+	guard(spinlock_irqsave)(&afe->cmd_lock);
+	if (!afe->pending_cmd || hdr->token != afe->token)
 		return 0;
 
-	res = data->payload;
 	switch (hdr->opcode) {
-	case APR_BASIC_RSP_RESULT: {
-		if (res->status) {
-			dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n",
-				res->opcode, res->status);
-		}
-		switch (res->opcode) {
-		case AFE_PORT_CMD_SET_PARAM_V2:
-		case AFE_PORT_CMD_DEVICE_STOP:
-		case AFE_PORT_CMD_DEVICE_START:
-		case AFE_SVC_CMD_SET_PARAM:
-			port = q6afe_find_port(afe, hdr->token);
-			if (port) {
-				port->result = *res;
-				wake_up(&port->wait);
-				kref_put(&port->refcount, q6afe_port_free);
-			} else if (hdr->token == AFE_CLK_TOKEN) {
-				afe->result = *res;
-				wake_up(&afe->wait);
-			}
-			break;
-		default:
-			dev_err(afe->dev, "Unknown cmd 0x%x\n",	res->opcode);
-			break;
-		}
-	}
+	case APR_BASIC_RSP_RESULT:
+		if (data->payload_size < (int)sizeof(*res) || res->opcode != afe->pending_cmd)
+			return 0;
+		if (res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST && !res->status)
+			return 0;
+		afe->status = res->status;
 		break;
 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
-		afe->result.opcode = hdr->opcode;
-		afe->result.status = res->status;
-		wake_up(&afe->wait);
+		/* The dedicated vote response contains one client handle. */
+		if (afe->pending_cmd != AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST ||
+		    data->payload_size < (int)sizeof(u32))
+			return 0;
+		afe->client_handle = *(u32 *)data->payload;
+		afe->status = 0;
 		break;
 	default:
-		break;
+		return 0;
 	}
 
+	afe->pending_cmd = 0;
+	complete(&afe->cmd_done);
 	return 0;
 }
 
@@ -1026,56 +1014,40 @@ int q6afe_get_port_id(int index)
 }
 EXPORT_SYMBOL_GPL(q6afe_get_port_id);
 
-static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
-			    struct q6afe_port *port, uint32_t rsp_opcode)
+static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt, u32 *client_handle)
 {
-	wait_queue_head_t *wait;
-	struct aprv2_ibasic_rsp_result_t *result;
 	int ret;
 
-	mutex_lock(&afe->lock);
-	if (port) {
-		wait = &port->wait;
-		result = &port->result;
-	} else {
-		result = &afe->result;
-		wait = &afe->wait;
+	guard(mutex)(&afe->lock);
+	scoped_guard(spinlock_irqsave, &afe->cmd_lock) {
+		reinit_completion(&afe->cmd_done);
+		afe->token = ((afe->token + BIT(16)) & GENMASK(31, 16)) |
+			     (pkt->hdr.token & GENMASK(15, 0));
+		pkt->hdr.token = afe->token;
+		afe->pending_cmd = pkt->hdr.opcode;
 	}
-
-	result->opcode = 0;
-	result->status = 0;
 
 	ret = apr_send_pkt(afe->apr, pkt);
-	if (ret < 0) {
-		dev_err(afe->dev, "packet not transmitted (%d)\n", ret);
-		ret = -EINVAL;
-		goto err;
-	}
-
-	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode),
-				 msecs_to_jiffies(TIMEOUT_MS));
-	if (!ret) {
+	if (ret >= 0 && !wait_for_completion_timeout(&afe->cmd_done, msecs_to_jiffies(TIMEOUT_MS)))
 		ret = -ETIMEDOUT;
-	} else if (result->status > 0) {
-		dev_err(afe->dev, "DSP returned error[%x]\n",
-			result->status);
-		/* Keep ADSP_EALREADY distinct: q6afe-dai needs it to resync a
-		 * port that the DSP still considers running.
-		 */
-		ret = (result->status == ADSP_EALREADY) ? -EALREADY : -EINVAL;
-	} else {
-		ret = 0;
+
+	guard(spinlock_irqsave)(&afe->cmd_lock);
+	if (afe->pending_cmd) {
+		afe->pending_cmd = 0;
+		return ret;
 	}
-
-err:
-	mutex_unlock(&afe->lock);
-
-	return ret;
+	/* Preserve the port resynchronization in q6afe-dai. */
+	if (afe->status == ADSP_EALREADY)
+		return -EALREADY;
+	if (afe->status)
+		return q6dsp_cmd_errno(afe->status);
+	if (client_handle)
+		*client_handle = afe->client_handle;
+	return 0;
 }
 
-static int q6afe_set_param(struct q6afe *afe, struct q6afe_port *port,
-			   void *data, int param_id, int module_id, int psize,
-			   int token)
+static int q6afe_set_param(struct q6afe *afe, void *data, int param_id,
+			   int module_id, int psize, int token)
 {
 	struct afe_svc_cmd_set_param *param;
 	struct afe_port_param_data_v2 *pdata;
@@ -1111,7 +1083,7 @@ static int q6afe_set_param(struct q6afe *afe, struct q6afe_port *port,
 	pdata->param_id = param_id;
 	pdata->param_size = psize;
 
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_SVC_CMD_SET_PARAM);
+	ret = afe_apr_send_pkt(afe, pkt, NULL);
 	if (ret)
 		dev_err(afe->dev, "AFE set params failed %d\n", ret);
 
@@ -1122,7 +1094,7 @@ static int q6afe_set_param(struct q6afe *afe, struct q6afe_port *port,
 static int q6afe_port_set_param(struct q6afe_port *port, void *data,
 				int param_id, int module_id, int psize)
 {
-	return q6afe_set_param(port->afe, port, data, param_id, module_id,
+	return q6afe_set_param(port->afe, data, param_id, module_id,
 			       psize, port->token);
 }
 
@@ -1166,7 +1138,7 @@ static int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
 	pdata->param_id = param_id;
 	pdata->param_size = psize;
 
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_SET_PARAM_V2);
+	ret = afe_apr_send_pkt(afe, pkt, NULL);
 	if (ret)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 		       port_id, ret);
@@ -1213,7 +1185,7 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 	cset.clk_root = clk_root;
 	cset.enable = !!freq;
 
-	return q6afe_set_param(afe, NULL, &cset, AFE_PARAM_ID_CLOCK_SET,
+	return q6afe_set_param(afe, &cset, AFE_PARAM_ID_CLOCK_SET,
 			       AFE_MODULE_CLOCK_SET, sizeof(cset),
 			       AFE_CLK_TOKEN);
 }
@@ -1315,7 +1287,7 @@ int q6afe_port_stop(struct q6afe_port *port)
 	stop->port_id = port_id;
 	stop->reserved = 0;
 
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_STOP);
+	ret = afe_apr_send_pkt(afe, pkt, NULL);
 	if (ret)
 		dev_err(afe->dev, "AFE close failed %d\n", ret);
 
@@ -1372,16 +1344,12 @@ void q6afe_tdm_port_prepare(struct q6afe_port *port,
 
 	pcfg->tdm_cfg.slot_width = cfg->slot_width;
 	pcfg->tdm_cfg.slot_mask = cfg->slot_mask;
-	port->scfg = kzalloc(sizeof(*port->scfg), GFP_KERNEL);
-	if (!port->scfg)
-		return;
 
-	port->scfg->minor_version = AFE_API_VERSION_SLOT_MAPPING_CONFIG;
-	port->scfg->num_channels = cfg->num_channels;
-	port->scfg->bitwidth = cfg->bit_width;
-	port->scfg->data_align_type = cfg->data_align_type;
-	memcpy(port->scfg->ch_mapping, cfg->ch_mapping,
-			sizeof(u16) * AFE_PORT_MAX_AUDIO_CHAN_CNT);
+	port->scfg.minor_version = AFE_API_VERSION_SLOT_MAPPING_CONFIG;
+	port->scfg.num_channels = cfg->num_channels;
+	port->scfg.bitwidth = cfg->bit_width;
+	port->scfg.data_align_type = cfg->data_align_type;
+	memcpy(port->scfg.ch_mapping, cfg->ch_mapping, sizeof(port->scfg.ch_mapping));
 }
 EXPORT_SYMBOL_GPL(q6afe_tdm_port_prepare);
 
@@ -1690,10 +1658,10 @@ int q6afe_port_start(struct q6afe_port *port)
 		return ret;
 	}
 
-	if (port->scfg) {
-		ret  = q6afe_port_set_param_v2(port, port->scfg,
-					AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG,
-					AFE_MODULE_TDM, sizeof(*port->scfg));
+	if (port->scfg.minor_version) {
+		ret = q6afe_port_set_param_v2(port, &port->scfg,
+					      AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG,
+					      AFE_MODULE_TDM, sizeof(port->scfg));
 		if (ret) {
 			dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
@@ -1720,7 +1688,7 @@ int q6afe_port_start(struct q6afe_port *port)
 
 	start->port_id = port_id;
 
-	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_START);
+	ret = afe_apr_send_pkt(afe, pkt, NULL);
 	if (ret)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
@@ -1752,12 +1720,11 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 		return ERR_PTR(-EINVAL);
 	}
 
-	/* if port is multiple times bind/unbind before callback finishes */
+	/* Serialize lookup and insertion for shared ports. */
+	guard(mutex)(&afe->lock);
 	port = q6afe_find_port(afe, id);
-	if (port) {
-		dev_err(dev, "AFE Port already open\n");
+	if (port)
 		return port;
-	}
 
 	port_id = port_maps[id].port_id;
 
@@ -1812,8 +1779,6 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	port = kzalloc(sizeof(*port), GFP_KERNEL);
 	if (!port)
 		return ERR_PTR(-ENOMEM);
-
-	init_waitqueue_head(&port->wait);
 
 	port->token = id;
 	port->id = port_id;
@@ -1909,8 +1874,7 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	strscpy(vote_cfg->client_name, client_name,
 			sizeof(vote_cfg->client_name));
 
-	ret = afe_apr_send_pkt(afe, pkt, NULL,
-			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
+	ret = afe_apr_send_pkt(afe, pkt, client_handle);
 	if (ret)
 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
 
@@ -1932,7 +1896,8 @@ static int q6afe_probe(struct apr_device *adev)
 	q6core_get_svc_api_info(adev->svc_id, &afe->ainfo);
 	afe->apr = adev;
 	mutex_init(&afe->lock);
-	init_waitqueue_head(&afe->wait);
+	spin_lock_init(&afe->cmd_lock);
+	init_completion(&afe->cmd_done);
 	afe->dev = dev;
 	INIT_LIST_HEAD(&afe->port_list);
 	spin_lock_init(&afe->port_list_lock);
