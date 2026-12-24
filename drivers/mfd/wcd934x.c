@@ -161,7 +161,7 @@ static int wcd934x_slim_status_up(struct slim_device *sdev)
 
 	ddata = dev_get_drvdata(dev);
 
-	ddata->regmap = regmap_init_slimbus(sdev, &wcd934x_regmap_config);
+	ddata->regmap = devm_regmap_init_slimbus(sdev, &wcd934x_regmap_config);
 	if (IS_ERR(ddata->regmap)) {
 		dev_err(dev, "Error allocating slim regmap\n");
 		return PTR_ERR(ddata->regmap);
@@ -209,6 +209,13 @@ static int wcd934x_slim_status(struct slim_device *sdev,
 	return 0;
 }
 
+static void wcd934x_disable_supplies(void *data)
+{
+	struct wcd934x_ddata *ddata = data;
+
+	regulator_bulk_disable(WCD934X_MAX_SUPPLY, ddata->supplies);
+}
+
 static int wcd934x_slim_probe(struct slim_device *sdev)
 {
 	struct device *dev = &sdev->dev;
@@ -223,7 +230,7 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 
 	ddata->irq = of_irq_get(np, 0);
 	if (ddata->irq < 0)
-		return dev_err_probe(ddata->dev, ddata->irq,
+		return dev_err_probe(dev, ddata->irq,
 				     "Failed to get IRQ\n");
 
 	ddata->extclk = devm_clk_get(dev, "extclk");
@@ -237,13 +244,16 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 	ddata->supplies[3].supply = "vdd-rx";
 	ddata->supplies[4].supply = "vdd-io";
 
-	ret = regulator_bulk_get(dev, WCD934X_MAX_SUPPLY, ddata->supplies);
+	ret = devm_regulator_bulk_get(dev, WCD934X_MAX_SUPPLY, ddata->supplies);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get supplies\n");
 
 	ret = regulator_bulk_enable(WCD934X_MAX_SUPPLY, ddata->supplies);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to enable supplies\n");
+	ret = devm_add_action_or_reset(dev, wcd934x_disable_supplies, ddata);
+	if (ret)
+		return ret;
 
 	/*
 	 * For WCD934X, it takes about 600us for the Vout_A and
@@ -252,11 +262,8 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 	 */
 	usleep_range(600, 650);
 	reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
-	if (IS_ERR(reset_gpio)) {
-		ret = dev_err_probe(dev, PTR_ERR(reset_gpio),
-				    "Failed to get reset gpio\n");
-		goto err_disable_regulators;
-	}
+	if (IS_ERR(reset_gpio))
+		return dev_err_probe(dev, PTR_ERR(reset_gpio), "Failed to get reset gpio\n");
 	msleep(20);
 	gpiod_set_value(reset_gpio, 1);
 	msleep(20);
@@ -265,17 +272,10 @@ static int wcd934x_slim_probe(struct slim_device *sdev)
 	dev_set_drvdata(dev, ddata);
 
 	return 0;
-
-err_disable_regulators:
-	regulator_bulk_disable(WCD934X_MAX_SUPPLY, ddata->supplies);
-	return ret;
 }
 
 static void wcd934x_slim_remove(struct slim_device *sdev)
 {
-	struct wcd934x_ddata *ddata = dev_get_drvdata(&sdev->dev);
-
-	regulator_bulk_disable(WCD934X_MAX_SUPPLY, ddata->supplies);
 	mfd_remove_devices(&sdev->dev);
 }
 
