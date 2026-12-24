@@ -266,11 +266,15 @@ struct q6asm {
 	struct apr_device *adev;
 	struct device *dev;
 	struct q6core_svc_api_info ainfo;
-	atomic_t cmd_seq;
-	atomic_t data_seq;
 	spinlock_t slock;
 	struct audio_client *session[MAX_SESSIONS + 1];
+	u32 expired_maps[2 * MAX_SESSIONS];
+	unsigned int expired_next;
 };
+
+/* Rebinding an APR service must not restart its token sequence. */
+static atomic_t cmd_seq = ATOMIC_INIT(0);
+static atomic_t data_seq = ATOMIC_INIT(0);
 
 struct audio_client {
 	int session;
@@ -281,6 +285,7 @@ struct audio_client {
 	spinlock_t lock;
 	struct kref refcount;
 	struct completion released;
+	bool retiring;
 	/* idx:1 out port, 0: in port */
 	struct audio_port_data port[2];
 	struct completion cmd_done;
@@ -305,15 +310,64 @@ static inline void q6asm_add_hdr(struct audio_client *ac, struct apr_hdr *hdr,
 		hdr->token = ac->session;
 }
 
-static u32 q6asm_next_token(struct audio_client *ac, u16 id)
+static u32 q6asm_next_token(u16 id)
 {
-	return ASM_TOKEN_TAG | ((u32)atomic_inc_return(&ac->q6asm->cmd_seq) << 16) | id;
+	return ASM_TOKEN_TAG | ((u32)atomic_inc_return(&cmd_seq) << 16) | id;
 }
 
 /* Keep high-rate buffer traffic out of the command sequence space. */
-static u32 q6asm_data_token(struct audio_client *ac, u8 index)
+static u32 q6asm_data_token(u8 index)
 {
-	return ASM_TOKEN_TAG | ((u32)atomic_inc_return(&ac->q6asm->data_seq) << 8) | index;
+	return ASM_TOKEN_TAG | ((u32)atomic_inc_return(&data_seq) << 8) | index;
+}
+
+/* A timed-out MAP can allocate a DSP handle after the client is gone.
+ * Retain only tokens, never the client or DMA buffer. Bound the history
+ * even if the DSP stops replying altogether.
+ */
+static bool q6asm_take_expired_map(struct q6asm *a, u32 token)
+{
+	unsigned int i;
+
+	if (!token)
+		return false;
+	guard(spinlock_irqsave)(&a->slock);
+	for (i = 0; i < ARRAY_SIZE(a->expired_maps); i++) {
+		if (a->expired_maps[i] == token) {
+			a->expired_maps[i] = 0;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void q6asm_expire_map(struct q6asm *a, u32 token)
+{
+	guard(spinlock_irqsave)(&a->slock);
+	a->expired_maps[a->expired_next++] = token;
+	if (a->expired_next == ARRAY_SIZE(a->expired_maps))
+		a->expired_next = 0;
+}
+
+static void q6asm_release_late_map(struct q6asm *a, u32 token, u32 handle)
+{
+	struct {
+		struct apr_hdr hdr;
+		struct avs_cmd_shared_mem_unmap_regions unmap;
+	} pkt = {};
+
+	if (!q6asm_take_expired_map(a, token) || !handle)
+		return;
+	/* Never wait on the APR worker. An untagged reply cannot complete
+	 * a synchronous UNMAP in a subsequent owner of this session.
+	 */
+	pkt.hdr.hdr_field = APR_SEQ_CMD_HDR_FIELD;
+	pkt.hdr.pkt_size = sizeof(pkt);
+	pkt.hdr.token = token & ~ASM_TOKEN_TAG;
+	pkt.hdr.opcode = ASM_CMD_SHARED_MEM_UNMAP_REGIONS;
+	pkt.unmap.mem_map_handle = handle;
+	if (apr_send_pkt(a->adev, (struct apr_pkt *)&pkt) < 0)
+		dev_err_ratelimited(a->dev, "Cannot release late ASM map %#x\n", handle);
 }
 
 /*
@@ -347,7 +401,9 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 	/* APR echoes the token. Keep the session and direction in the low
 	 * bits and distinguish retries, including across a PCM reopen.
 	 */
-	hdr->token = q6asm_next_token(ac, hdr->token);
+	hdr->token = q6asm_next_token(hdr->token);
+	if (hdr->opcode == ASM_CMD_SHARED_MEM_MAP_REGIONS)
+		q6asm_take_expired_map(ac->q6asm, hdr->token);
 	spin_lock_irqsave(&ac->lock, flags);
 	reinit_completion(&ac->cmd_done);
 	ac->pending_cmd = hdr->opcode;
@@ -361,11 +417,19 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 		 */
 		spin_lock_irqsave(&ac->lock, flags);
 		if (ac->pending_cmd) {
+			if (rc >= 0 && ac->pending_cmd == ASM_CMD_SHARED_MEM_MAP_REGIONS)
+				q6asm_expire_map(ac->q6asm, hdr->token);
 			ac->pending_cmd = 0;
 			spin_unlock_irqrestore(&ac->lock, flags);
 			if (rc < 0)
 				return rc;
 
+			/* CLOSE is sequenced behind the uncertain OPEN, while
+			 * this caller still exclusively owns the session.
+			 */
+			if (hdr->opcode == ASM_STREAM_CMD_OPEN_WRITE_V3 ||
+			    hdr->opcode == ASM_STREAM_CMD_OPEN_READ_V3)
+				q6asm_cmd_nowait(ac, hdr->dest_port & 0xff, CMD_CLOSE);
 			dev_err(ac->dev, "session %d CMD %x token %x timeout\n",
 				ac->session, hdr->opcode, hdr->token);
 			return -ETIMEDOUT;
@@ -608,11 +672,13 @@ void q6asm_audio_client_free(struct audio_client *ac)
 
 	/* After returning the DAI may immediately free ac->priv. */
 	spin_lock_irqsave(&a->slock, flags);
-	a->session[ac->session] = NULL;
+	ac->retiring = true;
 	spin_unlock_irqrestore(&a->slock, flags);
 
 	kref_put(&ac->refcount, q6asm_audio_client_release);
 	wait_for_completion(&ac->released);
+	scoped_guard(spinlock_irqsave, &a->slock)
+		a->session[ac->session] = NULL;
 	/* An unmap error may have left the host-side descriptors allocated. */
 	kfree(ac->port[SNDRV_PCM_STREAM_PLAYBACK].buf);
 	kfree(ac->port[SNDRV_PCM_STREAM_CAPTURE].buf);
@@ -633,7 +699,7 @@ static struct audio_client *q6asm_get_audio_client(struct q6asm *a,
 	}
 
 	/* check for valid session */
-	if (!a->session[session_id])
+	if (!a->session[session_id] || a->session[session_id]->retiring)
 		goto err;
 	else if (a->session[session_id]->session != session_id)
 		goto err;
@@ -819,10 +885,8 @@ static int q6asm_srvc_callback(struct apr_device *adev,
 
 	sid = (hdr->token >> 8) & 0x0F;
 	ac = q6asm_get_audio_client(q6asm, sid);
-	if (!ac) {
-		dev_err(&adev->dev, "Audio Client not active\n");
+	if (!ac && hdr->opcode != ASM_CMDRSP_SHARED_MEM_MAP_REGIONS)
 		return 0;
-	}
 
 	result = data->payload;
 
@@ -845,12 +909,18 @@ static int q6asm_srvc_callback(struct apr_device *adev,
 			break;
 		}
 		goto done;
-	case ASM_CMDRSP_SHARED_MEM_MAP_REGIONS:
-		if (data->payload_size < (int)sizeof(u32))
+	case ASM_CMDRSP_SHARED_MEM_MAP_REGIONS: {
+		u32 handle;
+
+		if (data->payload_size < (int)sizeof(handle))
 			goto done;
-		q6asm_complete_cmd(ac, hdr->token, ASM_CMD_SHARED_MEM_MAP_REGIONS,
-				   result->opcode ? ADSP_EOK : ADSP_EHANDLE, result->opcode);
-		break;
+		handle = *(u32 *)data->payload;
+		if (ac)
+			q6asm_complete_cmd(ac, hdr->token, ASM_CMD_SHARED_MEM_MAP_REGIONS,
+					   handle ? ADSP_EOK : ADSP_EHANDLE, handle);
+		q6asm_release_late_map(q6asm, hdr->token, handle);
+		goto done;
+	}
 	case ASM_CMD_SHARED_MEM_UNMAP_REGIONS:
 		q6asm_complete_cmd(ac, hdr->token, hdr->opcode, 0, 0);
 		break;
@@ -863,7 +933,8 @@ static int q6asm_srvc_callback(struct apr_device *adev,
 		ac->cb(hdr->opcode, hdr->token, data->payload, ac->priv);
 
 done:
-	kref_put(&ac->refcount, q6asm_audio_client_release);
+	if (ac)
+		kref_put(&ac->refcount, q6asm_audio_client_release);
 
 	return 0;
 }
@@ -1059,7 +1130,7 @@ static int __q6asm_run(struct audio_client *ac, uint32_t stream_id,
 	} else {
 		guard(spinlock_irqsave)(&ac->lock);
 
-		pkt->hdr.token = q6asm_next_token(ac, ac->session) & ~ASM_TOKEN_TAG;
+		pkt->hdr.token = q6asm_next_token(ac->session) & ~ASM_TOKEN_TAG;
 		rc = apr_send_pkt(ac->adev, pkt);
 		if (rc == pkt_size) {
 			ac->run_token = pkt->hdr.token;
@@ -1530,7 +1601,7 @@ int q6asm_read(struct audio_client *ac, uint32_t stream_id)
 
 	read->buf_size = ab->size;
 	read->seq_id = port->dsp_buf;
-	pkt->hdr.token = q6asm_data_token(ac, port->dsp_buf);
+	pkt->hdr.token = q6asm_data_token(port->dsp_buf);
 
 	rc = apr_send_pkt(ac->adev, pkt);
 	if (rc == pkt_size) {
@@ -1653,7 +1724,7 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 		rc = -EBUSY;
 		goto unlock;
 	}
-	pkt->hdr.token = q6asm_data_token(ac, port->dsp_buf);
+	pkt->hdr.token = q6asm_data_token(port->dsp_buf);
 	pkt->hdr.opcode = ASM_DATA_CMD_WRITE_V2;
 	write->buf_addr_lsw = lower_32_bits(ab->phys);
 	write->buf_addr_msw = upper_32_bits(ab->phys);
@@ -1784,8 +1855,6 @@ static int q6asm_probe(struct apr_device *adev)
 
 	q6asm->dev = dev;
 	q6asm->adev = adev;
-	atomic_set(&q6asm->cmd_seq, 0);
-	atomic_set(&q6asm->data_seq, 0);
 	spin_lock_init(&q6asm->slock);
 	dev_set_drvdata(dev, q6asm);
 
