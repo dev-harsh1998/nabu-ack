@@ -267,7 +267,8 @@ struct audio_port_data {
  */
 struct q6asm_pcm_release {
 	u32 handle;
-	u32 close_token;
+	u32 first_close;
+	u32 last_close;
 	u8 stream;
 	u8 dir;
 	bool closed;
@@ -287,6 +288,7 @@ struct q6asm {
 /* Rebinding an APR service must not restart its token sequence. */
 static atomic_t cmd_seq = ATOMIC_INIT(0);
 static atomic_t data_seq = ATOMIC_INIT(0);
+static atomic_t pcm_close_seq[MAX_SESSIONS + 1];
 
 struct audio_client {
 	int session;
@@ -332,6 +334,22 @@ static u32 q6asm_next_token(u16 id)
 static u32 q6asm_data_token(u8 index)
 {
 	return ASM_TOKEN_TAG | ((u32)atomic_inc_return(&data_seq) << 8) | index;
+}
+
+/* Use one sequence per session for PCM CLOSE. Bit 7 separates these
+ * tokens from compressed and asynchronous CLOSE (low byte = session).
+ * No new owner can OPEN until the previous release is resolved.
+ */
+static u32 q6asm_pcm_close_token(int session)
+{
+	return ((u32)atomic_inc_return(&pcm_close_seq[session]) << 8) | BIT(7) | session;
+}
+
+static bool q6asm_late_close(struct q6asm_pcm_release *release, u32 token)
+{
+	/* Unsigned distances also cover a sequence wrapping between retries. */
+	return release->first_close && (u8)token == (u8)release->first_close &&
+	       token - release->first_close <= release->last_close - release->first_close;
 }
 
 /* A timed-out MAP can allocate a DSP handle after the client is gone.
@@ -414,7 +432,10 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 	/* APR echoes the token. Keep the session and direction in the low
 	 * bits and distinguish retries, including across a PCM reopen.
 	 */
-	hdr->token = q6asm_next_token(hdr->token);
+	if (hdr->opcode == ASM_STREAM_CMD_CLOSE && ac->closing_pcm)
+		hdr->token = q6asm_pcm_close_token(ac->session);
+	else
+		hdr->token = q6asm_next_token(hdr->token);
 	if (hdr->opcode == ASM_CMD_SHARED_MEM_MAP_REGIONS)
 		q6asm_take_expired_map(ac->q6asm, hdr->token);
 	spin_lock_irqsave(&ac->lock, flags);
@@ -434,9 +455,12 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 				q6asm_expire_map(ac->q6asm, hdr->token);
 			if (rc >= 0 && ac->closing_pcm && ac->pending_cmd == ASM_STREAM_CMD_CLOSE) {
 				struct q6asm *a = ac->q6asm;
+				struct q6asm_pcm_release *release = &a->release[ac->session];
 
 				guard(spinlock)(&a->slock);
-				a->release[ac->session].close_token = hdr->token;
+				if (!release->first_close)
+					release->first_close = hdr->token;
+				release->last_close = hdr->token;
 			}
 			ac->pending_cmd = 0;
 			spin_unlock_irqrestore(&ac->lock, flags);
@@ -560,6 +584,7 @@ int q6asm_pcm_close(struct audio_client *ac, u32 stream)
 	scoped_guard(spinlock_irqsave, &a->slock) {
 		if (release->closed) {
 			release->closed = false;
+			release->first_close = 0;
 			return 0;
 		}
 	}
@@ -569,7 +594,7 @@ int q6asm_pcm_close(struct audio_client *ac, u32 stream)
 	guard(spinlock_irqsave)(&a->slock);
 	if (!ret || release->closed) {
 		release->closed = false;
-		release->close_token = 0;
+		release->first_close = 0;
 		return 0;
 	}
 	return ret;
@@ -856,10 +881,8 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 			q6asm_complete_cmd(ac, token, result->opcode, result->status, 0);
 		if (token && (!result->status || result->status == ADSP_ENOTEXIST)) {
 			guard(spinlock_irqsave)(&q6asm->slock);
-			if (token == release->close_token) {
+			if (q6asm_late_close(release, token))
 				release->closed = true;
-				release->close_token = 0;
-			}
 		}
 	}
 	if (!ac)
