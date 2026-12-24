@@ -87,26 +87,35 @@ struct q6adm_session_map_node_v5 {
 	u16 num_copps;
 } __packed;
 
-static struct q6copp *q6adm_find_copp(struct q6adm *adm, int port_idx,
-				  int copp_idx)
+static struct q6copp *q6adm_find_copp_locked(struct q6adm *adm, int port_idx,
+					     int copp_idx)
 {
 	struct q6copp *c;
-	struct q6copp *ret = NULL;
-	unsigned long flags;
 
-	spin_lock_irqsave(&adm->copps_list_lock, flags);
+	lockdep_assert_held(&adm->copps_list_lock);
 	list_for_each_entry(c, &adm->copps_list, node) {
-		if ((port_idx == c->afe_port) && (copp_idx == c->copp_idx)) {
-			ret = c;
-			kref_get(&c->refcount);
-			break;
-		}
+		if (port_idx == c->afe_port && copp_idx == c->copp_idx)
+			return c;
 	}
 
-	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
+	return NULL;
+}
 
-	return ret;
+static void q6adm_publish_result(struct aprv2_ibasic_rsp_result_t *result,
+				 u32 opcode, u32 status)
+{
+	result->status = status;
+	/* Publish the status and any newly allocated ID before the opcode. */
+	smp_store_release(&result->opcode, opcode);
+}
 
+static bool q6adm_result_ready(struct aprv2_ibasic_rsp_result_t *result,
+			       u32 cmd, u32 rsp)
+{
+	/* Pair with q6adm_publish_result() even if the waiter never sleeps. */
+	u32 opcode = smp_load_acquire(&result->opcode);
+
+	return opcode == cmd || (rsp && opcode == rsp);
 }
 
 static int q6adm_apr_send_copp_pkt(struct q6adm *adm, struct q6copp *copp,
@@ -117,7 +126,7 @@ static int q6adm_apr_send_copp_pkt(struct q6adm *adm, struct q6copp *copp,
 	int ret;
 
 	mutex_lock(&adm->lock);
-	copp->result.opcode = 0;
+	WRITE_ONCE(copp->result.opcode, 0);
 	copp->result.status = 0;
 	ret = apr_send_pkt(adm->apr, pkt);
 	if (ret < 0) {
@@ -127,15 +136,9 @@ static int q6adm_apr_send_copp_pkt(struct q6adm *adm, struct q6copp *copp,
 	}
 
 	/* Wait for the callback with copp id */
-	if (rsp_opcode)
-		ret = wait_event_timeout(copp->wait,
-					 (copp->result.opcode == opcode) ||
-					 (copp->result.opcode == rsp_opcode),
-					 msecs_to_jiffies(TIMEOUT_MS));
-	else
-		ret = wait_event_timeout(copp->wait,
-					 (copp->result.opcode == opcode),
-					 msecs_to_jiffies(TIMEOUT_MS));
+	ret = wait_event_timeout(copp->wait,
+				 q6adm_result_ready(&copp->result, opcode, rsp_opcode),
+				 msecs_to_jiffies(TIMEOUT_MS));
 
 	if (!ret) {
 		dev_err(dev, "ADM copp cmd timedout\n");
@@ -175,9 +178,11 @@ static void q6adm_free_copp(struct kref *ref)
 	unsigned long flags;
 	int ret;
 
-	ret = q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
-	if (ret < 0)
-		dev_err(adm->dev, "Failed to close copp %d\n", ret);
+	if (c->id != INVALID_COPP_ID) {
+		ret = q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
+		if (ret < 0)
+			dev_err(adm->dev, "Failed to close copp %d\n", ret);
+	}
 
 	spin_lock_irqsave(&adm->copps_list_lock, flags);
 	clear_bit(c->copp_idx, &adm->copp_bitmap[c->afe_port]);
@@ -212,23 +217,32 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT: {
+		if (data->payload_size < (int)sizeof(*result))
+			return -EINVAL;
 		if (result->status != 0) {
 			dev_err(&adev->dev, "cmd = 0x%x return error = 0x%x\n",
 				result->opcode, result->status);
 		}
 		switch (result->opcode) {
 		case ADM_CMD_DEVICE_OPEN_V5:
-		case ADM_CMD_DEVICE_CLOSE_V5:
-			list_for_each_entry(copp, &adm->copps_list, node) {
-				if ((port_idx == copp->afe_port) && (copp_idx == copp->copp_idx)) {
-					copp->result = *result;
-					wake_up(&copp->wait);
-					break;
-				}
+			/* A successful open must also provide a COPP ID. */
+			if (!result->status)
+				return 0;
+			fallthrough;
+		case ADM_CMD_DEVICE_CLOSE_V5: {
+			/* The final put waits for CLOSE on this very APR worker.
+			 * Pin by list lock until wake_up() has finished instead.
+			 */
+			guard(spinlock_irqsave)(&adm->copps_list_lock);
+			copp = q6adm_find_copp_locked(adm, port_idx, copp_idx);
+			if (copp) {
+				q6adm_publish_result(&copp->result, result->opcode, result->status);
+				wake_up(&copp->wait);
 			}
 			break;
+		}
 		case ADM_CMD_MATRIX_MAP_ROUTINGS_V5:
-			adm->result = *result;
+			q6adm_publish_result(&adm->result, result->opcode, result->status);
 			wake_up(&adm->matrix_map_wait);
 			break;
 
@@ -245,23 +259,23 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 			u16 copp_id;
 			u16 reserved;
 		} __packed *open = data->payload;
+		u32 status;
 
-		copp = q6adm_find_copp(adm, port_idx, copp_idx);
+		if (data->payload_size < (int)sizeof(*open))
+			return -EINVAL;
+
+		guard(spinlock_irqsave)(&adm->copps_list_lock);
+		copp = q6adm_find_copp_locked(adm, port_idx, copp_idx);
 		if (!copp)
 			return 0;
 
-		if (open->copp_id == INVALID_COPP_ID) {
-			dev_err(&adev->dev, "Invalid coppid rxed %d\n",
-				open->copp_id);
-			copp->result.status = ADSP_EBADPARAM;
-			wake_up(&copp->wait);
-			kref_put(&copp->refcount, q6adm_free_copp);
-			break;
-		}
-		copp->result.opcode = hdr->opcode;
-		copp->id = open->copp_id;
+		status = open->status;
+		if (!status && open->copp_id == INVALID_COPP_ID)
+			status = ADSP_EBADPARAM;
+		if (!status)
+			copp->id = open->copp_id;
+		q6adm_publish_result(&copp->result, hdr->opcode, status);
 		wake_up(&copp->wait);
-		kref_put(&copp->refcount, q6adm_free_copp);
 	}
 	break;
 	default:
@@ -289,6 +303,7 @@ static struct q6copp *q6adm_alloc_copp(struct q6adm *adm, int port_idx)
 		return ERR_PTR(-ENOMEM);
 
 	set_bit(idx, &adm->copp_bitmap[port_idx]);
+	c->id = INVALID_COPP_ID;
 	c->copp_idx = idx;
 	c->afe_port = port_idx;
 	c->adm = adm;
@@ -313,9 +328,11 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 	list_for_each_entry(c, &adm->copps_list, node) {
 		if ((port_id == c->afe_port) && (topology == c->topology) &&
 		    (mode == c->mode) && (rate == c->rate) &&
-		    (bit_width == c->bit_width) && (app_type == c->app_type)) {
+		    (bit_width == c->bit_width) && (app_type == c->app_type) &&
+		    c->channels == channel_mode && c->id != INVALID_COPP_ID &&
+		    kref_get_unless_zero(&c->refcount)) {
 			ret = c;
-			kref_get(&c->refcount);
+			break;
 		}
 	}
 	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
@@ -394,7 +411,7 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	unsigned long flags;
 	int ret = 0;
 
-	if (port_id < 0) {
+	if (port_id < 0 || port_id >= AFE_MAX_PORTS) {
 		dev_err(dev, "Invalid port_id %d\n", port_id);
 		return ERR_PTR(-EINVAL);
 	}
@@ -413,9 +430,6 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 		return ERR_CAST(copp);
 	}
 
-	list_add_tail(&copp->node, &adm->copps_list);
-	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
-
 	kref_init(&copp->refcount);
 	copp->topology = topology;
 	copp->mode = perf_mode;
@@ -423,6 +437,8 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	copp->channels = channel_mode;
 	copp->bit_width = bit_width;
 	copp->app_type = app_type;
+	list_add_tail(&copp->node, &adm->copps_list);
+	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
 
 	ret = q6adm_device_open(adm, copp, port_id, path, topology,
 				channel_mode, bit_width, rate);
@@ -520,19 +536,19 @@ int q6adm_matrix_map(struct device *dev, int path,
 		}
 		copp_idx = payload_map.copp_idx[i];
 
-		copp = q6adm_find_copp(adm, port_idx, copp_idx);
-		if (!copp) {
+		guard(spinlock_irqsave)(&adm->copps_list_lock);
+		copp = q6adm_find_copp_locked(adm, port_idx, copp_idx);
+		if (!copp || copp->id == INVALID_COPP_ID) {
 			kfree(pkt);
 			return -EINVAL;
 		}
 
 		copps_list[i] = copp->id;
-		kref_put(&copp->refcount, q6adm_free_copp);
 	}
 
 	mutex_lock(&adm->lock);
 	adm->result.status = 0;
-	adm->result.opcode = 0;
+	WRITE_ONCE(adm->result.opcode, 0);
 
 	ret = apr_send_pkt(adm->apr, pkt);
 	if (ret < 0) {
@@ -541,7 +557,7 @@ int q6adm_matrix_map(struct device *dev, int path,
 		goto fail_cmd;
 	}
 	ret = wait_event_timeout(adm->matrix_map_wait,
-				 adm->result.opcode == pkt->hdr.opcode,
+				 q6adm_result_ready(&adm->result, pkt->hdr.opcode, 0),
 				 msecs_to_jiffies(TIMEOUT_MS));
 	if (!ret) {
 		dev_err(dev, "routing for stream %d failed\n",
