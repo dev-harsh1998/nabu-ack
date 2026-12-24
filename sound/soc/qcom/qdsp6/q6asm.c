@@ -369,7 +369,7 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 	if (ac->cmd_status) {
 		dev_err(ac->dev, "session %d CMD %x DSP error %x\n",
 			ac->session, hdr->opcode, ac->cmd_status);
-		return -EINVAL;
+		return q6dsp_cmd_errno(ac->cmd_status);
 	}
 	return 0;
 }

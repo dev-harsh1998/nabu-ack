@@ -2,6 +2,7 @@
 
 #ifndef __Q6DSP_ERR_NO_H__
 #define __Q6DSP_ERR_NO_H__
+#include <linux/errno.h>
 #include <linux/kernel.h>
 
 /* Success. The operation completed with no errors. */
@@ -46,6 +47,27 @@
 #define ADSP_ENOMEMORY    0x00000014
 /* Item does not exist. */
 #define ADSP_ENOTEXIST    0x00000015
-/* Max count for adsp error code sent to HLOS*/
+
+/* Let PCM users retry a busy DSP without treating a valid format as
+ * unsupported. Keep the existing -EINVAL fallback for other rejections.
+ */
+static inline int q6dsp_cmd_errno(u32 status)
+{
+	switch (status) {
+	case ADSP_EOK:
+		return 0;
+	case ADSP_ENOTREADY:
+	case ADSP_EPENDING:
+	case ADSP_EPREEMPTED:
+		return -EAGAIN;
+	case ADSP_EBUSY:
+	case ADSP_ENORESOURCE:
+		return -EBUSY;
+	case ADSP_EABORTED:
+		return -EIO;
+	default:
+		return -EINVAL;
+	}
+}
 
 #endif /*__Q6DSP_ERR_NO_H__ */

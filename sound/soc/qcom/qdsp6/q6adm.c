@@ -125,7 +125,7 @@ static int q6adm_send_cmd(struct q6adm *adm, struct apr_pkt *pkt, struct q6copp 
 		if (adm->pending_cmd) {
 			adm->pending_cmd = 0;
 		} else if (adm->cmd_status) {
-			ret = -EINVAL;
+			ret = q6dsp_cmd_errno(adm->cmd_status);
 		} else {
 			if (opening)
 				opening->id = adm->opened_id;
