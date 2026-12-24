@@ -797,8 +797,10 @@ static int apm_probe(gpr_device_t *gdev)
 	}
 
 	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
-	if (ret)
+	if (ret) {
+		of_platform_depopulate(dev);
 		snd_soc_unregister_component(dev);
+	}
 
 	return ret;
 }

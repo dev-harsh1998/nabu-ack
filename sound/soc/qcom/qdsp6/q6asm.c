@@ -1981,6 +1981,7 @@ static int q6asm_probe(struct apr_device *adev)
 {
 	struct device *dev = &adev->dev;
 	struct q6asm *q6asm;
+	int ret;
 
 	q6asm = devm_kzalloc(dev, sizeof(*q6asm), GFP_KERNEL);
 	if (!q6asm)
@@ -1993,7 +1994,10 @@ static int q6asm_probe(struct apr_device *adev)
 	spin_lock_init(&q6asm->slock);
 	dev_set_drvdata(dev, q6asm);
 
-	return devm_of_platform_populate(dev);
+	ret = devm_of_platform_populate(dev);
+	if (ret)
+		of_platform_depopulate(dev);
+	return ret;
 }
 
 #ifdef CONFIG_OF

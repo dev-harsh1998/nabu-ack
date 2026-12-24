@@ -557,6 +557,7 @@ static int q6adm_probe(struct apr_device *adev)
 {
 	struct device *dev = &adev->dev;
 	struct q6adm *adm;
+	int ret;
 
 	adm = devm_kzalloc(dev, sizeof(*adm), GFP_KERNEL);
 	if (!adm)
@@ -572,7 +573,10 @@ static int q6adm_probe(struct apr_device *adev)
 	spin_lock_init(&adm->state_lock);
 	dev_set_drvdata(dev, adm);
 
-	return devm_of_platform_populate(dev);
+	ret = devm_of_platform_populate(dev);
+	if (ret)
+		of_platform_depopulate(dev);
+	return ret;
 }
 
 #ifdef CONFIG_OF
