@@ -66,6 +66,7 @@
 #define ASM_ASYNC_IO_MODE		0x0002
 #define ASM_TUN_READ_IO_MODE		0x0004	/* tunnel read write mode */
 #define ASM_TUN_WRITE_IO_MODE		0x0008	/* tunnel read write mode */
+#define ASM_TOKEN_TAG			BIT(31)
 #define ASM_SHIFT_GAPLESS_MODE_FLAG	31
 #define ADSP_MEMORY_MAP_SHMEM8_4K_POOL	3
 
@@ -249,6 +250,7 @@ struct asm_session_cmd_run_v2 {
 struct audio_buffer {
 	phys_addr_t phys;
 	uint32_t size;		/* size of buffer */
+	u32 write_token;
 };
 
 struct audio_port_data {
@@ -256,6 +258,7 @@ struct audio_port_data {
 	uint32_t num_periods;
 	uint32_t dsp_buf;
 	uint32_t mem_map_handle;
+	bool pcm_playback;
 };
 
 struct q6asm {
@@ -283,6 +286,7 @@ struct audio_client {
 	u32 pending_cmd;
 	u32 pending_token;
 	u32 cmd_status;
+	u32 run_token;
 	int perf_mode;
 	struct q6asm *q6asm;
 	struct device *dev;
@@ -298,6 +302,11 @@ static inline void q6asm_add_hdr(struct audio_client *ac, struct apr_hdr *hdr,
 	hdr->pkt_size = pkt_size;
 	if (cmd_flg)
 		hdr->token = ac->session;
+}
+
+static u32 q6asm_next_token(struct audio_client *ac, u16 id)
+{
+	return ASM_TOKEN_TAG | ((u32)atomic_inc_return(&ac->q6asm->cmd_seq) << 16) | id;
 }
 
 /*
@@ -327,11 +336,11 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 	unsigned long flags;
 	int rc;
 
-	mutex_lock(&ac->cmd_lock);
+	guard(mutex)(&ac->cmd_lock);
 	/* APR echoes the token. Keep the session and direction in the low
 	 * bits and distinguish retries, including across a PCM reopen.
 	 */
-	hdr->token |= BIT(31) | ((u32)atomic_inc_return(&ac->q6asm->cmd_seq) << 16);
+	hdr->token = q6asm_next_token(ac, hdr->token);
 	spin_lock_irqsave(&ac->lock, flags);
 	reinit_completion(&ac->cmd_done);
 	ac->pending_cmd = hdr->opcode;
@@ -339,31 +348,30 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 	spin_unlock_irqrestore(&ac->lock, flags);
 
 	rc = apr_send_pkt(ac->adev, pkt);
-	if (rc < 0)
-		goto cancel;
+	if (rc < 0 || !wait_for_completion_timeout(&ac->cmd_done, 5 * HZ)) {
+		/* A matching callback can win the race with the timeout.
+		 * Consume its result if it already installed a map handle.
+		 */
+		spin_lock_irqsave(&ac->lock, flags);
+		if (ac->pending_cmd) {
+			ac->pending_cmd = 0;
+			spin_unlock_irqrestore(&ac->lock, flags);
+			if (rc < 0)
+				return rc;
 
-	if (!wait_for_completion_timeout(&ac->cmd_done, 5 * HZ)) {
-		dev_err(ac->dev, "session %d CMD %x token %x timeout\n",
-			ac->session, hdr->opcode, hdr->token);
-		rc = -ETIMEDOUT;
-		goto cancel;
+			dev_err(ac->dev, "session %d CMD %x token %x timeout\n",
+				ac->session, hdr->opcode, hdr->token);
+			return -ETIMEDOUT;
+		}
+		spin_unlock_irqrestore(&ac->lock, flags);
 	}
 
-	rc = 0;
 	if (ac->cmd_status) {
 		dev_err(ac->dev, "session %d CMD %x DSP error %x\n",
 			ac->session, hdr->opcode, ac->cmd_status);
-		rc = -EINVAL;
+		return -EINVAL;
 	}
-	mutex_unlock(&ac->cmd_lock);
-	return rc;
-
-cancel:
-	spin_lock_irqsave(&ac->lock, flags);
-	ac->pending_cmd = 0;
-	spin_unlock_irqrestore(&ac->lock, flags);
-	mutex_unlock(&ac->cmd_lock);
-	return rc;
+	return 0;
 }
 
 static int __q6asm_memory_unmap(struct audio_client *ac, int dir)
@@ -410,6 +418,7 @@ static void q6asm_audio_client_free_buf(struct audio_client *ac,
 	spin_lock_irqsave(&ac->lock, flags);
 	buf = port->buf;
 	*port = (struct audio_port_data) {};
+	ac->run_token = 0;
 	spin_unlock_irqrestore(&ac->lock, flags);
 	kfree(buf);
 }
@@ -424,9 +433,12 @@ static void q6asm_audio_client_free_buf(struct audio_client *ac,
  */
 int q6asm_unmap_memory_regions(unsigned int dir, struct audio_client *ac)
 {
-	struct audio_port_data *port = &ac->port[dir];
+	struct audio_port_data *port;
 	int rc;
 
+	if (dir >= ARRAY_SIZE(ac->port))
+		return -EINVAL;
+	port = &ac->port[dir];
 	if (!port->buf)
 		return -EINVAL;
 
@@ -525,7 +537,7 @@ int q6asm_map_memory_regions(unsigned int dir, struct audio_client *ac,
 	int cnt;
 	int rc;
 
-	if (!periods || !period_sz)
+	if (!periods || !period_sz || dir >= ARRAY_SIZE(ac->port))
 		return -EINVAL;
 
 	spin_lock_irqsave(&ac->lock, flags);
@@ -623,6 +635,24 @@ err:
 	return ac;
 }
 
+/* A rejected WRITE can return a basic result instead of WRITE_DONE.
+ * There is no address or map handle in a basic result. Match the exact
+ * outstanding transfer before reporting an error to a reused PCM.
+ */
+static bool q6asm_rejected_write(struct audio_client *ac, u32 token)
+{
+	struct audio_port_data *port = &ac->port[SNDRV_PCM_STREAM_PLAYBACK];
+	u32 index = token & ASM_WRITE_TOKEN_MASK;
+
+	guard(spinlock_irqsave)(&ac->lock);
+	if (!port->pcm_playback || !token || index >= port->num_periods ||
+	    port->buf[index].write_token != token)
+		return false;
+
+	port->buf[index].write_token = 0;
+	return true;
+}
+
 static int32_t q6asm_stream_callback(struct apr_device *adev,
 				     struct apr_resp_pkt *data,
 				     int session_id)
@@ -658,6 +688,14 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 			client_event = ASM_CLIENT_EVENT_CMD_FLUSH_DONE;
 			break;
 		case ASM_SESSION_CMD_RUN_V2:
+			/* Asynchronous RUNs may be superseded by pause/resume. */
+			if (!(hdr->token & ASM_TOKEN_TAG)) {
+				guard(spinlock_irqsave)(&ac->lock);
+
+				if (!ac->run_token || hdr->token != ac->run_token)
+					goto done;
+				ac->run_token = 0;
+			}
 			client_event = result->status ? ASM_CLIENT_EVENT_PLAYBACK_ERROR :
 							ASM_CLIENT_EVENT_CMD_RUN_DONE;
 			break;
@@ -675,9 +713,13 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 		case ASM_DATA_CMD_REMOVE_INITIAL_SILENCE:
 		case ASM_DATA_CMD_REMOVE_TRAILING_SILENCE:
 			break;
+		case ASM_DATA_CMD_WRITE_V2:
+			if (result->status && q6asm_rejected_write(ac, hdr->token) && ac->cb)
+				ac->cb(ASM_CLIENT_EVENT_PLAYBACK_ERROR, hdr->token,
+				       data->payload, ac->priv);
+			goto done;
 		case ASM_DATA_CMD_EOS:
 		case ASM_DATA_CMD_READ_V2:
-		case ASM_DATA_CMD_WRITE_V2:
 			/* response as result of close stream */
 			goto done;
 		default:
@@ -709,7 +751,9 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 
 			if (!port->buf || token >= port->num_periods ||
 			    data->payload_size < (int)sizeof(*done) ||
-			    done->mem_map_handle != port->mem_map_handle) {
+			    !port->mem_map_handle || done->mem_map_handle != port->mem_map_handle ||
+			    (port->pcm_playback && (!hdr->token ||
+			     port->buf[token].write_token != hdr->token))) {
 				spin_unlock_irqrestore(&ac->lock, flags);
 				goto done;
 			}
@@ -724,7 +768,8 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 				ret = -EINVAL;
 				goto done;
 			}
-			if (done->status)
+			port->buf[token].write_token = 0;
+			if (port->pcm_playback && done->status)
 				client_event = ASM_CLIENT_EVENT_PLAYBACK_ERROR;
 			spin_unlock_irqrestore(&ac->lock, flags);
 		}
@@ -993,7 +1038,10 @@ int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
 	if (rc < 0)
 		goto err;
 
-	ac->io_mode |= ASM_TUN_WRITE_IO_MODE;
+	scoped_guard(spinlock_irqsave, &ac->lock) {
+		ac->io_mode |= ASM_TUN_WRITE_IO_MODE;
+		ac->port[SNDRV_PCM_STREAM_PLAYBACK].pcm_playback = format == FORMAT_LINEAR_PCM;
+	}
 
 err:
 	kfree(pkt);
@@ -1027,9 +1075,14 @@ static int __q6asm_run(struct audio_client *ac, uint32_t stream_id,
 	if (wait) {
 		rc = q6asm_ac_send_cmd_sync(ac, pkt);
 	} else {
+		guard(spinlock_irqsave)(&ac->lock);
+
+		pkt->hdr.token = q6asm_next_token(ac, ac->session) & ~ASM_TOKEN_TAG;
 		rc = apr_send_pkt(ac->adev, pkt);
-		if (rc == pkt_size)
+		if (rc == pkt_size) {
+			ac->run_token = pkt->hdr.token;
 			rc = 0;
+		}
 	}
 
 	kfree(pkt);
@@ -1596,7 +1649,11 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, false, stream_id);
 
 	ab = &port->buf[port->dsp_buf];
-	pkt->hdr.token = port->dsp_buf | (len << ASM_WRITE_TOKEN_LEN_SHIFT);
+	/* Compressed playback uses the upper bits for fragment accounting. */
+	if (port->pcm_playback)
+		pkt->hdr.token = q6asm_next_token(ac, port->dsp_buf);
+	else
+		pkt->hdr.token = port->dsp_buf | (len << ASM_WRITE_TOKEN_LEN_SHIFT);
 	pkt->hdr.opcode = ASM_DATA_CMD_WRITE_V2;
 	write->buf_addr_lsw = lower_32_bits(ab->phys);
 	write->buf_addr_msw = upper_32_bits(ab->phys);
@@ -1611,6 +1668,7 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 
 	rc = apr_send_pkt(ac->adev, pkt);
 	if (rc == pkt_size) {
+		ab->write_token = pkt->hdr.token;
 		if (++port->dsp_buf == port->num_periods)
 			port->dsp_buf = 0;
 		rc = 0;
