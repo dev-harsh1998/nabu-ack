@@ -326,9 +326,15 @@ static void dpcm_set_fe_update_state(struct snd_soc_pcm_runtime *fe,
 
 	snd_pcm_stream_lock_irq(substream);
 	if (state == SND_SOC_DPCM_UPDATE_NO && fe->dpcm[stream].trigger_pending) {
-		dpcm_fe_dai_do_trigger(substream,
-				       fe->dpcm[stream].trigger_pending - 1);
+		int cmd = fe->dpcm[stream].trigger_pending - 1;
+
 		fe->dpcm[stream].trigger_pending = 0;
+		/* ALSA has returned success to the caller. A failed deferred
+		 * start must wake blocked I/O instead of waiting for an IRQ.
+		 */
+		if (dpcm_fe_dai_do_trigger(substream, cmd) < 0 &&
+		    substream->runtime && snd_pcm_running(substream))
+			snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
 	}
 	fe->dpcm[stream].runtime_update = state;
 	snd_pcm_stream_unlock_irq(substream);
@@ -1339,11 +1345,13 @@ static int dpcm_be_connect(struct snd_soc_pcm_runtime *fe,
 }
 
 /* reparent a BE onto another FE */
-static void dpcm_be_reparent(struct snd_soc_pcm_runtime *fe,
-			struct snd_soc_pcm_runtime *be, int stream)
+static void dpcm_be_reparent(struct snd_soc_dpcm *link, int stream)
 {
+	struct snd_soc_pcm_runtime *fe = link->fe;
+	struct snd_soc_pcm_runtime *be = link->be;
 	struct snd_soc_dpcm *dpcm;
 	struct snd_pcm_substream *fe_substream, *be_substream;
+	unsigned long flags;
 
 	/* reparent if BE is connected to other FEs */
 	if (!be->dpcm[stream].users)
@@ -1363,7 +1371,16 @@ static void dpcm_be_reparent(struct snd_soc_pcm_runtime *fe,
 			stream ? "<-" : "->", dpcm->be->dai_link->name);
 
 		fe_substream = snd_soc_dpcm_get_substream(dpcm->fe, stream);
+		snd_pcm_stream_lock_irqsave_nested(be_substream, flags);
+		/* Even a failed STOP cannot leave a reference owned by a
+		 * link that is about to disappear.
+		 */
+		if (link->trigger_state == SND_SOC_DPCM_STATE_START)
+			be->dpcm[stream].be_start--;
+		if (link->trigger_state == SND_SOC_DPCM_STATE_PAUSED)
+			be->dpcm[stream].be_pause--;
 		be_substream->runtime = fe_substream->runtime;
+		snd_pcm_stream_unlock_irqrestore(be_substream, flags);
 		break;
 	}
 }
@@ -1391,7 +1408,7 @@ void dpcm_be_disconnect(struct snd_soc_pcm_runtime *fe, int stream)
 			stream ? "<-" : "->", dpcm->be->dai_link->name);
 
 		/* BEs still alive need new FE */
-		dpcm_be_reparent(fe, dpcm->be, stream);
+		dpcm_be_reparent(dpcm, stream);
 
 		list_del(&dpcm->list_be);
 		list_move(&dpcm->list_fe, &deleted_dpcms);
@@ -2008,6 +2025,11 @@ void dpcm_be_dai_hw_free(struct snd_soc_pcm_runtime *fe, int stream)
 {
 	struct snd_soc_dpcm *dpcm;
 
+	/* A suspended, previously paused stream can reach hw_free without
+	 * another ALSA trigger. Drop only this FE's remaining references.
+	 */
+	dpcm_be_dai_trigger(fe, stream, SNDRV_PCM_TRIGGER_STOP);
+
 	/* only hw_params backends that are either sinks or sources
 	 * to this frontend DAI */
 	for_each_dpcm_be(fe, stream, dpcm) {
@@ -2180,14 +2202,119 @@ out:
 	return soc_pcm_ret(fe, ret);
 }
 
-int dpcm_be_dai_trigger(struct snd_soc_pcm_runtime *fe, int stream,
-			       int cmd)
+/* A shared BE can have running, paused and suspended users at once.
+ * Account for this link only, and update counts after the hardware
+ * transition succeeds. Called with the BE stream lock held.
+ */
+static int dpcm_be_trigger_one(struct snd_soc_dpcm *dpcm,
+			       struct snd_pcm_substream *s, int cmd)
+{
+	struct snd_soc_dpcm_runtime *be = &dpcm->be->dpcm[s->stream];
+	enum snd_soc_dpcm_state state = be->state;
+	enum snd_soc_dpcm_state next;
+	bool running = dpcm->trigger_state == SND_SOC_DPCM_STATE_START;
+	bool paused = dpcm->trigger_state == SND_SOC_DPCM_STATE_PAUSED;
+	int start = be->be_start - running;
+	int pause = be->be_pause - paused;
+	int trigger = -1, ret;
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		if (running)
+			return 0;
+		next = SND_SOC_DPCM_STATE_START;
+		if (!start) {
+			switch (state) {
+			case SND_SOC_DPCM_STATE_PREPARE:
+			case SND_SOC_DPCM_STATE_STOP:
+				trigger = SNDRV_PCM_TRIGGER_START;
+				break;
+			case SND_SOC_DPCM_STATE_PAUSED:
+				trigger = SNDRV_PCM_TRIGGER_PAUSE_RELEASE;
+				break;
+			case SND_SOC_DPCM_STATE_SUSPEND:
+				trigger = SNDRV_PCM_TRIGGER_RESUME;
+				break;
+			case SND_SOC_DPCM_STATE_START:
+				/* A departing user's STOP failed. */
+				break;
+			default:
+				return 0;
+			}
+			state = next;
+		}
+		start++;
+		break;
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+		if (!running)
+			return 0;
+		if (cmd == SNDRV_PCM_TRIGGER_PAUSE_PUSH) {
+			next = SND_SOC_DPCM_STATE_PAUSED;
+			pause++;
+		} else {
+			next = SND_SOC_DPCM_STATE_SUSPEND;
+		}
+		if (!start) {
+			trigger = cmd;
+			state = next;
+		}
+		break;
+	case SNDRV_PCM_TRIGGER_STOP:
+		if (!running && !paused)
+			return 0;
+		next = SND_SOC_DPCM_STATE_STOP;
+		if (!start && !pause && (state == SND_SOC_DPCM_STATE_START ||
+					 state == SND_SOC_DPCM_STATE_PAUSED)) {
+			trigger = SNDRV_PCM_TRIGGER_STOP;
+			state = next;
+		} else if (!start && pause && state == SND_SOC_DPCM_STATE_START) {
+			trigger = SNDRV_PCM_TRIGGER_PAUSE_PUSH;
+			state = SND_SOC_DPCM_STATE_PAUSED;
+		}
+		break;
+	default:
+		return 0;
+	}
+
+	if (trigger >= 0) {
+		ret = soc_pcm_trigger(s, trigger);
+		if (ret)
+			return ret;
+	}
+	be->be_start = start;
+	be->be_pause = pause;
+	be->state = state;
+	dpcm->trigger_state = next;
+	return 0;
+}
+
+static int dpcm_undo_trigger(int cmd)
+{
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+		return SNDRV_PCM_TRIGGER_STOP;
+	case SNDRV_PCM_TRIGGER_RESUME:
+		return SNDRV_PCM_TRIGGER_SUSPEND;
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		return SNDRV_PCM_TRIGGER_PAUSE_PUSH;
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+		return SNDRV_PCM_TRIGGER_PAUSE_RELEASE;
+	default:
+		/* STOP and SUSPEND have to quiesce all remaining links. */
+		return -1;
+	}
+}
+
+int dpcm_be_dai_trigger(struct snd_soc_pcm_runtime *fe, int stream, int cmd)
 {
 	struct snd_soc_pcm_runtime *be;
-	bool pause_stop_transition;
 	struct snd_soc_dpcm *dpcm;
 	unsigned long flags;
-	int ret = 0;
+	int undo = dpcm_undo_trigger(cmd);
+	int ret = 0, err;
 
 	for_each_dpcm_be(fe, stream, dpcm) {
 		struct snd_pcm_substream *be_substream;
@@ -2204,151 +2331,25 @@ int dpcm_be_dai_trigger(struct snd_soc_pcm_runtime *fe, int stream,
 		dev_dbg(be->dev, "ASoC: trigger BE %s cmd %d\n",
 			be->dai_link->name, cmd);
 
-		switch (cmd) {
-		case SNDRV_PCM_TRIGGER_START:
-			if (!be->dpcm[stream].be_start &&
-			    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_PREPARE) &&
-			    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_STOP) &&
-			    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_PAUSED))
-				goto next;
-
-			be->dpcm[stream].be_start++;
-			if (be->dpcm[stream].be_start != 1)
-				goto next;
-
-			if (be->dpcm[stream].state == SND_SOC_DPCM_STATE_PAUSED)
-				ret = soc_pcm_trigger(be_substream,
-						      SNDRV_PCM_TRIGGER_PAUSE_RELEASE);
-			else
-				ret = soc_pcm_trigger(be_substream,
-						      SNDRV_PCM_TRIGGER_START);
-			if (ret) {
-				be->dpcm[stream].be_start--;
-				goto next;
-			}
-
-			be->dpcm[stream].state = SND_SOC_DPCM_STATE_START;
-			break;
-		case SNDRV_PCM_TRIGGER_RESUME:
-			/* The first user restores the backend. Account for every
-			 * other resumed frontend before allowing it to stop again.
-			 */
-			if (be->dpcm[stream].state != SND_SOC_DPCM_STATE_SUSPEND &&
-			    !be->dpcm[stream].be_start)
-				goto next;
-
-			be->dpcm[stream].be_start++;
-			if (be->dpcm[stream].be_start != 1)
-				goto next;
-
-			ret = soc_pcm_trigger(be_substream, cmd);
-			if (ret) {
-				be->dpcm[stream].be_start--;
-				goto next;
-			}
-
-			be->dpcm[stream].state = SND_SOC_DPCM_STATE_START;
-			break;
-		case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-			if (!be->dpcm[stream].be_start &&
-			    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_START) &&
-			    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_PAUSED))
-				goto next;
-
-			fe->dpcm[stream].fe_pause = false;
-			be->dpcm[stream].be_pause--;
-
-			be->dpcm[stream].be_start++;
-			if (be->dpcm[stream].be_start != 1)
-				goto next;
-
-			ret = soc_pcm_trigger(be_substream, cmd);
-			if (ret) {
-				be->dpcm[stream].be_start--;
-				goto next;
-			}
-
-			be->dpcm[stream].state = SND_SOC_DPCM_STATE_START;
-			break;
-		case SNDRV_PCM_TRIGGER_STOP:
-			if ((be->dpcm[stream].state != SND_SOC_DPCM_STATE_START) &&
-			    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_PAUSED))
-				goto next;
-
-			if (be->dpcm[stream].state == SND_SOC_DPCM_STATE_START)
-				be->dpcm[stream].be_start--;
-
-			if (be->dpcm[stream].be_start != 0)
-				goto next;
-
-			pause_stop_transition = false;
-			if (fe->dpcm[stream].fe_pause) {
-				pause_stop_transition = true;
-				fe->dpcm[stream].fe_pause = false;
-				be->dpcm[stream].be_pause--;
-			}
-
-			if (be->dpcm[stream].be_pause != 0)
-				ret = soc_pcm_trigger(be_substream, SNDRV_PCM_TRIGGER_PAUSE_PUSH);
-			else
-				ret = soc_pcm_trigger(be_substream, SNDRV_PCM_TRIGGER_STOP);
-
-			if (ret) {
-				if (be->dpcm[stream].state == SND_SOC_DPCM_STATE_START)
-					be->dpcm[stream].be_start++;
-				if (pause_stop_transition) {
-					fe->dpcm[stream].fe_pause = true;
-					be->dpcm[stream].be_pause++;
-				}
-				goto next;
-			}
-
-			if (be->dpcm[stream].be_pause != 0)
-				be->dpcm[stream].state = SND_SOC_DPCM_STATE_PAUSED;
-			else
-				be->dpcm[stream].state = SND_SOC_DPCM_STATE_STOP;
-
-			break;
-		case SNDRV_PCM_TRIGGER_SUSPEND:
-			if (be->dpcm[stream].state != SND_SOC_DPCM_STATE_START)
-				goto next;
-
-			be->dpcm[stream].be_start--;
-			if (be->dpcm[stream].be_start != 0)
-				goto next;
-
-			ret = soc_pcm_trigger(be_substream, cmd);
-			if (ret) {
-				be->dpcm[stream].be_start++;
-				goto next;
-			}
-
-			be->dpcm[stream].state = SND_SOC_DPCM_STATE_SUSPEND;
-			break;
-		case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-			if (be->dpcm[stream].state != SND_SOC_DPCM_STATE_START)
-				goto next;
-
-			fe->dpcm[stream].fe_pause = true;
-			be->dpcm[stream].be_pause++;
-
-			be->dpcm[stream].be_start--;
-			if (be->dpcm[stream].be_start != 0)
-				goto next;
-
-			ret = soc_pcm_trigger(be_substream, cmd);
-			if (ret) {
-				be->dpcm[stream].be_start++;
-				goto next;
-			}
-
-			be->dpcm[stream].state = SND_SOC_DPCM_STATE_PAUSED;
-			break;
-		}
+		err = dpcm_be_trigger_one(dpcm, be_substream, cmd);
+		if (err < 0)
+			ret = err;
 next:
 		snd_pcm_stream_unlock_irqrestore(be_substream, flags);
-		if (ret)
+		if (ret && undo >= 0)
 			break;
+	}
+	if (ret && undo >= 0) {
+		for_each_dpcm_be_rollback(fe, stream, dpcm) {
+			struct snd_pcm_substream *s;
+
+			be = dpcm->be;
+			s = snd_soc_dpcm_get_substream(be, stream);
+			snd_pcm_stream_lock_irqsave_nested(s, flags);
+			if (snd_soc_dpcm_can_be_update(fe, be, stream))
+				dpcm_be_trigger_one(dpcm, s, undo);
+			snd_pcm_stream_unlock_irqrestore(s, flags);
+		}
 	}
 	return soc_pcm_ret(fe, ret);
 }
@@ -2358,7 +2359,8 @@ static int dpcm_dai_trigger_fe_be(struct snd_pcm_substream *substream,
 				  int cmd, bool fe_first)
 {
 	struct snd_soc_pcm_runtime *fe = snd_soc_substream_to_rtd(substream);
-	int ret;
+	int undo = dpcm_undo_trigger(cmd);
+	int ret, err;
 
 	/* call trigger on the frontend before the backend. */
 	if (fe_first) {
@@ -2366,26 +2368,28 @@ static int dpcm_dai_trigger_fe_be(struct snd_pcm_substream *substream,
 			fe->dai_link->name, cmd);
 
 		ret = soc_pcm_trigger(substream, cmd);
-		if (ret < 0)
+		if (ret < 0 && undo >= 0)
 			goto end;
 
-		ret = dpcm_be_dai_trigger(fe, substream->stream, cmd);
-		if (ret < 0 && cmd == SNDRV_PCM_TRIGGER_RESUME)
-			soc_pcm_trigger(substream, SNDRV_PCM_TRIGGER_SUSPEND);
+		err = dpcm_be_dai_trigger(fe, substream->stream, cmd);
+		if (err < 0 && undo >= 0)
+			soc_pcm_trigger(substream, undo);
 	}
 	/* call trigger on the frontend after the backend. */
 	else {
 		ret = dpcm_be_dai_trigger(fe, substream->stream, cmd);
-		if (ret < 0)
+		if (ret < 0 && undo >= 0)
 			goto end;
 
 		dev_dbg(fe->dev, "ASoC: post trigger FE %s cmd %d\n",
 			fe->dai_link->name, cmd);
 
-		ret = soc_pcm_trigger(substream, cmd);
-		if (ret < 0 && cmd == SNDRV_PCM_TRIGGER_RESUME)
-			dpcm_be_dai_trigger(fe, substream->stream, SNDRV_PCM_TRIGGER_SUSPEND);
+		err = soc_pcm_trigger(substream, cmd);
+		if (err < 0 && undo >= 0)
+			dpcm_be_dai_trigger(fe, substream->stream, undo);
 	}
+	if (err < 0)
+		ret = err;
 end:
 	return snd_soc_ret(fe->dev, ret, "trigger FE cmd: %d failed\n", cmd);
 }
@@ -2618,7 +2622,8 @@ static int dpcm_run_update_startup(struct snd_soc_pcm_runtime *fe, int stream)
 
 	/* keep going if FE state is > prepare */
 	if (fe->dpcm[stream].state == SND_SOC_DPCM_STATE_PREPARE ||
-		fe->dpcm[stream].state == SND_SOC_DPCM_STATE_STOP)
+	    fe->dpcm[stream].state == SND_SOC_DPCM_STATE_PAUSED ||
+	    fe->dpcm[stream].state == SND_SOC_DPCM_STATE_STOP)
 		return 0;
 
 	ret = dpcm_be_dai_trigger(fe, stream, SNDRV_PCM_TRIGGER_START);
