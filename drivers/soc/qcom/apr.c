@@ -77,14 +77,12 @@ int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt)
 {
 	struct packet_router *apr = adev->svc.pr;
 	struct apr_hdr *hdr;
-	unsigned long flags;
 	int ret;
 
+	guard(spinlock_irqsave)(&adev->svc.lock);
 	ret = apr_publish_service(adev);
 	if (ret)
 		return ret;
-
-	spin_lock_irqsave(&adev->svc.lock, flags);
 
 	hdr = &pkt->hdr;
 	hdr->src_domain = APR_DOMAIN_APPS;
@@ -93,7 +91,6 @@ int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt)
 	hdr->dest_svc = adev->svc.id;
 
 	ret = rpmsg_trysend(apr->ch, pkt, hdr->pkt_size);
-	spin_unlock_irqrestore(&adev->svc.lock, flags);
 
 	return ret ? ret : hdr->pkt_size;
 }
@@ -132,18 +129,16 @@ gpr_port_t *gpr_alloc_port(struct apr_device *gdev, struct device *dev,
 	svc->dev = dev;
 	spin_lock_init(&svc->lock);
 
-	spin_lock(&pr->svcs_lock);
+	guard(spinlock_irqsave)(&pr->svcs_lock);
 	id = idr_alloc_cyclic(&pr->svcs_idr, svc, GPR_DYNAMIC_PORT_START,
 			      GPR_DYNAMIC_PORT_END, GFP_ATOMIC);
 	if (id < 0) {
 		dev_err(dev, "Unable to allocate dynamic GPR src port\n");
 		kfree(port);
-		spin_unlock(&pr->svcs_lock);
 		return ERR_PTR(id);
 	}
 
 	svc->id = id;
-	spin_unlock(&pr->svcs_lock);
 
 	return port;
 }
@@ -152,23 +147,21 @@ EXPORT_SYMBOL_GPL(gpr_alloc_port);
 static int pkt_router_send_svc_pkt(struct pkt_router_svc *svc, struct gpr_pkt *pkt)
 {
 	struct packet_router *pr = svc->pr;
-	struct gpr_hdr *hdr;
-	unsigned long flags;
+	struct gpr_hdr *hdr = &pkt->hdr;
 	int ret;
 
-	hdr = &pkt->hdr;
-
-	spin_lock_irqsave(&svc->lock, flags);
+	lockdep_assert_held(&svc->lock);
 	ret = rpmsg_trysend(pr->ch, pkt, hdr->pkt_size);
-	spin_unlock_irqrestore(&svc->lock, flags);
 
 	return ret ? ret : hdr->pkt_size;
 }
 
 int gpr_send_pkt(struct apr_device *gdev, struct gpr_pkt *pkt)
 {
-	int ret = apr_publish_service(gdev);
+	int ret;
 
+	guard(spinlock_irqsave)(&gdev->svc.lock);
+	ret = apr_publish_service(gdev);
 	if (ret)
 		return ret;
 	return pkt_router_send_svc_pkt(&gdev->svc, pkt);
@@ -177,6 +170,7 @@ EXPORT_SYMBOL_GPL(gpr_send_pkt);
 
 int gpr_send_port_pkt(gpr_port_t *port, struct gpr_pkt *pkt)
 {
+	guard(spinlock_irqsave)(&port->lock);
 	return pkt_router_send_svc_pkt(port, pkt);
 }
 EXPORT_SYMBOL_GPL(gpr_send_port_pkt);
@@ -405,8 +399,11 @@ static void apr_unpublish_service(struct apr_device *adev)
 {
 	struct packet_router *apr = adev->svc.pr;
 
-	scoped_guard(spinlock_irqsave, &apr->svcs_lock)
+	/* Serialize the slot check and transport send with removal. */
+	scoped_guard(spinlock_irqsave, &adev->svc.lock) {
+		guard(spinlock)(&apr->svcs_lock);
 		idr_remove(&apr->svcs_idr, adev->svc.id);
+	}
 
 	/* Only the single RX work item can already hold the old pointer.
 	 * Wait outside svcs_lock and before driver data can be released.
