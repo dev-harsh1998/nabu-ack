@@ -75,7 +75,7 @@ struct q6asm_dai_rtd {
 	bool pcm_ready;
 	bool pcm_failed;
 	bool suspend_pending;
-	bool pause_pending;
+	bool dsp_active;
 	bool routed;
 	uint16_t source; /* Encoding source bit mask */
 	struct audio_client *audio_client;
@@ -375,7 +375,6 @@ static void q6asm_pcm_disarm(struct q6asm_dai_rtd *prtd)
 	prtd->pcm_prepared = false;
 	prtd->pcm_ready = false;
 	prtd->suspend_pending = false;
-	prtd->pause_pending = false;
 	prtd->queued_frames = 0;
 	prtd->completed_periods = 0;
 }
@@ -396,6 +395,9 @@ static int q6asm_pcm_teardown(struct snd_pcm_substream *substream, bool final)
 		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
 		if (ret < 0 && !final)
 			return ret;
+
+		scoped_guard(pcm_stream_lock_irqsave, substream)
+			prtd->dsp_active = false;
 
 		if (prtd->routed) {
 			q6routing_stream_close(rtd->dai_link->id, substream->stream);
@@ -559,10 +561,16 @@ static int q6asm_dai_sync_stop(struct snd_soc_component *component,
 	int ret;
 
 	scoped_guard(pcm_stream_lock_irqsave, substream) {
-		if (!prtd->suspend_pending && !prtd->pause_pending)
+		/* STOP submits EOS or PAUSE asynchronously. An XRUN or DROP
+		 * can leave a configured session in SETUP with DMA outstanding.
+		 * Fence it too when the card enters system sleep.
+		 */
+		if (!prtd->dsp_active)
 			return 0;
-		if (substream->runtime->state != SNDRV_PCM_STATE_SUSPENDED)
+		if (!prtd->suspend_pending &&
+		    snd_power_get_state(substream->pcm->card) != SNDRV_CTL_POWER_D3hot)
 			return 0;
+		prtd->pcm_ready = false;
 	}
 
 	ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_PAUSE);
@@ -580,7 +588,7 @@ static int q6asm_dai_sync_stop(struct snd_soc_component *component,
 
 	guard(pcm_stream_lock_irqsave)(substream);
 	prtd->suspend_pending = false;
-	prtd->pause_pending = false;
+	prtd->dsp_active = false;
 	return 0;
 }
 
@@ -600,7 +608,7 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 		ret = q6asm_run_nowait(prtd->audio_client, prtd->stream_id,
 				       0, 0, 0);
 		if (!ret)
-			prtd->pause_pending = false;
+			prtd->dsp_active = true;
 		break;
 	case SNDRV_PCM_TRIGGER_DRAIN:
 		return q6asm_queue_playback(prtd);
@@ -627,10 +635,8 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
 				       CMD_PAUSE);
-		if (ret >= 0) {
+		if (ret >= 0)
 			prtd->pcm_ready = false;
-			prtd->pause_pending = true;
-		}
 		break;
 	default:
 		ret = -EINVAL;

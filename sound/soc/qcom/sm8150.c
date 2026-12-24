@@ -30,6 +30,7 @@ struct sm8150_snd_data {
 	bool stream_prepared[AFE_PORT_MAX];
 	struct snd_soc_card *card;
 	uint32_t quat_tdm_clk_count;
+	bool tdm_clock_suspended;
 	struct sdw_stream_runtime *sruntime[AFE_PORT_MAX];
 };
 
@@ -324,6 +325,15 @@ static int sm8150_dai_init(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+static int sm8150_tdm_clock(struct snd_soc_dai *dai, bool enable)
+{
+	int ret;
+
+	ret = snd_soc_dai_set_sysclk(dai, Q6AFE_LPASS_CLK_ID_QUAD_TDM_IBIT,
+				     enable ? 12288000 : 0, SNDRV_PCM_STREAM_PLAYBACK);
+	return ret == -EALREADY ? 0 : ret;
+}
+
 static int sm8150_snd_startup(struct snd_pcm_substream *substream)
 {
 	unsigned int fmt = SND_SOC_DAIFMT_CBC_CFC;
@@ -333,16 +343,18 @@ static int sm8150_snd_startup(struct snd_pcm_substream *substream)
 	struct sm8150_snd_data *data = snd_soc_card_get_drvdata(card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_soc_dai *codec_dai;
-	int i;
+	int i, ret;
 
 	switch (cpu_dai->id) {
 	case QUATERNARY_TDM_RX_0:
 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_DSP_A;
-		if (++(data->quat_tdm_clk_count) == 1) {
-			snd_soc_dai_set_sysclk(cpu_dai,
-				Q6AFE_LPASS_CLK_ID_QUAD_TDM_IBIT,
-				12288000, SNDRV_PCM_STREAM_PLAYBACK);
+		if (!data->quat_tdm_clk_count) {
+			ret = sm8150_tdm_clock(cpu_dai, true);
+			if (ret)
+				return ret;
+			data->tdm_clock_suspended = false;
 		}
+		data->quat_tdm_clk_count++;
 		snd_soc_dai_set_fmt(cpu_dai, fmt);
 		for_each_rtd_codec_dais(rtd, i, codec_dai)
 			snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
@@ -365,13 +377,13 @@ static void sm8150_snd_shutdown(struct snd_pcm_substream *substream)
 
 	switch (cpu_dai->id) {
 	case QUATERNARY_TDM_RX_0:
-	case QUATERNARY_TDM_TX_0:
-		if (--(data->quat_tdm_clk_count) == 0) {
-			snd_soc_dai_set_sysclk(cpu_dai,
-				Q6AFE_LPASS_CLK_ID_QUAD_TDM_IBIT,
-				0, SNDRV_PCM_STREAM_PLAYBACK);
+		if (data->quat_tdm_clk_count && !--data->quat_tdm_clk_count) {
+			if (!data->tdm_clock_suspended)
+				sm8150_tdm_clock(cpu_dai, false);
+			data->tdm_clock_suspended = false;
 		}
 		break;
+	case QUATERNARY_TDM_TX_0:
 	case SLIMBUS_0_RX...SLIMBUS_6_TX:
 	case QUATERNARY_MI2S_RX:
 		break;
@@ -388,6 +400,13 @@ static int sm8150_snd_prepare(struct snd_pcm_substream *substream)
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct sdw_stream_runtime *sruntime = data->sruntime[cpu_dai->id];
 	int ret;
+
+	if (cpu_dai->id == QUATERNARY_TDM_RX_0 && data->tdm_clock_suspended) {
+		ret = sm8150_tdm_clock(cpu_dai, true);
+		if (ret)
+			return ret;
+		data->tdm_clock_suspended = false;
+	}
 
 	if (!sruntime)
 		return 0;
@@ -566,6 +585,74 @@ static const struct of_device_id snd_sm8150_dt_match[] = {
 
 MODULE_DEVICE_TABLE(of, snd_sm8150_dt_match);
 
+/* If a backend cannot be restored, don't let ALSA resume an apparently
+ * live frontend with no hardware behind it. Re-prepare will retry the
+ * clock, port and stream setup through their normal paths.
+ */
+static void sm8150_pm_port_failed(struct snd_soc_pcm_runtime *be)
+{
+	struct snd_soc_dpcm *dpcm;
+	int stream;
+
+	for_each_pcm_streams(stream) {
+		if (be->dpcm[stream].state == SND_SOC_DPCM_STATE_PREPARE)
+			be->dpcm[stream].state = SND_SOC_DPCM_STATE_STOP;
+		for_each_dpcm_fe(be, stream, dpcm) {
+			struct snd_pcm_substream *s;
+
+			s = snd_soc_dpcm_get_substream(dpcm->fe, stream);
+			if (!s || !s->runtime)
+				continue;
+			guard(pcm_stream_lock_irqsave)(s);
+			if (s->runtime->state == SNDRV_PCM_STATE_SUSPENDED)
+				snd_pcm_stop(s, SNDRV_PCM_STATE_XRUN);
+		}
+	}
+}
+
+static int sm8150_pm_ports(struct snd_soc_card *card, bool sleep)
+{
+	struct sm8150_snd_data *data = snd_soc_card_get_drvdata(card);
+	struct snd_soc_pcm_runtime *rtd;
+	int ret = 0;
+
+	snd_soc_dpcm_mutex_lock(card);
+	for_each_card_rtds(card, rtd) {
+		struct snd_soc_dai *dai;
+		bool tdm;
+
+		if (!rtd->dai_link->no_pcm)
+			continue;
+		dai = snd_soc_rtd_to_cpu(rtd, 0);
+		tdm = dai->id == QUATERNARY_TDM_RX_0 && data->quat_tdm_clk_count;
+		if (!sleep && tdm && data->tdm_clock_suspended) {
+			ret = sm8150_tdm_clock(dai, true);
+			if (ret)
+				goto failed;
+			data->tdm_clock_suspended = false;
+		}
+
+		ret = q6afe_dai_set_sleep(dai, sleep);
+		if (ret)
+			goto failed;
+		if (sleep && tdm && !data->tdm_clock_suspended) {
+			ret = sm8150_tdm_clock(dai, false);
+			if (ret)
+				goto failed;
+			data->tdm_clock_suspended = true;
+		}
+		continue;
+failed:
+		dev_err(card->dev, "Cannot %s %s: %d\n", sleep ? "suspend" : "restore",
+			rtd->dai_link->name, ret);
+		if (sleep)
+			break;
+		sm8150_pm_port_failed(rtd);
+	}
+	snd_soc_dpcm_mutex_unlock(card);
+	return ret;
+}
+
 /* The card, SLIMbus controller and amplifier I2C devices are siblings in
  * the PM graph. Quiesce the frontends and power down DAPM while all buses
  * still work. Restore the card after the controllers and amplifiers, also
@@ -608,18 +695,26 @@ static int sm8150_pm_prepare(struct device *dev)
 				goto abort;
 		}
 	}
-	return 0;
+	/* Keep the amplifier clocks until DAPM has powered down the path. */
+	ret = sm8150_pm_ports(card, true);
+	if (!ret)
+		return 0;
+	sm8150_pm_ports(card, false);
 
 abort:
 	/* A device which fails prepare does not receive complete. */
 	snd_soc_resume(dev);
-	return ret;
+	return ret == -EAGAIN ? -EBUSY : ret;
 }
 
 static void sm8150_pm_complete(struct device *dev)
 {
-	if (of_machine_is_compatible("xiaomi,nabu"))
-		snd_soc_resume(dev);
+	struct snd_soc_card *card = dev_get_drvdata(dev);
+
+	if (!of_machine_is_compatible("xiaomi,nabu") || !snd_soc_card_is_instantiated(card))
+		return;
+	sm8150_pm_ports(card, false);
+	snd_soc_resume(dev);
 }
 
 static const struct dev_pm_ops sm8150_pm_ops = {

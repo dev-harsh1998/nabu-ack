@@ -31,6 +31,7 @@ struct q6afe_dai_data {
 	struct q6afe_port *port[AFE_PORT_MAX];
 	struct q6afe_port_config port_config[AFE_PORT_MAX];
 	bool is_port_started[AFE_PORT_MAX];
+	bool resume_port[AFE_PORT_MAX];
 	struct q6afe_dai_priv_data priv[AFE_PORT_MAX];
 };
 
@@ -373,11 +374,12 @@ static void q6afe_dai_shutdown(struct snd_pcm_substream *substream,
 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	int rc;
 
+	dai_data->resume_port[dai->id] = false;
 	if (!dai_data->is_port_started[dai->id])
 		return;
 
 	rc = q6afe_port_stop(dai_data->port[dai->id]);
-	if (rc < 0) {
+	if (rc < 0 && rc != -EALREADY) {
 		dev_err(dai->dev, "fail to close AFE port (%d)\n", rc);
 		/* Keep is_port_started set: the DSP may still be running the
 		 * port, and clearing the flag here would make every later
@@ -390,8 +392,7 @@ static void q6afe_dai_shutdown(struct snd_pcm_substream *substream,
 
 }
 
-static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
-		struct snd_soc_dai *dai)
+static int q6afe_dai_start(struct snd_soc_dai *dai)
 {
 	struct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	int rc;
@@ -399,7 +400,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 	if (dai_data->is_port_started[dai->id]) {
 		/* stop the port and restart with new port config */
 		rc = q6afe_port_stop(dai_data->port[dai->id]);
-		if (rc < 0) {
+		if (rc < 0 && rc != -EALREADY) {
 			dev_err(dai->dev, "fail to close AFE port (%d)\n", rc);
 			return rc;
 		}
@@ -459,9 +460,44 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		return rc;
 	}
 	dai_data->is_port_started[dai->id] = true;
+	dai_data->resume_port[dai->id] = false;
 
 	return 0;
 }
+
+static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
+			     struct snd_soc_dai *dai)
+{
+	return q6afe_dai_start(dai);
+}
+
+/* The machine calls this with the card PCM mutex held, outside the
+ * trigger path. AFE ports are started at prepare, even before ALSA RUN.
+ */
+int q6afe_dai_set_sleep(struct snd_soc_dai *dai, bool sleep)
+{
+	struct q6afe_dai_data *data = dev_get_drvdata(dai->dev);
+	int id = dai->id;
+	int ret;
+
+	if (id < 0 || id >= AFE_PORT_MAX || !data || !data->port[id])
+		return -ENODEV;
+	if (!sleep) {
+		if (!data->resume_port[id])
+			return 0;
+		return q6afe_dai_start(dai);
+	}
+	if (!data->is_port_started[id])
+		return 0;
+
+	ret = q6afe_port_stop(data->port[id]);
+	if (ret && ret != -EALREADY)
+		return ret;
+	data->is_port_started[id] = false;
+	data->resume_port[id] = true;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_dai_set_sleep);
 
 static int q6slim_set_channel_map(struct snd_soc_dai *dai,
 				  unsigned int tx_num,

@@ -244,7 +244,9 @@ struct q6afe_port_config {
 };
 
 struct q6afe_port;
+struct snd_soc_dai;
 
+int q6afe_dai_set_sleep(struct snd_soc_dai *dai, bool sleep);
 struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
 int q6afe_port_start(struct q6afe_port *port);
 int q6afe_port_stop(struct q6afe_port *port);
