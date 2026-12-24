@@ -415,25 +415,35 @@ static int q6asm_pcm_teardown(struct snd_pcm_substream *substream, bool final)
 		q6asm_pcm_disarm(prtd);
 
 	if (prtd->state == Q6ASM_STREAM_RUNNING) {
-		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
+		ret = q6asm_pcm_close(prtd->audio_client, prtd->stream_id);
 		if (ret < 0 && !final)
 			return ret;
-
-		scoped_guard(pcm_stream_lock_irqsave, substream)
-			prtd->dsp_active = false;
+		if (ret < 0)
+			q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id, CMD_PAUSE);
 
 		if (prtd->routed) {
 			q6routing_stream_close(rtd->dai_link->id, substream->stream);
 			prtd->routed = false;
 		}
+		if (ret < 0) {
+			q6asm_defer_pcm_release(prtd->audio_client, substream->stream,
+						prtd->stream_id);
+			return ret;
+		}
+		scoped_guard(pcm_stream_lock_irqsave, substream)
+			prtd->dsp_active = false;
 		prtd->state = Q6ASM_STREAM_MAPPED;
 	}
 
 	if (prtd->state == Q6ASM_STREAM_MAPPED) {
 		ret = q6asm_unmap_memory_regions(substream->stream, prtd->audio_client);
-		if (ret < 0)
+		if (ret < 0 && ret != -ETIMEDOUT) {
+			if (final)
+				q6asm_defer_pcm_release(prtd->audio_client, substream->stream, 0);
 			return ret;
+		}
 		prtd->state = Q6ASM_STREAM_STOPPED;
+		return ret;
 	}
 
 	return 0;

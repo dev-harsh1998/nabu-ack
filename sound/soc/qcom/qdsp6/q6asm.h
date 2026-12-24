@@ -101,6 +101,9 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev,
 					      q6asm_cb cb, void *priv,
 					      int session_id, int perf_mode);
 void q6asm_audio_client_free(struct audio_client *ac);
+int q6asm_pcm_close(struct audio_client *ac, u32 stream);
+void q6asm_defer_pcm_release(struct audio_client *ac, unsigned int dir, u32 stream);
+int q6asm_quiesce_retired_pcm(struct device *dev, int session_id);
 int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 		      uint32_t msw_ts, uint32_t lsw_ts, uint32_t wflags);
 int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,

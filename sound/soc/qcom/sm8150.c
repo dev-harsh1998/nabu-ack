@@ -15,6 +15,7 @@
 #include <sound/jack.h>
 #include <uapi/linux/input-event-codes.h>
 #include "qdsp6/q6afe.h"
+#include "qdsp6/q6asm.h"
 #include "common.h"
 
 #define DRIVER_NAME		"sm8150"
@@ -722,9 +723,15 @@ static int sm8150_pm_prepare(struct device *dev)
 	 * A confirmed Q6ASM pause has no further work here.
 	 */
 	for_each_card_rtds(card, rtd) {
+		struct snd_soc_dai *dai;
+
 		if (!rtd->dai_link->dynamic || !rtd->pcm)
 			continue;
 		guard(mutex)(&rtd->pcm->open_mutex);
+		dai = snd_soc_rtd_to_cpu(rtd, 0);
+		ret = q6asm_quiesce_retired_pcm(dai->dev, dai->driver->id);
+		if (ret)
+			goto abort;
 		for_each_pcm_streams(stream) {
 			s = rtd->pcm->streams[stream].substream;
 			if (!s || !s->runtime || !s->ops || !s->ops->sync_stop)
