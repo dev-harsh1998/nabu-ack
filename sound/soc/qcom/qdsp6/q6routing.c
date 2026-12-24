@@ -364,7 +364,7 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	int j, topology, num_copps = 0;
 	struct route_payload payload;
 	struct q6copp *copp;
-	int copp_idx;
+	int copp_idx, ret;
 	struct session_data *session, *pdata;
 
 	if (!routing_data) {
@@ -372,17 +372,20 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 		return -EINVAL;
 	}
 
-	session = &routing_data->sessions[stream_id - 1];
-	if (session->port_id < 0) {
-		dev_err(routing_data->dev, "Routing not setup for MultiMedia%d Session\n",
-			session->fedai_id);
+	if (stream_id <= 0 || stream_id > MAX_SESSIONS)
 		return -EINVAL;
+
+	guard(mutex)(&routing_data->lock);
+	session = &routing_data->sessions[stream_id - 1];
+	if (session->port_id < 0 || session->port_id >= AFE_MAX_PORTS) {
+		dev_err_ratelimited(routing_data->dev,
+				    "No route for MultiMedia%d (%s, FE %d, port %d)\n",
+				    stream_id, snd_pcm_direction_name(stream_type),
+				    fedai_id, session->port_id);
+		return -ENODEV;
 	}
 
 	pdata = &routing_data->port_data[session->port_id];
-
-	mutex_lock(&routing_data->lock);
-	session->fedai_id = fedai_id;
 
 	session->path_type = pdata->path_type;
 	session->sample_rate = pdata->sample_rate;
@@ -396,10 +399,8 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 			      session->channels, topology, perf_mode,
 			      session->bits_per_sample, 0, 0);
 
-	if (IS_ERR_OR_NULL(copp)) {
-		mutex_unlock(&routing_data->lock);
-		return -EINVAL;
-	}
+	if (IS_ERR_OR_NULL(copp))
+		return copp ? PTR_ERR(copp) : -ENODEV;
 
 	copp_idx = q6adm_get_copp_id(copp);
 	set_bit(copp_idx, &session->copp_map);
@@ -414,11 +415,17 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	if (num_copps) {
 		payload.num_copps = num_copps;
 		payload.session_id = stream_id;
-		q6adm_matrix_map(routing_data->dev, session->path_type,
-				 payload, perf_mode);
+		ret = q6adm_matrix_map(routing_data->dev, session->path_type,
+				       payload, perf_mode);
+		if (ret < 0) {
+			clear_bit(copp_idx, &session->copp_map);
+			session->copps[copp_idx] = NULL;
+			q6adm_close(routing_data->dev, copp);
+			return ret;
+		}
 	}
-	mutex_unlock(&routing_data->lock);
 
+	session->fedai_id = fedai_id;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(q6routing_stream_open);
@@ -449,6 +456,10 @@ void q6routing_stream_close(int fedai_id, int stream_type)
 	struct session_data *session;
 	int idx;
 
+	if (!routing_data)
+		return;
+
+	guard(mutex)(&routing_data->lock);
 	session = get_session_from_id(routing_data, fedai_id);
 	if (!session)
 		return;
@@ -477,6 +488,7 @@ static int msm_routing_get_audio_mixer(struct snd_kcontrol *kcontrol,
 	struct msm_routing_data *priv = dev_get_drvdata(c->dev);
 	struct session_data *session = &priv->sessions[session_id];
 
+	guard(mutex)(&priv->lock);
 	if (session->port_id == mc->reg)
 		ucontrol->value.integer.value[0] = 1;
 	else
@@ -494,25 +506,24 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 	struct msm_routing_data *data = dev_get_drvdata(c->dev);
 	struct soc_mixer_control *mc =
 		    (struct soc_mixer_control *)kcontrol->private_value;
-	struct snd_soc_dapm_update *update = NULL;
+	bool enable = !!ucontrol->value.integer.value[0];
 	int be_id = mc->reg;
 	int session_id = mc->shift;
 	struct session_data *session = &data->sessions[session_id];
 
-	if (ucontrol->value.integer.value[0]) {
-		if (session->port_id == be_id)
+	/* Keep the selected port stable through ADM open and matrix map.
+	 * DAPM can re-enter the routing driver, so update power unlocked.
+	 */
+	scoped_guard(mutex, &data->lock) {
+		bool selected = session->port_id == be_id;
+
+		if (enable == selected)
 			return 0;
 
-		session->port_id = be_id;
-		snd_soc_dapm_mixer_update_power(dapm, kcontrol, 1, update);
-	} else {
-		if (session->port_id == -1 || session->port_id != be_id)
-			return 0;
-
-		session->port_id = -1;
-		snd_soc_dapm_mixer_update_power(dapm, kcontrol, 0, update);
+		session->port_id = enable ? be_id : -1;
 	}
 
+	snd_soc_dapm_mixer_update_power(dapm, kcontrol, enable, NULL);
 	return 1;
 }
 
