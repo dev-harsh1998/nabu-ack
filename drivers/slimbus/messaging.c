@@ -34,6 +34,10 @@ void slim_msg_response(struct slim_controller *ctrl, u8 *reply, u8 tid, u8 len)
 	unsigned long flags;
 	bool async;
 
+	/* A controller can receive traffic during initial enumeration. */
+	if (!smp_load_acquire(&ctrl->replies_ready))
+		return;
+
 	/* Cancellation must not return while a reply can still write into
 	 * the caller's buffer or complete a waiter on its stack.
 	 */

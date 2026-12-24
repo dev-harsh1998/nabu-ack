@@ -186,6 +186,7 @@ static struct slim_device *slim_alloc_device(struct slim_controller *ctrl,
 	sbdev->e_addr = *eaddr;
 	ret = slim_add_device(ctrl, sbdev, node);
 	if (ret) {
+		of_node_put(sbdev->dev.of_node);
 		put_device(&sbdev->dev);
 		return NULL;
 	}
@@ -267,6 +268,8 @@ int slim_register_controller(struct slim_controller *ctrl)
 	mutex_init(&ctrl->sched.m_reconf);
 	init_completion(&ctrl->sched.pause_comp);
 	spin_lock_init(&ctrl->txn_lock);
+	/* Publish the initialized lock and IDR to slim_msg_response(). */
+	smp_store_release(&ctrl->replies_ready, true);
 
 	dev_dbg(ctrl->dev, "Bus [%s] registered:dev:%p\n",
 		ctrl->name, ctrl->dev);
@@ -299,6 +302,7 @@ int slim_unregister_controller(struct slim_controller *ctrl)
 {
 	/* Remove all clients */
 	device_for_each_child(ctrl->dev, NULL, slim_ctrl_remove_device);
+	WRITE_ONCE(ctrl->replies_ready, false);
 	slim_cancel_replies(ctrl);
 	ida_destroy(&ctrl->laddr_ida);
 	ida_free(&ctrl_ida, ctrl->id);

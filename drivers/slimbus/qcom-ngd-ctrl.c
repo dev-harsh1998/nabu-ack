@@ -114,7 +114,6 @@ static const struct ngd_reg_offset_data ngd_v1_5_offset_info = {
 
 enum qcom_slim_ngd_state {
 	QCOM_SLIM_NGD_CTRL_AWAKE,
-	QCOM_SLIM_NGD_CTRL_IDLE,
 	QCOM_SLIM_NGD_CTRL_ASLEEP,
 	QCOM_SLIM_NGD_CTRL_DOWN,
 };
@@ -125,7 +124,6 @@ struct qcom_slim_ngd_qmi {
 	struct qmi_handle svc_event_hdl;
 	struct qmi_response_type_v01 resp;
 	struct qmi_handle *handle;
-	struct completion qmi_comp;
 };
 
 struct qcom_slim_ngd_ctrl;
@@ -150,6 +148,7 @@ struct qcom_slim_ngd_ctrl {
 	struct qcom_slim_ngd_qmi qmi;
 	struct qcom_slim_ngd *ngd;
 	struct device *dev;
+	int irq;
 	void __iomem *base;
 	struct dma_chan *dma_rx_channel;
 	struct dma_chan	*dma_tx_channel;
@@ -157,13 +156,17 @@ struct qcom_slim_ngd_ctrl {
 	struct qcom_slim_ngd_dma_desc txdesc[QCOM_SLIM_NGD_DESC_NUM];
 	struct completion reconf;
 	struct work_struct m_work;
-	struct work_struct ngd_up_work;
+	struct delayed_work ngd_up_work;
 	struct workqueue_struct *mwq;
-	struct completion qmi_up;
+	bool domain_up;
+	bool registered;
+	bool bound;
+	bool service_lost;
 	spinlock_t dma_lock; /* TX indices and RX requeue versus teardown */
 	bool rx_enabled;
 	struct mutex tx_lock;
 	struct mutex ssr_lock;
+	struct mutex pm_lock; /* QMI client, power state and queue lifetime */
 	struct notifier_block nb;
 	void *notifier;
 	struct pdr_handle *pdr;
@@ -406,6 +409,8 @@ static int qcom_slim_qmi_send_power_request(struct qcom_slim_ngd_ctrl *ctrl,
 
 	rc = qmi_txn_init(ctrl->qmi.handle, &txn,
 				slimbus_power_resp_msg_v01_ei, &resp);
+	if (rc < 0)
+		return rc;
 
 	rc = qmi_send_request(ctrl->qmi.handle, NULL, &txn,
 				SLIMBUS_QMI_POWER_REQ_V01,
@@ -674,8 +679,10 @@ static void qcom_slim_ngd_release_dma(struct qcom_slim_ngd_ctrl *ctrl)
 
 static void qcom_slim_ngd_exit_dma(struct qcom_slim_ngd_ctrl *ctrl)
 {
-	guard(mutex)(&ctrl->tx_lock);
-	qcom_slim_ngd_release_dma(ctrl);
+	scoped_guard(mutex, &ctrl->tx_lock)
+		qcom_slim_ngd_release_dma(ctrl);
+	/* No RX callback can queue another capability exchange now. */
+	cancel_work_sync(&ctrl->m_work);
 }
 
 static int qcom_slim_ngd_init_dma(struct qcom_slim_ngd_ctrl *ctrl)
@@ -716,7 +723,7 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 	void __iomem *base = ctrl->ngd->base;
 	u32 stat;
 
-	if (pm_runtime_suspended(ctrl->ctrl.dev)) {
+	if (pm_runtime_suspended(&ctrl->ngd->pdev->dev)) {
 		dev_warn_once(ctrl->dev, "Interrupt received while suspended\n");
 		return IRQ_NONE;
 	}
@@ -733,6 +740,8 @@ static irqreturn_t qcom_slim_ngd_interrupt(int irq, void *d)
 
 	return IRQ_HANDLED;
 }
+
+static int qcom_slim_ngd_wake(struct qcom_slim_ngd_ctrl *ctrl);
 
 static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 				  struct slim_msg_txn *txn)
@@ -762,6 +771,18 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 
 	if (READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_DOWN)
 		return -ESHUTDOWN;
+	/* A failed runtime wake must be retryable by the next transfer.
+	 * The capability worker runs as part of wake itself.
+	 */
+	if (txn->mt != SLIM_MSG_MT_SRC_REFERRED_USER &&
+	    READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_ASLEEP) {
+		guard(mutex)(&ctrl->pm_lock);
+		if (!pm_runtime_enabled(sctrl->dev))
+			return -ESHUTDOWN;
+		ret = qcom_slim_ngd_wake(ctrl);
+		if (ret)
+			return ret;
+	}
 	guard(mutex)(&ctrl->tx_lock);
 	if (READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_DOWN || !ctrl->dma_tx_channel)
 		return -ESHUTDOWN;
@@ -1083,44 +1104,22 @@ static int qcom_slim_ngd_setup(struct qcom_slim_ngd_ctrl *ctrl)
 
 static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 {
-	enum qcom_slim_ngd_state cur_state = ctrl->state;
 	struct qcom_slim_ngd *ngd = ctrl->ngd;
 	u32 laddr, rx_msgq;
-	int ret = 0;
+	int ret;
 	unsigned long time_left;
 
-	if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN) {
-		time_left = wait_for_completion_timeout(&ctrl->qmi.qmi_comp, HZ);
-		if (!time_left)
-			return -EREMOTEIO;
-	}
-
-	if (ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP ||
-		ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN) {
-		ret = qcom_slim_qmi_power_request(ctrl, true);
-		if (ret) {
-			dev_err(ctrl->dev, "SLIM QMI power request failed:%d\n",
-					ret);
-			return ret;
-		}
-	}
+	ret = qcom_slim_qmi_power_request(ctrl, true);
+	if (ret)
+		return ret;
 
 	ctrl->ver = readl_relaxed(ctrl->base);
 	/* Version info in 16 MSbits */
 	ctrl->ver >>= 16;
 
 	laddr = readl_relaxed(ngd->base + NGD_STATUS);
-	if (laddr & NGD_LADDR) {
-		/*
-		 * external MDM restart case where ADSP itself was active framer
-		 * For example, modem restarted when playback was active
-		 */
-		if (cur_state == QCOM_SLIM_NGD_CTRL_AWAKE) {
-			dev_info(ctrl->dev, "Subsys restart: ADSP active framer\n");
-			return 0;
-		}
+	if (laddr & NGD_LADDR)
 		return qcom_slim_ngd_setup(ctrl);
-	}
 
 	/*
 	 * Reinitialize only when registers are not retained or when enumeration
@@ -1147,20 +1146,22 @@ static int qcom_slim_ngd_power_up(struct qcom_slim_ngd_ctrl *ctrl)
 	return 0;
 }
 
-static void qcom_slim_ngd_notify_slaves(struct qcom_slim_ngd_ctrl *ctrl)
+static int qcom_slim_ngd_wake(struct qcom_slim_ngd_ctrl *ctrl)
 {
-	struct slim_device *sbdev;
-	struct device_node *node;
+	int ret;
 
-	for_each_child_of_node(ctrl->ngd->pdev->dev.of_node, node) {
-		sbdev = of_slim_get_device(&ctrl->ctrl, node);
-		if (!sbdev)
-			continue;
-
-		if (slim_get_logical_addr(sbdev))
-			dev_err(ctrl->dev, "Failed to get logical address\n");
-		put_device(&sbdev->dev);
+	lockdep_assert_held(&ctrl->pm_lock);
+	if (!ctrl->qmi.handle)
+		return -ESHUTDOWN;
+	if (ctrl->state == QCOM_SLIM_NGD_CTRL_AWAKE)
+		return 0;
+	ret = qcom_slim_ngd_power_up(ctrl);
+	if (ret) {
+		qcom_slim_qmi_power_request(ctrl, false);
+		return ret;
 	}
+	WRITE_ONCE(ctrl->state, QCOM_SLIM_NGD_CTRL_AWAKE);
+	return 0;
 }
 
 static void qcom_slim_ngd_master_worker(struct work_struct *work)
@@ -1192,15 +1193,8 @@ static void qcom_slim_ngd_master_worker(struct work_struct *work)
 capability_retry:
 	ret = qcom_slim_ngd_xfer_msg(&ctrl->ctrl, &txn);
 	if (!ret) {
-		if (ctrl->state >= QCOM_SLIM_NGD_CTRL_ASLEEP)
+		if (READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_ASLEEP)
 			complete(&ctrl->reconf);
-		else
-			dev_err(ctrl->dev, "unexpected state:%d\n",
-						ctrl->state);
-
-		if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN)
-			qcom_slim_ngd_notify_slaves(ctrl);
-
 	} else if (ret == -EIO) {
 		dev_err(ctrl->dev, "capability message NACKed, retrying\n");
 		if (retries < INIT_MX_RETRIES) {
@@ -1223,60 +1217,69 @@ static int qcom_slim_ngd_update_device_status(struct device *dev, void *null)
 static int qcom_slim_ngd_runtime_resume(struct device *dev)
 {
 	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev);
-	int ret = 0;
+	int ret;
 
+	guard(mutex)(&ctrl->pm_lock);
 	if (!ctrl->qmi.handle)
 		return 0;
 
-	if (ctrl->state >= QCOM_SLIM_NGD_CTRL_ASLEEP)
-		ret = qcom_slim_ngd_power_up(ctrl);
-	if (ret) {
-		/* Did SSR cause this power up failure */
-		if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN)
-			ctrl->state = QCOM_SLIM_NGD_CTRL_ASLEEP;
-		else
-			dev_err(ctrl->dev, "HW wakeup attempt during SSR\n");
-	} else {
-		ctrl->state = QCOM_SLIM_NGD_CTRL_AWAKE;
-	}
-
-	return 0;
+	ret = qcom_slim_ngd_wake(ctrl);
+	/* Force-resume can restore the suspended state on failure. Runtime
+	 * PM would latch a permanent error, so let xfer_msg retry instead.
+	 */
+	return pm_runtime_enabled(dev) ? 0 : ret;
 }
 
-static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
+static void qcom_slim_ngd_shutdown(struct qcom_slim_ngd_ctrl *ctrl)
 {
-	if (enable) {
-		int ret = qcom_slim_qmi_init(ctrl, false);
-
-		if (ret) {
-			dev_err(ctrl->dev, "qmi init fail, ret:%d, state:%d\n",
-				ret, ctrl->state);
-			return ret;
-		}
-		/* controller state should be in sync with framework state */
-		complete(&ctrl->qmi.qmi_comp);
-		if (!pm_runtime_enabled(ctrl->ctrl.dev) ||
-			 !pm_runtime_suspended(ctrl->ctrl.dev))
-			qcom_slim_ngd_runtime_resume(ctrl->ctrl.dev);
-		else
-			pm_runtime_resume(ctrl->ctrl.dev);
-
-		pm_runtime_mark_last_busy(ctrl->ctrl.dev);
-		pm_runtime_put(ctrl->ctrl.dev);
-
-		ret = slim_register_controller(&ctrl->ctrl);
-		if (ret) {
-			dev_err(ctrl->dev, "error adding slim controller\n");
-			return ret;
-		}
-
-		dev_info(ctrl->dev, "SLIM controller Registered\n");
-	} else {
+	lockdep_assert_held(&ctrl->ssr_lock);
+	if (ctrl->registered)
+		pm_runtime_get_noresume(ctrl->ctrl.dev);
+	scoped_guard(mutex, &ctrl->pm_lock) {
+		WRITE_ONCE(ctrl->state, QCOM_SLIM_NGD_CTRL_DOWN);
+		qcom_slim_ngd_exit_dma(ctrl);
+		if (ctrl->qmi.handle && ctrl->domain_up && !ctrl->service_lost)
+			qcom_slim_qmi_power_request(ctrl, false);
 		qcom_slim_qmi_exit(ctrl);
-		slim_unregister_controller(&ctrl->ctrl);
 	}
+	if (ctrl->registered) {
+		device_for_each_child(ctrl->ctrl.dev, NULL, qcom_slim_ngd_update_device_status);
+		slim_unregister_controller(&ctrl->ctrl);
+		ctrl->registered = false;
+	}
+}
 
+static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl)
+{
+	struct device *dev = ctrl->ctrl.dev;
+	int ret;
+
+	lockdep_assert_held(&ctrl->ssr_lock);
+	scoped_guard(mutex, &ctrl->pm_lock) {
+		ret = qcom_slim_qmi_init(ctrl, false);
+		if (ret)
+			return ret;
+		/* Allow only the capability exchange before registration. */
+		WRITE_ONCE(ctrl->state, QCOM_SLIM_NGD_CTRL_ASLEEP);
+	}
+	ret = pm_runtime_resume(dev);
+	if (ret < 0)
+		goto fail;
+	scoped_guard(mutex, &ctrl->pm_lock)
+		ret = qcom_slim_ngd_wake(ctrl);
+	if (ret)
+		goto fail;
+
+	ret = slim_register_controller(&ctrl->ctrl);
+	if (ret)
+		goto fail;
+	ctrl->registered = true;
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 	return 0;
+fail:
+	qcom_slim_ngd_shutdown(ctrl);
+	return ret;
 }
 
 static int qcom_slim_ngd_qmi_new_server(struct qmi_handle *hdl,
@@ -1287,11 +1290,13 @@ static int qcom_slim_ngd_qmi_new_server(struct qmi_handle *hdl,
 	struct qcom_slim_ngd_ctrl *ctrl =
 		container_of(qmi, struct qcom_slim_ngd_ctrl, qmi);
 
+	guard(mutex)(&ctrl->ssr_lock);
 	qmi->svc_info.sq_family = AF_QIPCRTR;
 	qmi->svc_info.sq_node = service->node;
 	qmi->svc_info.sq_port = service->port;
 
-	complete(&ctrl->qmi_up);
+	if (ctrl->bound && ctrl->domain_up)
+		mod_delayed_work(system_freezable_wq, &ctrl->ngd_up_work, 0);
 
 	return 0;
 }
@@ -1304,9 +1309,15 @@ static void qcom_slim_ngd_qmi_del_server(struct qmi_handle *hdl,
 	struct qcom_slim_ngd_ctrl *ctrl =
 		container_of(qmi, struct qcom_slim_ngd_ctrl, qmi);
 
-	reinit_completion(&ctrl->qmi_up);
+	guard(mutex)(&ctrl->ssr_lock);
+	if (qmi->svc_info.sq_node != service->node || qmi->svc_info.sq_port != service->port)
+		return;
 	qmi->svc_info.sq_node = 0;
 	qmi->svc_info.sq_port = 0;
+	if (ctrl->bound) {
+		ctrl->service_lost = true;
+		mod_delayed_work(system_freezable_wq, &ctrl->ngd_up_work, 0);
+	}
 }
 
 static const struct qmi_ops qcom_slim_ngd_qmi_svc_event_ops = {
@@ -1356,51 +1367,46 @@ static const struct of_device_id qcom_slim_ngd_dt_match[] = {
 
 MODULE_DEVICE_TABLE(of, qcom_slim_ngd_dt_match);
 
-static void qcom_slim_ngd_down(struct qcom_slim_ngd_ctrl *ctrl)
-{
-	mutex_lock(&ctrl->ssr_lock);
-	device_for_each_child(ctrl->ctrl.dev, NULL,
-			      qcom_slim_ngd_update_device_status);
-	qcom_slim_ngd_enable(ctrl, false);
-	mutex_unlock(&ctrl->ssr_lock);
-}
-
 static void qcom_slim_ngd_up_worker(struct work_struct *work)
 {
 	struct qcom_slim_ngd_ctrl *ctrl;
+	int ret;
 
-	ctrl = container_of(work, struct qcom_slim_ngd_ctrl, ngd_up_work);
-
-	/*
-	 * The SLIM QMI service and the audio protection domain can come up in
-	 * either order.  Wait for the QMI service without a fixed cap: a late
-	 * QMI arrival used to leave the SLIM controller unregistered, so the
-	 * WCD934x codec never enumerated and the system had no sound card until
-	 * the next boot.
+	ctrl = container_of(to_delayed_work(work), struct qcom_slim_ngd_ctrl, ngd_up_work);
+	/* The audio domain and QMI can come up in either order. Both
+	 * events schedule this work; neither has to wait for the other.
 	 */
-	wait_for_completion_interruptible(&ctrl->qmi_up);
-
-	mutex_lock(&ctrl->ssr_lock);
-	qcom_slim_ngd_enable(ctrl, true);
-	mutex_unlock(&ctrl->ssr_lock);
+	guard(mutex)(&ctrl->ssr_lock);
+	if (!ctrl->bound)
+		return;
+	if (ctrl->service_lost && ctrl->registered)
+		qcom_slim_ngd_shutdown(ctrl);
+	ctrl->service_lost = false;
+	if (!ctrl->domain_up || !ctrl->qmi.svc_info.sq_port || ctrl->registered)
+		return;
+	ret = qcom_slim_ngd_enable(ctrl);
+	if (ret) {
+		dev_err_ratelimited(ctrl->dev, "Controller startup failed: %d\n", ret);
+		mod_delayed_work(system_freezable_wq, &ctrl->ngd_up_work, 2 * HZ);
+	}
 }
 
 static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 					unsigned long action)
 {
+	guard(mutex)(&ctrl->ssr_lock);
 	switch (action) {
 	case QCOM_SSR_BEFORE_SHUTDOWN:
 	case SERVREG_SERVICE_STATE_DOWN:
-		if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN) {
-			pm_runtime_get_noresume(ctrl->ctrl.dev);
-			WRITE_ONCE(ctrl->state, QCOM_SLIM_NGD_CTRL_DOWN);
-			qcom_slim_ngd_down(ctrl);
-			qcom_slim_ngd_exit_dma(ctrl);
-		}
+		ctrl->domain_up = false;
+		if (ctrl->bound && ctrl->registered)
+			qcom_slim_ngd_shutdown(ctrl);
 		break;
 	case QCOM_SSR_AFTER_POWERUP:
 	case SERVREG_SERVICE_STATE_UP:
-		schedule_work(&ctrl->ngd_up_work);
+		ctrl->domain_up = true;
+		if (ctrl->bound)
+			mod_delayed_work(system_freezable_wq, &ctrl->ngd_up_work, 0);
 		break;
 	default:
 		break;
@@ -1466,16 +1472,17 @@ static int of_qcom_slim_ngd_register(struct device *parent,
 		}
 		ngd->pdev->dev.of_node = of_node_get(node);
 		ctrl->ngd = ngd;
+		ngd->base = ctrl->base + ngd->id * data->offset +
+			    (ngd->id - 1) * data->size;
 
 		ret = platform_device_add(ngd->pdev);
+		of_node_put(node);
 		if (ret) {
 			platform_device_put(ngd->pdev);
 			kfree(ngd);
-			of_node_put(node);
+			ctrl->ngd = NULL;
 			return ret;
 		}
-		ngd->base = ctrl->base + ngd->id * data->offset +
-					(ngd->id - 1) * data->size;
 
 		return 0;
 	}
@@ -1487,7 +1494,9 @@ static void qcom_slim_ngd_unregister(struct qcom_slim_ngd_ctrl *ctrl)
 {
 	struct qcom_slim_ngd *ngd = ctrl->ngd;
 
-	platform_device_del(ngd->pdev);
+	platform_device_unregister(ngd->pdev);
+	kfree(ngd);
+	ctrl->ngd = NULL;
 }
 
 static int qcom_slim_ngd_probe(struct platform_device *pdev)
@@ -1507,11 +1516,17 @@ static int qcom_slim_ngd_probe(struct platform_device *pdev)
 	ret = qcom_slim_ngd_qmi_svc_event_init(ctrl);
 	if (ret) {
 		dev_err(&pdev->dev, "QMI service registration failed:%d", ret);
+		pm_runtime_put_noidle(dev);
 		pm_runtime_dont_use_autosuspend(dev);
 		pm_runtime_disable(dev);
+		return ret;
 	}
 
-	return ret;
+	guard(mutex)(&ctrl->ssr_lock);
+	ctrl->bound = true;
+	if (ctrl->domain_up)
+		mod_delayed_work(system_freezable_wq, &ctrl->ngd_up_work, 0);
+	return 0;
 }
 
 static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
@@ -1535,6 +1550,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;
+	ctrl->irq = irq;
 
 	ret = devm_request_irq(dev, irq, qcom_slim_ngd_interrupt,
 			       IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
@@ -1557,13 +1573,12 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 
 	mutex_init(&ctrl->tx_lock);
 	mutex_init(&ctrl->ssr_lock);
+	mutex_init(&ctrl->pm_lock);
 	spin_lock_init(&ctrl->dma_lock);
 	init_completion(&ctrl->reconf);
-	init_completion(&ctrl->qmi.qmi_comp);
-	init_completion(&ctrl->qmi_up);
 
 	INIT_WORK(&ctrl->m_work, qcom_slim_ngd_master_worker);
-	INIT_WORK(&ctrl->ngd_up_work, qcom_slim_ngd_up_worker);
+	INIT_DELAYED_WORK(&ctrl->ngd_up_work, qcom_slim_ngd_up_worker);
 
 	/* The queues have the lifetime of the DMA client. Only the BAM
 	 * channels are released and reacquired on each PM cycle.
@@ -1590,24 +1605,24 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	pds = pdr_add_lookup(ctrl->pdr, "avs/audio", "msm/adsp/audio_pd");
 	if (IS_ERR(pds) && PTR_ERR(pds) != -EALREADY) {
 		ret = dev_err_probe(dev, PTR_ERR(pds), "pdr add lookup failed\n");
-		goto err_unregister_ngd;
+		goto err_pdr_release;
 	}
 
 	ctrl->nb.notifier_call = qcom_slim_ngd_ssr_notify;
 	ctrl->notifier = qcom_register_ssr_notifier("lpass", &ctrl->nb);
 	if (IS_ERR(ctrl->notifier)) {
 		ret = PTR_ERR(ctrl->notifier);
-		goto err_unregister_ngd;
+		goto err_pdr_release;
 	}
 
 	enable_irq(irq);
 
 	return 0;
 
-err_unregister_ngd:
-	qcom_slim_ngd_unregister(ctrl);
 err_pdr_release:
 	pdr_handle_release(ctrl->pdr);
+	if (ctrl->ngd)
+		qcom_slim_ngd_unregister(ctrl);
 err_destroy_mwq:
 	destroy_workqueue(ctrl->mwq);
 
@@ -1621,6 +1636,7 @@ static void qcom_slim_ngd_ctrl_remove(struct platform_device *pdev)
 	pdr_handle_release(ctrl->pdr);
 	qcom_unregister_ssr_notifier(ctrl->notifier, &ctrl->nb);
 
+	disable_irq(ctrl->irq);
 	qcom_slim_ngd_unregister(ctrl);
 
 	destroy_workqueue(ctrl->mwq);
@@ -1630,22 +1646,19 @@ static void qcom_slim_ngd_remove(struct platform_device *pdev)
 {
 	struct qcom_slim_ngd_ctrl *ctrl = platform_get_drvdata(pdev);
 
+	scoped_guard(mutex, &ctrl->ssr_lock) {
+		ctrl->bound = false;
+		qcom_slim_ngd_shutdown(ctrl);
+	}
+	cancel_delayed_work_sync(&ctrl->ngd_up_work);
+	qcom_slim_ngd_qmi_svc_event_deinit(&ctrl->qmi);
+	pm_runtime_put_noidle(&pdev->dev);
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
-	qcom_slim_ngd_enable(ctrl, false);
-	qcom_slim_ngd_exit_dma(ctrl);
-	qcom_slim_ngd_qmi_svc_event_deinit(&ctrl->qmi);
-
-	kfree(ctrl->ngd);
-	ctrl->ngd = NULL;
 }
 
 static int __maybe_unused qcom_slim_ngd_runtime_idle(struct device *dev)
 {
-	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev);
-
-	if (ctrl->state == QCOM_SLIM_NGD_CTRL_AWAKE)
-		ctrl->state = QCOM_SLIM_NGD_CTRL_IDLE;
 	pm_request_autosuspend(dev);
 	return -EAGAIN;
 }
@@ -1653,19 +1666,26 @@ static int __maybe_unused qcom_slim_ngd_runtime_idle(struct device *dev)
 static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
 {
 	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev);
-	int ret = 0;
+	int ret;
 
-	qcom_slim_ngd_exit_dma(ctrl);
+	guard(mutex)(&ctrl->pm_lock);
 	if (!ctrl->qmi.handle)
 		return 0;
 
+	WRITE_ONCE(ctrl->state, QCOM_SLIM_NGD_CTRL_ASLEEP);
+	qcom_slim_ngd_exit_dma(ctrl);
 	ret = qcom_slim_qmi_power_request(ctrl, false);
-	if (ret && ret != -EBUSY)
-		dev_info(ctrl->dev, "slim resource not idle:%d\n", ret);
-	if (!ret || ret == -ETIMEDOUT)
-		ctrl->state = QCOM_SLIM_NGD_CTRL_ASLEEP;
+	if (!ret)
+		return 0;
 
-	return ret;
+	/* A failed suspend has no matching resume. Reacquire the power
+	 * vote and both queues before handing the bus back to clients.
+	 */
+	dev_warn_ratelimited(dev, "SLIM power down failed: %d\n", ret);
+	if (qcom_slim_ngd_wake(ctrl))
+		dev_err_ratelimited(dev, "Failed to restore SLIM after aborted suspend\n");
+	pm_runtime_mark_last_busy(dev);
+	return -EBUSY;
 }
 
 static const struct dev_pm_ops qcom_slim_ngd_dev_pm_ops = {
