@@ -1312,6 +1312,8 @@ static int dpcm_be_connect(struct snd_soc_pcm_runtime *fe,
 
 	fe_substream = snd_soc_dpcm_get_substream(fe, stream);
 	be_substream = snd_soc_dpcm_get_substream(be, stream);
+	if (!fe_substream || !be_substream)
+		return -ENODEV;
 
 	if (!fe_substream->pcm->nonatomic && be_substream->pcm->nonatomic)
 		return snd_soc_ret(be->dev, -EINVAL,
@@ -1704,7 +1706,8 @@ int dpcm_be_dai_startup(struct snd_soc_pcm_runtime *fe, int stream)
 		if (!be_substream) {
 			dev_err(be->dev, "ASoC: no backend %s stream\n",
 				snd_pcm_direction_name(stream));
-			continue;
+			err = -ENODEV;
+			goto unwind;
 		}
 
 		/* is this op for this BE ? */
@@ -1716,7 +1719,8 @@ int dpcm_be_dai_startup(struct snd_soc_pcm_runtime *fe, int stream)
 			dev_err(be->dev, "ASoC: too many users %s at open %s\n",
 				snd_pcm_direction_name(stream),
 				dpcm_state_string(be->dpcm[stream].state));
-			continue;
+			err = -EBUSY;
+			goto unwind;
 		}
 
 		if (be->dpcm[stream].users++ != 0)
@@ -1732,6 +1736,7 @@ int dpcm_be_dai_startup(struct snd_soc_pcm_runtime *fe, int stream)
 		be_substream->runtime = fe_substream->runtime;
 		err = __soc_pcm_open(be, be_substream);
 		if (err < 0) {
+			be_substream->runtime = NULL;
 			be->dpcm[stream].users--;
 			if (be->dpcm[stream].users < 0)
 				dev_err(be->dev, "ASoC: no users %s at unwind %s\n",
@@ -1986,6 +1991,11 @@ static int dpcm_fe_dai_startup(struct snd_pcm_substream *fe_substream)
 	dpcm_runtime_setup_be_rate(fe_substream);
 
 	ret = dpcm_apply_symmetry(fe_substream, stream);
+	if (ret < 0) {
+		/* ALSA only closes a substream whose open returned success. */
+		__soc_pcm_close(fe, fe_substream);
+		fe->dpcm[stream].state = SND_SOC_DPCM_STATE_CLOSE;
+	}
 
 unwind:
 	if (ret < 0)
@@ -2645,9 +2655,10 @@ disconnect:
 		if (!snd_soc_dpcm_can_be_update(fe, be, stream))
 			continue;
 
-		if (be->dpcm[stream].state == SND_SOC_DPCM_STATE_CLOSE ||
-			be->dpcm[stream].state == SND_SOC_DPCM_STATE_NEW)
-				dpcm->state = SND_SOC_DPCM_LINK_STATE_FREE;
+		/* Startup unwound this link's user even if a peer kept the
+		 * backend open. A later close must not debit that peer.
+		 */
+		dpcm->state = SND_SOC_DPCM_LINK_STATE_FREE;
 	}
 
 	return soc_pcm_ret(fe, ret);
@@ -2690,26 +2701,24 @@ static int soc_dpcm_fe_runtime_update(struct snd_soc_pcm_runtime *fe, int new)
 		if (paths < 0)
 			return paths;
 
-		/* update any playback/capture paths */
-		/*
-		 * Find the corresponding BE DAIs that source or sink audio to this
-		 * FE substream.
+		/* Defer triggers until the new links are usable and all
+		 * disconnected links have been removed from the FE list.
 		 */
+		dpcm_set_fe_update_state(fe, stream, SND_SOC_DPCM_UPDATE_BE);
 		if (new)
 			count = dpcm_add_paths(fe, stream, &list);
 		else
 			count = dpcm_prune_paths(fe, stream, &list);
 		if (count) {
-			dpcm_set_fe_update_state(fe, stream, SND_SOC_DPCM_UPDATE_BE);
 			if (new)
 				dpcm_run_update_startup(fe, stream);
 			else
 				dpcm_run_update_shutdown(fe, stream);
-			dpcm_set_fe_update_state(fe, stream, SND_SOC_DPCM_UPDATE_NO);
 
 			dpcm_clear_pending_state(fe, stream);
 			dpcm_be_disconnect(fe, stream);
 		}
+		dpcm_set_fe_update_state(fe, stream, SND_SOC_DPCM_UPDATE_NO);
 
 		dpcm_path_put(&list);
 	}
@@ -2804,10 +2813,9 @@ static int dpcm_fe_dai_open(struct snd_pcm_substream *fe_substream)
 	}
 
 	ret = dpcm_fe_dai_startup(fe_substream);
+	dpcm_clear_pending_state(fe, stream);
 	if (ret < 0)
 		dpcm_fe_dai_cleanup(fe_substream);
-
-	dpcm_clear_pending_state(fe, stream);
 put_path:
 	dpcm_path_put(&list);
 open_end:
