@@ -48,13 +48,30 @@ struct apr_rx_buf {
  */
 static DEFINE_SPINLOCK(apr_rx_lock);
 
+/* Some drivers query the DSP during probe. Bind their reserved slot before
+ * sending that query. A removed slot cannot be recreated by a late send.
+ */
+static int apr_publish_service(struct apr_device *adev)
+{
+	struct packet_router *pr = adev->svc.pr;
+	struct pkt_router_svc *svc;
+
+	guard(spinlock_irqsave)(&pr->svcs_lock);
+	svc = idr_find(&pr->svcs_idr, adev->svc.id);
+	if (svc)
+		return svc == &adev->svc ? 0 : -ENODEV;
+	if (IS_ERR(idr_replace(&pr->svcs_idr, &adev->svc, adev->svc.id)))
+		return -ENODEV;
+	return 0;
+}
+
 /**
  * apr_send_pkt() - Send a apr message from apr device
  *
  * @adev: Pointer to previously registered apr device.
  * @pkt: Pointer to apr packet to send
  *
- * Return: Will be an negative on packet size on success.
+ * Return: Packet size on success, negative errno on failure.
  */
 int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt)
 {
@@ -63,19 +80,11 @@ int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt)
 	unsigned long flags;
 	int ret;
 
-	spin_lock_irqsave(&adev->svc.lock, flags);
+	ret = apr_publish_service(adev);
+	if (ret)
+		return ret;
 
-	/* A child may issue a command during probe. Publish the service
-	 * before the first such send, but never recreate a removed slot.
-	 */
-	spin_lock(&apr->svcs_lock);
-	if (!idr_find(&apr->svcs_idr, adev->svc.id) &&
-	    IS_ERR(idr_replace(&apr->svcs_idr, &adev->svc, adev->svc.id))) {
-		spin_unlock(&apr->svcs_lock);
-		spin_unlock_irqrestore(&adev->svc.lock, flags);
-		return -ENODEV;
-	}
-	spin_unlock(&apr->svcs_lock);
+	spin_lock_irqsave(&adev->svc.lock, flags);
 
 	hdr = &pkt->hdr;
 	hdr->src_domain = APR_DOMAIN_APPS;
@@ -99,6 +108,7 @@ void gpr_free_port(gpr_port_t *port)
 	idr_remove(&gpr->svcs_idr, port->id);
 	spin_unlock_irqrestore(&gpr->svcs_lock, flags);
 
+	flush_work(&gpr->rx_work);
 	kfree(port);
 }
 EXPORT_SYMBOL_GPL(gpr_free_port);
@@ -157,6 +167,10 @@ static int pkt_router_send_svc_pkt(struct pkt_router_svc *svc, struct gpr_pkt *p
 
 int gpr_send_pkt(struct apr_device *gdev, struct gpr_pkt *pkt)
 {
+	int ret = apr_publish_service(gdev);
+
+	if (ret)
+		return ret;
 	return pkt_router_send_svc_pkt(&gdev->svc, pkt);
 }
 EXPORT_SYMBOL_GPL(gpr_send_pkt);
@@ -171,6 +185,7 @@ static void apr_dev_release(struct device *dev)
 {
 	struct apr_device *adev = to_apr_device(dev);
 
+	of_node_put(dev->of_node);
 	kfree(adev);
 }
 
@@ -181,7 +196,8 @@ static int apr_callback(struct rpmsg_device *rpdev, void *buf,
 	struct apr_rx_buf *abuf;
 	unsigned long flags;
 
-	if (len <= APR_HDR_SIZE) {
+	/* Rendered EOS can consist of the APR header alone. */
+	if (len < (int)APR_HDR_SIZE) {
 		dev_err(&rpdev->dev, "APR: Improper apr pkt received:%p %d\n",
 			buf, len);
 		return -EINVAL;
@@ -285,19 +301,21 @@ static int gpr_do_rx_callback(struct packet_router *gpr, struct apr_rx_buf *abuf
 {
 	uint16_t hdr_size, ver;
 	struct pkt_router_svc *svc = NULL;
-	struct gpr_resp_pkt resp;
+	struct gpr_resp_pkt resp = {};
 	struct gpr_hdr *hdr;
 	unsigned long flags;
 	void *buf = abuf->buf;
 	int len = abuf->len;
 
+	if (len < (int)GPR_HDR_SIZE)
+		return -EINVAL;
 	hdr = buf;
 	ver = hdr->version;
 	if (ver > GPR_PKT_VER + 1)
 		return -EINVAL;
 
 	hdr_size = hdr->hdr_size;
-	if (hdr_size < GPR_PKT_HEADER_WORD_SIZE) {
+	if (hdr_size < GPR_PKT_HEADER_WORD_SIZE || hdr_size * 4 > len) {
 		dev_err(gpr->dev, "GPR: Wrong hdr size:%d\n", hdr_size);
 		return -EINVAL;
 	}
@@ -309,6 +327,9 @@ static int gpr_do_rx_callback(struct packet_router *gpr, struct apr_rx_buf *abuf
 
 	resp.hdr = *hdr;
 	resp.payload_size = hdr->pkt_size - (hdr_size * 4);
+	if (hdr->opcode == GPR_BASIC_RSP_RESULT &&
+	    resp.payload_size < (int)sizeof(struct gpr_ibasic_rsp_result_t))
+		return -EINVAL;
 
 	/*
 	 * NOTE: hdr_size is not same as GPR_HDR_SIZE as remote can include
@@ -406,16 +427,14 @@ static int apr_device_probe(struct device *dev)
 	if (ret < 0)
 		return ret;
 
+	adev->svc.callback = adrv->gpr_callback;
 	ret = adrv->probe(adev);
 	if (ret) {
 		apr_unpublish_service(adev);
 		return ret;
 	}
 
-	guard(spinlock_irqsave)(&apr->svcs_lock);
-	adev->svc.callback = adrv->gpr_callback;
-	idr_replace(&apr->svcs_idr, &adev->svc, id);
-	return 0;
+	return apr_publish_service(adev);
 }
 
 static void apr_device_remove(struct device *dev)
@@ -501,7 +520,7 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 
 	adev->dev.bus = &aprbus;
 	adev->dev.parent = dev;
-	adev->dev.of_node = np;
+	adev->dev.of_node = of_node_get(np);
 	adev->dev.release = apr_dev_release;
 	adev->dev.driver = NULL;
 
@@ -750,9 +769,11 @@ static int __init apr_init(void)
 	int ret;
 
 	ret = bus_register(&aprbus);
-	if (!ret)
-		ret = register_rpmsg_driver(&packet_router_driver);
-	else
+	if (ret)
+		return ret;
+
+	ret = register_rpmsg_driver(&packet_router_driver);
+	if (ret)
 		bus_unregister(&aprbus);
 
 	return ret;
@@ -760,8 +781,8 @@ static int __init apr_init(void)
 
 static void __exit apr_exit(void)
 {
-	bus_unregister(&aprbus);
 	unregister_rpmsg_driver(&packet_router_driver);
+	bus_unregister(&aprbus);
 }
 
 subsys_initcall(apr_init);
