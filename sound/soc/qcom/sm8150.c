@@ -595,19 +595,46 @@ static void sm8150_pm_port_failed(struct snd_soc_pcm_runtime *be)
 	int stream;
 
 	for_each_pcm_streams(stream) {
+		if (list_empty(&be->dpcm[stream].fe_clients))
+			continue;
+		/* Keep this path off when DAPM resumes, especially when the
+		 * speaker bit clock could not be restored. Prepare reopens it.
+		 */
+		snd_soc_dapm_stream_stop(be, stream);
 		if (be->dpcm[stream].state == SND_SOC_DPCM_STATE_PREPARE)
 			be->dpcm[stream].state = SND_SOC_DPCM_STATE_STOP;
 		for_each_dpcm_fe(be, stream, dpcm) {
+			struct snd_soc_dpcm_runtime *fe = &dpcm->fe->dpcm[stream];
 			struct snd_pcm_substream *s;
 
 			s = snd_soc_dpcm_get_substream(dpcm->fe, stream);
 			if (!s || !s->runtime)
 				continue;
 			guard(pcm_stream_lock_irqsave)(s);
+			/* A paused or prepared peer would block BE prepare. */
+			if (fe->state == SND_SOC_DPCM_STATE_PAUSED ||
+			    fe->state == SND_SOC_DPCM_STATE_PREPARE)
+				fe->state = SND_SOC_DPCM_STATE_STOP;
 			if (s->runtime->state == SNDRV_PCM_STATE_SUSPENDED)
 				snd_pcm_stop(s, SNDRV_PCM_STATE_XRUN);
 		}
 	}
+}
+
+static bool sm8150_be_running(struct snd_soc_pcm_runtime *be)
+{
+	int stream;
+
+	for_each_pcm_streams(stream) {
+		struct snd_pcm_substream *s = snd_soc_dpcm_get_substream(be, stream);
+
+		if (!s)
+			continue;
+		guard(pcm_stream_lock_irqsave)(s);
+		if (be->dpcm[stream].be_start)
+			return true;
+	}
+	return false;
 }
 
 static int sm8150_pm_ports(struct snd_soc_card *card, bool sleep)
@@ -624,6 +651,10 @@ static int sm8150_pm_ports(struct snd_soc_card *card, bool sleep)
 		if (!rtd->dai_link->no_pcm)
 			continue;
 		dai = snd_soc_rtd_to_cpu(rtd, 0);
+		if (sleep && sm8150_be_running(rtd)) {
+			ret = -EBUSY;
+			goto failed;
+		}
 		tdm = dai->id == QUATERNARY_TDM_RX_0 && data->quat_tdm_clk_count;
 		if (!sleep && tdm && data->tdm_clock_suspended) {
 			ret = sm8150_tdm_clock(dai, true);
@@ -636,10 +667,11 @@ static int sm8150_pm_ports(struct snd_soc_card *card, bool sleep)
 		if (ret)
 			goto failed;
 		if (sleep && tdm && !data->tdm_clock_suspended) {
+			/* Restore even if the acknowledgment is lost. */
+			data->tdm_clock_suspended = true;
 			ret = sm8150_tdm_clock(dai, false);
 			if (ret)
 				goto failed;
-			data->tdm_clock_suspended = true;
 		}
 		continue;
 failed:

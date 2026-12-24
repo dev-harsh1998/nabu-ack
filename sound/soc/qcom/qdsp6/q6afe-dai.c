@@ -485,16 +485,20 @@ int q6afe_dai_set_sleep(struct snd_soc_dai *dai, bool sleep)
 	if (!sleep) {
 		if (!data->resume_port[id])
 			return 0;
+		data->resume_port[id] = false;
 		return q6afe_dai_start(dai);
 	}
 	if (!data->is_port_started[id])
 		return 0;
 
+	/* A timed-out STOP may still reach the DSP. Resynchronize an
+	 * in-use port on abort, but never restart a failed past shutdown.
+	 */
+	data->resume_port[id] = snd_soc_dai_active(dai);
 	ret = q6afe_port_stop(data->port[id]);
 	if (ret && ret != -EALREADY)
 		return ret;
 	data->is_port_started[id] = false;
-	data->resume_port[id] = true;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(q6afe_dai_set_sleep);
@@ -739,6 +743,8 @@ static int msm_dai_q6_dai_remove(struct snd_soc_dai *dai)
 
 	q6afe_port_put(dai_data->port[dai->id]);
 	dai_data->port[dai->id] = NULL;
+	dai_data->is_port_started[dai->id] = false;
+	dai_data->resume_port[dai->id] = false;
 
 	return 0;
 }
