@@ -455,8 +455,11 @@ static void sm8150_add_be_ops(struct snd_soc_card *card)
 		 * so CS35L41 cannot signal PDN_DONE. Stop the frontend immediately
 		 * in hw_free while the backend clocks are still running.
 		 */
-		if (of_machine_is_compatible("xiaomi,nabu") && link->dynamic)
+		if (of_machine_is_compatible("xiaomi,nabu") && link->dynamic) {
 			link->ignore_pmdown_time = 1;
+			/* Suspend the user PCM once. DPCM triggers its backends. */
+			link->ignore_suspend = 0;
+		}
 		if (link->no_pcm == 1) {
 			link->be_hw_params_fixup = sm8150_be_hw_params_fixup;
 			link->ops = &sm8150_be_ops;
@@ -563,10 +566,35 @@ static const struct of_device_id snd_sm8150_dt_match[] = {
 
 MODULE_DEVICE_TABLE(of, snd_sm8150_dt_match);
 
+/* The card, SLIMbus controller and amplifier I2C devices are siblings in
+ * the PM graph. Quiesce the frontends and power down DAPM while all buses
+ * still work. Restore the card after the controllers and amplifiers, also
+ * when another device aborts the sleep transition.
+ */
+static int sm8150_pm_prepare(struct device *dev)
+{
+	if (!of_machine_is_compatible("xiaomi,nabu"))
+		return 0;
+
+	return snd_soc_suspend(dev);
+}
+
+static void sm8150_pm_complete(struct device *dev)
+{
+	if (of_machine_is_compatible("xiaomi,nabu"))
+		snd_soc_resume(dev);
+}
+
+static const struct dev_pm_ops sm8150_pm_ops = {
+	.prepare = sm8150_pm_prepare,
+	.complete = sm8150_pm_complete,
+};
+
 static struct platform_driver snd_sm8150_driver = {
 	.probe  = sm8150_platform_probe,
 	.driver = {
 		.name = "snd-sm8150",
+		.pm = pm_sleep_ptr(&sm8150_pm_ops),
 		.of_match_table = snd_sm8150_dt_match,
 	},
 };

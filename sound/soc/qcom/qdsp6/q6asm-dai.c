@@ -73,6 +73,7 @@ struct q6asm_dai_rtd {
 	bool pcm_prepared;
 	bool pcm_ready;
 	bool pcm_failed;
+	bool suspend_pending;
 	bool routed;
 	uint16_t source; /* Encoding source bit mask */
 	struct audio_client *audio_client;
@@ -350,6 +351,7 @@ static void q6asm_pcm_disarm(struct q6asm_dai_rtd *prtd)
 {
 	prtd->pcm_prepared = false;
 	prtd->pcm_ready = false;
+	prtd->suspend_pending = false;
 	prtd->queued_frames = 0;
 	prtd->completed_periods = 0;
 }
@@ -523,6 +525,32 @@ static int q6asm_dai_ack(struct snd_soc_component *component,
 	return q6asm_queue_playback(substream->runtime->private_data);
 }
 
+/* ALSA calls sync_stop after dropping all stream locks. Waiting for PAUSE
+ * in the trigger would block the APR worker behind an earlier data event.
+ */
+static int q6asm_dai_sync_stop(struct snd_soc_component *component,
+			       struct snd_pcm_substream *substream)
+{
+	struct q6asm_dai_rtd *prtd = substream->runtime->private_data;
+	int ret;
+
+	scoped_guard(pcm_stream_lock_irqsave, substream) {
+		if (!prtd->suspend_pending)
+			return 0;
+		prtd->suspend_pending = false;
+	}
+
+	ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_PAUSE);
+	if (ret < 0) {
+		/* ALSA suspends unconditionally. Require a fresh prepare on
+		 * wake if the DSP did not confirm the previous ring was paused.
+		 */
+		guard(pcm_stream_lock_irqsave)(substream);
+		prtd->pcm_failed = true;
+	}
+	return ret;
+}
+
 static int q6asm_dai_trigger(struct snd_soc_component *component,
 			     struct snd_pcm_substream *substream, int cmd)
 {
@@ -554,6 +582,13 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 				       CMD_EOS : CMD_PAUSE);
 		break;
 	case SNDRV_PCM_TRIGGER_SUSPEND:
+		prtd->pcm_ready = false;
+		if (snd_pcm_running(substream)) {
+			prtd->suspend_pending = true;
+			break;
+		}
+		/* A failed RESUME can be rolled back without sync_stop. */
+		fallthrough;
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
 				       CMD_PAUSE);
@@ -1448,6 +1483,7 @@ static const struct snd_soc_component_driver q6asm_fe_dai_component = {
 	.close			= q6asm_dai_close,
 	.prepare		= q6asm_dai_prepare,
 	.trigger		= q6asm_dai_trigger,
+	.sync_stop		= q6asm_dai_sync_stop,
 	.ack			= q6asm_dai_ack,
 	.pointer		= q6asm_dai_pointer,
 	.pcm_construct		= q6asm_dai_pcm_new,
