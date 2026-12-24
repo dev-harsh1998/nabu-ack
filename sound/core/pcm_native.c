@@ -2140,6 +2140,18 @@ static int snd_pcm_do_drain_init(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+static void snd_pcm_undo_drain_init(struct snd_pcm_substream *substream,
+				    snd_pcm_state_t state)
+{
+	/* A later linked peer failed START or DRAIN. The caller won't wait
+	 * for earlier playback streams and they can already own short DMA
+	 * buffers. Stop each one under the group locks held by the caller.
+	 */
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	    substream->runtime->state == SNDRV_PCM_STATE_DRAINING)
+		snd_pcm_action_single(&snd_pcm_action_stop, substream, SNDRV_PCM_STATE_XRUN);
+}
+
 static void snd_pcm_post_drain_init(struct snd_pcm_substream *substream,
 				    snd_pcm_state_t state)
 {
@@ -2148,6 +2160,7 @@ static void snd_pcm_post_drain_init(struct snd_pcm_substream *substream,
 static const struct action_ops snd_pcm_action_drain_init = {
 	.pre_action = snd_pcm_pre_drain_init,
 	.do_action = snd_pcm_do_drain_init,
+	.undo_action = snd_pcm_undo_drain_init,
 	.post_action = snd_pcm_post_drain_init
 };
 
