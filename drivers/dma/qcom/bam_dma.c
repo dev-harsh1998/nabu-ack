@@ -764,6 +764,15 @@ static int bam_dma_terminate_all(struct dma_chan *chan)
 	return 0;
 }
 
+static void bam_dma_synchronize(struct dma_chan *chan)
+{
+	/* A completion can already be on the virt-dma tasklet's private
+	 * list when terminate_all drains the channel. Wait for it before
+	 * clients release or reuse their message queues.
+	 */
+	vchan_synchronize(to_virt_chan(chan));
+}
+
 /**
  * bam_pause - Pause DMA channel
  * @chan: dma channel
@@ -1349,6 +1358,7 @@ static int bam_dma_probe(struct platform_device *pdev)
 	bdev->common.device_pause = bam_pause;
 	bdev->common.device_resume = bam_resume;
 	bdev->common.device_terminate_all = bam_dma_terminate_all;
+	bdev->common.device_synchronize = bam_dma_synchronize;
 	bdev->common.device_issue_pending = bam_issue_pending;
 	bdev->common.device_tx_status = bam_tx_status;
 	bdev->common.dev = bdev->dev;
