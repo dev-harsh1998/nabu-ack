@@ -70,6 +70,7 @@ struct q6asm_dai_rtd {
 	snd_pcm_uframes_t queued_frames;
 	unsigned int completed_periods;
 	unsigned int next_period;
+	struct q6asm_read_info reads[CAPTURE_MAX_NUM_PERIODS];
 	bool pcm_prepared;
 	bool pcm_ready;
 	bool pcm_failed;
@@ -211,10 +212,12 @@ static bool q6asm_capture_period(struct q6asm_dai_rtd *prtd, u32 token)
 {
 	struct snd_pcm_substream *substream = prtd->substream;
 	struct snd_dma_buffer *buffer = &substream->dma_buffer;
+	const struct q6asm_read_info *info;
+	u8 *period;
 	size_t offset;
 
 	if (!snd_pcm_running(substream) || !buffer->area ||
-	    !prtd->pcm_count || token >= prtd->periods)
+	    !prtd->pcm_count || token >= prtd->periods || token >= ARRAY_SIZE(prtd->reads))
 		return false;
 
 	if (prtd->pcm_size > buffer->bytes ||
@@ -226,9 +229,23 @@ static bool q6asm_capture_period(struct q6asm_dai_rtd *prtd, u32 token)
 	if (offset + prtd->pcm_count > buffer->bytes)
 		return false;
 
+	info = &prtd->reads[token];
+	if (!info->size || info->size > prtd->pcm_count ||
+	    info->offset > prtd->pcm_count - info->size ||
+	    !frame_aligned(substream->runtime, info->size))
+		return false;
+
+	/* Keep ALSA's period stride on a short capture. Expose only samples
+	 * returned by this READ, even when the slot has wrapped or paused.
+	 */
+	period = buffer->area + offset;
+	if (info->offset)
+		memmove(period, period + info->offset, info->size);
+	if (info->size < prtd->pcm_count)
+		memset(period + info->size, 0, prtd->pcm_count - info->size);
+
 	if (prtd->bits_per_sample == 24)
-		q6asm_capture_s24((__le32 *)(buffer->area + offset),
-				  prtd->pcm_count / sizeof(__le32));
+		q6asm_capture_s24((__le32 *)period, info->size / sizeof(__le32));
 	return true;
 }
 
@@ -305,6 +322,11 @@ static void event_handler(u32 opcode, u32 token, void *payload, void *priv)
 		if (playback &&
 		    prtd->completed_periods * runtime->period_size >= prtd->queued_frames)
 			goto xrun;
+		if (!playback) {
+			if (token >= ARRAY_SIZE(prtd->reads) || !payload)
+				goto xrun;
+			prtd->reads[token] = *(struct q6asm_read_info *)payload;
+		}
 		if (++prtd->next_period == prtd->periods)
 			prtd->next_period = 0;
 		prtd->completed_periods++;

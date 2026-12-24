@@ -89,6 +89,11 @@ struct q6asm_ape_cfg {
 	u32 seek_table_present;
 };
 
+struct q6asm_read_info {
+	u32 size;
+	u32 offset;
+};
+
 typedef void (*q6asm_cb) (uint32_t opcode, uint32_t token,
 			  void *payload, void *priv);
 struct audio_client;

@@ -205,6 +205,7 @@ struct asm_buffer_addr {
 struct asm_data_cmd_read_v2_done {
 	u32 status;
 	struct asm_buffer_addr addr;
+	struct q6asm_read_info info;
 };
 
 struct asm_stream_cmd_open_read_v3 {
@@ -644,11 +645,12 @@ err:
 	return ac;
 }
 
-/* Basic rejections carry only the token. DONE also echoes the DMA address
- * and map handle. Retire a transfer once, before calling the DAI unlocked.
+/* Ignore stale tokens. A malformed reply for a live transfer must stop the
+ * stream: silently dropping it can leave a blocking reader or writer stuck.
+ * Basic rejections carry only the token, without an address.
  */
-static bool q6asm_finish_buffer(struct audio_client *ac, int dir, u32 *token,
-				const struct asm_buffer_addr *addr)
+static int q6asm_finish_buffer(struct audio_client *ac, int dir, u32 *token,
+			       const struct asm_buffer_addr *addr)
 {
 	struct audio_port_data *port = &ac->port[dir];
 	u32 index = *token & ASM_DATA_TOKEN_MASK;
@@ -656,15 +658,15 @@ static bool q6asm_finish_buffer(struct audio_client *ac, int dir, u32 *token,
 
 	guard(spinlock_irqsave)(&ac->lock);
 	if (!*token || !port->buf || index >= port->num_periods)
-		return false;
+		return 0;
 
 	buf = &port->buf[index];
 	if (buf->token != *token)
-		return false;
+		return 0;
 	if (addr && (port->mem_map_handle != addr->mem_map_handle ||
 		     lower_32_bits(buf->phys) != addr->buf_addr_lsw ||
 		     upper_32_bits(buf->phys) != addr->buf_addr_msw))
-		return false;
+		return -EIO;
 
 	buf->token = 0;
 	/* Only the compressed DAI needs the length, including 128 KiB
@@ -673,7 +675,7 @@ static bool q6asm_finish_buffer(struct audio_client *ac, int dir, u32 *token,
 	*token = index;
 	if (dir == SNDRV_PCM_STREAM_PLAYBACK && !port->pcm_playback)
 		*token |= buf->len << ASM_WRITE_TOKEN_LEN_SHIFT;
-	return true;
+	return 1;
 }
 
 static int32_t q6asm_stream_callback(struct apr_device *adev,
@@ -683,6 +685,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 	struct q6asm *q6asm = dev_get_drvdata(&adev->dev);
 	struct aprv2_ibasic_rsp_result_t *result;
 	const struct apr_hdr *hdr = &data->hdr;
+	void *payload = data->payload;
 	struct audio_client *ac;
 	u32 token = hdr->token;
 	uint32_t client_event = 0;
@@ -759,22 +762,32 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 
 	case ASM_DATA_EVENT_WRITE_DONE_V2: {
 		const struct asm_data_event_write_done_v2 *done = data->payload;
+		bool valid = data->payload_size >= (int)sizeof(*done);
+		int match;
 
-		if (data->payload_size < (int)sizeof(*done) ||
-		    !q6asm_finish_buffer(ac, SNDRV_PCM_STREAM_PLAYBACK, &token, &done->addr))
+		match = q6asm_finish_buffer(ac, SNDRV_PCM_STREAM_PLAYBACK, &token,
+					    valid ? &done->addr : NULL);
+		if (!match)
 			goto done;
-		client_event = done->status ? ASM_CLIENT_EVENT_DATA_ERROR :
-					      ASM_CLIENT_EVENT_DATA_WRITE_DONE;
+		client_event = !valid || match < 0 || done->status ?
+			       ASM_CLIENT_EVENT_DATA_ERROR : ASM_CLIENT_EVENT_DATA_WRITE_DONE;
 		break;
 	}
 	case ASM_DATA_EVENT_READ_DONE_V2: {
-		const struct asm_data_cmd_read_v2_done *done = data->payload;
+		struct asm_data_cmd_read_v2_done *done = data->payload;
+		bool valid = data->payload_size >= (int)sizeof(*done);
+		int match;
 
-		if (data->payload_size < (int)sizeof(*done) ||
-		    !q6asm_finish_buffer(ac, SNDRV_PCM_STREAM_CAPTURE, &token, &done->addr))
+		match = q6asm_finish_buffer(ac, SNDRV_PCM_STREAM_CAPTURE, &token,
+					    valid ? &done->addr : NULL);
+		if (!match)
 			goto done;
-		client_event = done->status ? ASM_CLIENT_EVENT_DATA_ERROR :
-					      ASM_CLIENT_EVENT_DATA_READ_DONE;
+		if (!valid || match < 0 || done->status) {
+			client_event = ASM_CLIENT_EVENT_DATA_ERROR;
+		} else {
+			payload = &done->info;
+			client_event = ASM_CLIENT_EVENT_DATA_READ_DONE;
+		}
 		break;
 	}
 	case ASM_DATA_EVENT_RENDERED_EOS:
@@ -783,7 +796,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 	}
 
 	if (ac->cb)
-		ac->cb(client_event, token, data->payload, ac->priv);
+		ac->cb(client_event, token, payload, ac->priv);
 
 done:
 	kref_put(&ac->refcount, q6asm_audio_client_release);
