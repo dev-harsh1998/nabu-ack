@@ -19,10 +19,10 @@
 #define ASM_CLIENT_EVENT_CMD_RUN_DONE		0x1008
 #define ASM_CLIENT_EVENT_DATA_WRITE_DONE	0x1009
 #define ASM_CLIENT_EVENT_DATA_READ_DONE		0x100a
-#define ASM_CLIENT_EVENT_PLAYBACK_ERROR		0x100b
-#define ASM_WRITE_TOKEN_MASK			GENMASK(15, 0)
-#define ASM_WRITE_TOKEN_LEN_MASK		GENMASK(31, 16)
-#define ASM_WRITE_TOKEN_LEN_SHIFT		16
+#define ASM_CLIENT_EVENT_DATA_ERROR		0x100b
+#define ASM_CLIENT_EVENT_RUN_ERROR		0x100c
+#define ASM_DATA_TOKEN_MASK			GENMASK(7, 0)
+#define ASM_WRITE_TOKEN_LEN_SHIFT		8
 
 enum {
 	LEGACY_PCM_MODE = 0,
@@ -135,6 +135,7 @@ int q6asm_run(struct audio_client *ac, uint32_t stream_id, uint32_t flags,
 	      uint32_t msw_ts, uint32_t lsw_ts);
 int q6asm_run_nowait(struct audio_client *ac, uint32_t stream_id,
 		     uint32_t flags, uint32_t msw_ts, uint32_t lsw_ts);
+bool q6asm_consume_run(struct audio_client *ac, u32 token);
 int q6asm_stream_remove_initial_silence(struct audio_client *ac,
 					uint32_t stream_id,
 					uint32_t initial_samples);
