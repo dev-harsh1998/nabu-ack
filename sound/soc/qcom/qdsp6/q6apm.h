@@ -105,7 +105,9 @@ struct q6apm_graph {
 	struct audioreach_graph_data tx_data;
 	struct gpr_ibasic_rsp_result_t result;
 	wait_queue_head_t cmd_wait;
-	struct mutex lock;
+	struct mutex cmd_lock; /* serialize graph commands */
+	struct mutex lock; /* protect buffer descriptors */
+	bool started;
 	struct audioreach_graph *ar_graph;
 	struct audioreach_graph_info *info;
 };

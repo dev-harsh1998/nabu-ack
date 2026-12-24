@@ -803,6 +803,15 @@ int audioreach_map_memory_regions(struct q6apm_graph *graph,
 				  unsigned int dir, size_t period_sz,
 				  unsigned int periods,
 				  bool is_contiguous);
+static inline void audioreach_cmd_done(struct gpr_ibasic_rsp_result_t *result,
+				       wait_queue_head_t *wait, u32 opcode, u32 status)
+{
+	result->status = status;
+	/* Publish status, map handle or SPF state before the wait condition. */
+	smp_store_release(&result->opcode, opcode);
+	wake_up(wait);
+}
+
 int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev, struct gpr_ibasic_rsp_result_t *result,
 			     struct mutex *cmd_lock, gpr_port_t *port, wait_queue_head_t *cmd_wait,
 			     struct gpr_pkt *pkt, uint32_t rsp_opcode);

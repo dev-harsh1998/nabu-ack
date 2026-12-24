@@ -559,8 +559,7 @@ int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
 	int rc;
 
 	mutex_lock(cmd_lock);
-	result->opcode = 0;
-	result->status = 0;
+	WRITE_ONCE(result->opcode, 0);
 
 	if (port)
 		rc = gpr_send_port_pkt(port, pkt);
@@ -572,11 +571,12 @@ int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
 	if (rc < 0)
 		goto err;
 
-	if (rsp_opcode)
-		rc = wait_event_timeout(*cmd_wait, (result->opcode == hdr->opcode) ||
-					(result->opcode == rsp_opcode),	5 * HZ);
-	else
-		rc = wait_event_timeout(*cmd_wait, (result->opcode == hdr->opcode), 5 * HZ);
+	rc = wait_event_timeout(*cmd_wait, ({
+		/* Pair with publication of the reply in audioreach_cmd_done(). */
+		u32 opcode = smp_load_acquire(&result->opcode);
+
+		opcode == hdr->opcode || (rsp_opcode && opcode == rsp_opcode);
+	}), 5 * HZ);
 
 	if (!rc) {
 		dev_err(dev, "CMD timeout for [%x] opcode\n", hdr->opcode);
@@ -599,7 +599,10 @@ int audioreach_graph_send_cmd_sync(struct q6apm_graph *graph, struct gpr_pkt *pk
 				   uint32_t rsp_opcode)
 {
 
-	return audioreach_send_cmd_sync(graph->dev, NULL,  &graph->result, &graph->lock,
+	/* DONE callbacks use the descriptor lock on the same ordered worker
+	 * that delivers the command reply. Never hold it across a wait.
+	 */
+	return audioreach_send_cmd_sync(graph->dev, NULL, &graph->result, &graph->cmd_lock,
 					graph->port, &graph->cmd_wait, pkt, rsp_opcode);
 }
 EXPORT_SYMBOL_GPL(audioreach_graph_send_cmd_sync);
