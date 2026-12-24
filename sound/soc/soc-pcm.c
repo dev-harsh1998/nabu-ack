@@ -2069,7 +2069,6 @@ void dpcm_be_dai_hw_free(struct snd_soc_pcm_runtime *fe, int stream)
 
 		if ((be->dpcm[stream].state != SND_SOC_DPCM_STATE_HW_PARAMS) &&
 		    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_PREPARE) &&
-		    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_HW_FREE) &&
 		    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_PAUSED) &&
 		    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_STOP) &&
 		    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_SUSPEND))
@@ -2118,6 +2117,7 @@ int dpcm_be_dai_hw_params(struct snd_soc_pcm_runtime *fe, int stream)
 	for_each_dpcm_be(fe, stream, dpcm) {
 		struct snd_pcm_hw_params hw_params;
 
+		dpcm->params_applied = false;
 		be = dpcm->be;
 		be_substream = snd_soc_dpcm_get_substream(be, stream);
 
@@ -2134,10 +2134,6 @@ int dpcm_be_dai_hw_params(struct snd_soc_pcm_runtime *fe, int stream)
 		if (ret < 0)
 			goto unwind;
 
-		/* copy the fixed-up hw params for BE dai */
-		memcpy(&be->dpcm[stream].hw_params, &hw_params,
-		       sizeof(struct snd_pcm_hw_params));
-
 		/* only allow hw_params() if no connected FEs are running */
 		if (!snd_soc_dpcm_can_be_params(fe, be, stream))
 			continue;
@@ -2150,10 +2146,12 @@ int dpcm_be_dai_hw_params(struct snd_soc_pcm_runtime *fe, int stream)
 		dev_dbg(be->dev, "ASoC: hw_params BE %s\n",
 			be->dai_link->name);
 
+		memcpy(&be->dpcm[stream].hw_params, &hw_params, sizeof(hw_params));
 		ret = __soc_pcm_hw_params(be_substream, &hw_params);
 		if (ret < 0)
 			goto unwind;
 
+		dpcm->params_applied = true;
 		be->dpcm[stream].state = SND_SOC_DPCM_STATE_HW_PARAMS;
 	}
 	return 0;
@@ -2162,25 +2160,16 @@ unwind:
 	dev_dbg(fe->dev, "ASoC: %s() failed at %s (%d)\n",
 		__func__, be->dai_link->name, ret);
 
-	/* disable any enabled and non active backends */
+	/* Leave skipped and shared configurations owned by their peers. */
 	for_each_dpcm_be_rollback(fe, stream, dpcm) {
 		be = dpcm->be;
 		be_substream = snd_soc_dpcm_get_substream(be, stream);
 
-		if (!snd_soc_dpcm_can_be_update(fe, be, stream))
-			continue;
-
-		/* only allow hw_free() if no connected FEs are running */
-		if (!snd_soc_dpcm_can_be_free_stop(fe, be, stream))
-			continue;
-
-		if ((be->dpcm[stream].state != SND_SOC_DPCM_STATE_OPEN) &&
-		   (be->dpcm[stream].state != SND_SOC_DPCM_STATE_HW_PARAMS) &&
-		   (be->dpcm[stream].state != SND_SOC_DPCM_STATE_HW_FREE) &&
-		   (be->dpcm[stream].state != SND_SOC_DPCM_STATE_STOP))
+		if (!dpcm->params_applied || be->dpcm[stream].users > 1)
 			continue;
 
 		__soc_pcm_hw_free(be, be_substream);
+		be->dpcm[stream].state = SND_SOC_DPCM_STATE_HW_FREE;
 	}
 
 	return ret;
@@ -2325,6 +2314,47 @@ static int dpcm_undo_trigger(int cmd)
 	}
 }
 
+/* The FE stream lock or its runtime update serializes this transaction.
+ * A new route added during pause has no pause reference to restore. An
+ * already-running link skipped by START must not receive a rollback STOP.
+ */
+static void dpcm_be_trigger_rollback(struct snd_soc_pcm_runtime *fe, int stream,
+				     struct snd_soc_dpcm *last)
+{
+	struct snd_soc_dpcm *dpcm;
+	unsigned long flags;
+
+	dpcm = list_prepare_entry(last, &fe->dpcm[stream].be_clients, list_be);
+	for_each_dpcm_be_rollback(fe, stream, dpcm) {
+		struct snd_pcm_substream *s = snd_soc_dpcm_get_substream(dpcm->be, stream);
+		int undo;
+
+		snd_pcm_stream_lock_irqsave_nested(s, flags);
+		if (dpcm->trigger_state == dpcm->trigger_before)
+			goto next;
+
+		switch (dpcm->trigger_before) {
+		case SND_SOC_DPCM_STATE_START:
+			undo = SNDRV_PCM_TRIGGER_PAUSE_RELEASE;
+			break;
+		case SND_SOC_DPCM_STATE_PAUSED:
+			undo = SNDRV_PCM_TRIGGER_PAUSE_PUSH;
+			break;
+		case SND_SOC_DPCM_STATE_SUSPEND:
+			undo = SNDRV_PCM_TRIGGER_SUSPEND;
+			break;
+		default:
+			undo = SNDRV_PCM_TRIGGER_STOP;
+			break;
+		}
+		if (dpcm_be_trigger_one(dpcm, s, undo) < 0)
+			dev_err_ratelimited(fe->dev, "ASoC: rollback failed on %s\n",
+					    dpcm->be->dai_link->name);
+next:
+		snd_pcm_stream_unlock_irqrestore(s, flags);
+	}
+}
+
 int dpcm_be_dai_trigger(struct snd_soc_pcm_runtime *fe, int stream, int cmd)
 {
 	struct snd_soc_pcm_runtime *be;
@@ -2340,6 +2370,7 @@ int dpcm_be_dai_trigger(struct snd_soc_pcm_runtime *fe, int stream, int cmd)
 		be_substream = snd_soc_dpcm_get_substream(be, stream);
 
 		snd_pcm_stream_lock_irqsave_nested(be_substream, flags);
+		dpcm->trigger_before = dpcm->trigger_state;
 
 		/* is this op for this BE ? */
 		if (!snd_soc_dpcm_can_be_update(fe, be, stream))
@@ -2356,18 +2387,8 @@ next:
 		if (ret && undo >= 0)
 			break;
 	}
-	if (ret && undo >= 0) {
-		for_each_dpcm_be_rollback(fe, stream, dpcm) {
-			struct snd_pcm_substream *s;
-
-			be = dpcm->be;
-			s = snd_soc_dpcm_get_substream(be, stream);
-			snd_pcm_stream_lock_irqsave_nested(s, flags);
-			if (snd_soc_dpcm_can_be_update(fe, be, stream))
-				dpcm_be_trigger_one(dpcm, s, undo);
-			snd_pcm_stream_unlock_irqrestore(s, flags);
-		}
-	}
+	if (ret && undo >= 0)
+		dpcm_be_trigger_rollback(fe, stream, dpcm);
 	return soc_pcm_ret(fe, ret);
 }
 EXPORT_SYMBOL_GPL(dpcm_be_dai_trigger);
@@ -2403,7 +2424,7 @@ static int dpcm_dai_trigger_fe_be(struct snd_pcm_substream *substream,
 
 		err = soc_pcm_trigger(substream, cmd);
 		if (err < 0 && undo >= 0)
-			dpcm_be_dai_trigger(fe, substream->stream, undo);
+			dpcm_be_trigger_rollback(fe, substream->stream, NULL);
 	}
 	if (err < 0)
 		ret = err;

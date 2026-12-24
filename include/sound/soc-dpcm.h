@@ -72,8 +72,10 @@ struct snd_soc_dpcm {
 
 	/* link state */
 	enum snd_soc_dpcm_link_state state;
-	/* This connection's contribution to be_start / be_pause. */
-	enum snd_soc_dpcm_state trigger_state;
+	/* Per-link snd_soc_dpcm_state values before and after a trigger. */
+	u8 trigger_state;
+	u8 trigger_before;
+	bool params_applied;
 
 	/* list of BE and FE for this DPCM link */
 	struct list_head list_be;
