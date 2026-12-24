@@ -1811,16 +1811,20 @@ static int snd_pcm_pre_resume(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+static bool snd_pcm_resume_needs_trigger(struct snd_pcm_substream *substream)
+{
+	struct snd_pcm_runtime *runtime = substream->runtime;
+
+	return runtime->trigger_master == substream &&
+	       (runtime->suspended_state == SNDRV_PCM_STATE_RUNNING ||
+		(runtime->suspended_state == SNDRV_PCM_STATE_DRAINING &&
+		 substream->stream == SNDRV_PCM_STREAM_PLAYBACK));
+}
+
 static int snd_pcm_do_resume(struct snd_pcm_substream *substream,
 			     snd_pcm_state_t state)
 {
-	struct snd_pcm_runtime *runtime = substream->runtime;
-	if (runtime->trigger_master != substream)
-		return 0;
-	/* DMA not running previously? */
-	if (runtime->suspended_state != SNDRV_PCM_STATE_RUNNING &&
-	    (runtime->suspended_state != SNDRV_PCM_STATE_DRAINING ||
-	     substream->stream != SNDRV_PCM_STREAM_PLAYBACK))
+	if (!snd_pcm_resume_needs_trigger(substream))
 		return 0;
 	return substream->ops->trigger(substream, SNDRV_PCM_TRIGGER_RESUME);
 }
@@ -1828,8 +1832,8 @@ static int snd_pcm_do_resume(struct snd_pcm_substream *substream,
 static void snd_pcm_undo_resume(struct snd_pcm_substream *substream,
 				snd_pcm_state_t state)
 {
-	if (substream->runtime->trigger_master == substream &&
-	    snd_pcm_running(substream))
+	/* A linked peer failed before post_resume restored the state. */
+	if (snd_pcm_stream_linked(substream) && snd_pcm_resume_needs_trigger(substream))
 		substream->ops->trigger(substream, SNDRV_PCM_TRIGGER_SUSPEND);
 }
 

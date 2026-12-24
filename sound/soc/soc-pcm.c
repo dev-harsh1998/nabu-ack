@@ -1725,6 +1725,7 @@ int dpcm_be_dai_startup(struct snd_soc_pcm_runtime *fe, int stream)
 			goto unwind;
 		}
 		be->dpcm[stream].be_start = 0;
+		be->dpcm[stream].be_pause = 0;
 		be->dpcm[stream].state = SND_SOC_DPCM_STATE_OPEN;
 		count++;
 	}
@@ -2229,7 +2230,11 @@ int dpcm_be_dai_trigger(struct snd_soc_pcm_runtime *fe, int stream,
 			be->dpcm[stream].state = SND_SOC_DPCM_STATE_START;
 			break;
 		case SNDRV_PCM_TRIGGER_RESUME:
-			if ((be->dpcm[stream].state != SND_SOC_DPCM_STATE_SUSPEND))
+			/* The first user restores the backend. Account for every
+			 * other resumed frontend before allowing it to stop again.
+			 */
+			if (be->dpcm[stream].state != SND_SOC_DPCM_STATE_SUSPEND &&
+			    !be->dpcm[stream].be_start)
 				goto next;
 
 			be->dpcm[stream].be_start++;
@@ -2365,6 +2370,8 @@ static int dpcm_dai_trigger_fe_be(struct snd_pcm_substream *substream,
 			goto end;
 
 		ret = dpcm_be_dai_trigger(fe, substream->stream, cmd);
+		if (ret < 0 && cmd == SNDRV_PCM_TRIGGER_RESUME)
+			soc_pcm_trigger(substream, SNDRV_PCM_TRIGGER_SUSPEND);
 	}
 	/* call trigger on the frontend after the backend. */
 	else {
@@ -2376,6 +2383,8 @@ static int dpcm_dai_trigger_fe_be(struct snd_pcm_substream *substream,
 			fe->dai_link->name, cmd);
 
 		ret = soc_pcm_trigger(substream, cmd);
+		if (ret < 0 && cmd == SNDRV_PCM_TRIGGER_RESUME)
+			dpcm_be_dai_trigger(fe, substream->stream, SNDRV_PCM_TRIGGER_SUSPEND);
 	}
 end:
 	return snd_soc_ret(fe->dev, ret, "trigger FE cmd: %d failed\n", cmd);
