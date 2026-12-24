@@ -373,6 +373,8 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 	}
 
 	if (ac->cmd_status) {
+		if (hdr->opcode == ASM_SESSION_CMD_PAUSE && ac->cmd_status == ADSP_EALREADY)
+			return -EALREADY;
 		dev_err(ac->dev, "session %d CMD %x DSP error %x\n",
 			ac->session, hdr->opcode, ac->cmd_status);
 		return q6dsp_cmd_errno(ac->cmd_status);

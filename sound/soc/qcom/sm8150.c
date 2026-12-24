@@ -573,10 +573,47 @@ MODULE_DEVICE_TABLE(of, snd_sm8150_dt_match);
  */
 static int sm8150_pm_prepare(struct device *dev)
 {
+	struct snd_soc_card *card = dev_get_drvdata(dev);
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_pcm_substream *s;
+	int stream, ret;
+
 	if (!of_machine_is_compatible("xiaomi,nabu"))
 		return 0;
 
-	return snd_soc_suspend(dev);
+	ret = snd_soc_suspend(dev);
+	if (ret || !snd_soc_card_is_instantiated(card))
+		return ret;
+
+	/* ALSA skips already paused streams and ignores sync_stop errors.
+	 * Verify every Nabu frontend before letting sibling buses suspend.
+	 * A confirmed Q6ASM pause has no further work here.
+	 */
+	for_each_card_rtds(card, rtd) {
+		if (!rtd->dai_link->dynamic || !rtd->pcm)
+			continue;
+		guard(mutex)(&rtd->pcm->open_mutex);
+		for_each_pcm_streams(stream) {
+			s = rtd->pcm->streams[stream].substream;
+			if (!s || !s->runtime || !s->ops || !s->ops->sync_stop)
+				continue;
+			scoped_guard(pcm_stream_lock_irqsave, s) {
+				if (snd_pcm_running(s)) {
+					ret = -EBUSY;
+					goto abort;
+				}
+			}
+			ret = s->ops->sync_stop(s);
+			if (ret < 0)
+				goto abort;
+		}
+	}
+	return 0;
+
+abort:
+	/* A device which fails prepare does not receive complete. */
+	snd_soc_resume(dev);
+	return ret;
 }
 
 static void sm8150_pm_complete(struct device *dev)

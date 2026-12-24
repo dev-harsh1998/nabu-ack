@@ -74,6 +74,7 @@ struct q6asm_dai_rtd {
 	bool pcm_ready;
 	bool pcm_failed;
 	bool suspend_pending;
+	bool pause_pending;
 	bool routed;
 	uint16_t source; /* Encoding source bit mask */
 	struct audio_client *audio_client;
@@ -352,6 +353,7 @@ static void q6asm_pcm_disarm(struct q6asm_dai_rtd *prtd)
 	prtd->pcm_prepared = false;
 	prtd->pcm_ready = false;
 	prtd->suspend_pending = false;
+	prtd->pause_pending = false;
 	prtd->queued_frames = 0;
 	prtd->completed_periods = 0;
 }
@@ -535,20 +537,29 @@ static int q6asm_dai_sync_stop(struct snd_soc_component *component,
 	int ret;
 
 	scoped_guard(pcm_stream_lock_irqsave, substream) {
-		if (!prtd->suspend_pending)
+		if (!prtd->suspend_pending && !prtd->pause_pending)
 			return 0;
-		prtd->suspend_pending = false;
+		if (substream->runtime->state != SNDRV_PCM_STATE_SUSPENDED)
+			return 0;
 	}
 
 	ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_PAUSE);
-	if (ret < 0) {
-		/* ALSA suspends unconditionally. Require a fresh prepare on
-		 * wake if the DSP did not confirm the previous ring was paused.
+	if (ret < 0 && ret != -EALREADY) {
+		/* Revoke the ring if PAUSE could not be confirmed. A failed
+		 * CLOSE must remain visible to the machine's sleep check.
 		 */
-		guard(pcm_stream_lock_irqsave)(substream);
-		prtd->pcm_failed = true;
+		ret = q6asm_pcm_teardown(substream, false);
+		if (ret < 0 && prtd->state == Q6ASM_STREAM_RUNNING) {
+			guard(pcm_stream_lock_irqsave)(substream);
+			prtd->suspend_pending = true;
+			return ret;
+		}
 	}
-	return ret;
+
+	guard(pcm_stream_lock_irqsave)(substream);
+	prtd->suspend_pending = false;
+	prtd->pause_pending = false;
+	return 0;
 }
 
 static int q6asm_dai_trigger(struct snd_soc_component *component,
@@ -566,6 +577,8 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 			return -EPIPE;
 		ret = q6asm_run_nowait(prtd->audio_client, prtd->stream_id,
 				       0, 0, 0);
+		if (!ret)
+			prtd->pause_pending = false;
 		break;
 	case SNDRV_PCM_TRIGGER_DRAIN:
 		return q6asm_queue_playback(prtd);
@@ -592,8 +605,10 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
 				       CMD_PAUSE);
-		if (ret >= 0)
+		if (ret >= 0) {
 			prtd->pcm_ready = false;
+			prtd->pause_pending = true;
+		}
 		break;
 	default:
 		ret = -EINVAL;
