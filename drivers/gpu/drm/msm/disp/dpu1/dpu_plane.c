@@ -184,6 +184,40 @@ static u64 _dpu_plane_calc_clk(const struct drm_display_mode *mode,
 	return plane_clk;
 }
 
+static void _dpu_plane_calc_perf(struct dpu_plane *pdpu,
+				 struct drm_plane_state *plane_state,
+				 const struct drm_crtc_state *crtc_state)
+{
+	struct dpu_plane_state *pstate = to_dpu_plane_state(plane_state);
+	struct dpu_sw_pipe_cfg *pipe_cfg = &pstate->pipe_cfg;
+	struct dpu_sw_pipe_cfg *r_pipe_cfg = &pstate->r_pipe_cfg;
+	const struct msm_format *fmt;
+
+	if (!plane_state->visible || !plane_state->fb || !crtc_state) {
+		pstate->plane_fetch_bw = 0;
+		pstate->plane_clk = 0;
+		return;
+	}
+
+	fmt = msm_framebuffer_format(plane_state->fb);
+	pstate->plane_fetch_bw = _dpu_plane_calc_bw(pdpu->catalog, fmt,
+						    &crtc_state->adjusted_mode,
+						    pipe_cfg);
+	pstate->plane_clk = _dpu_plane_calc_clk(&crtc_state->adjusted_mode,
+						pipe_cfg);
+
+	if (drm_rect_width(&r_pipe_cfg->src_rect) != 0) {
+		pstate->plane_fetch_bw +=
+			_dpu_plane_calc_bw(pdpu->catalog, fmt,
+					   &crtc_state->adjusted_mode,
+					   r_pipe_cfg);
+		pstate->plane_clk =
+			max(pstate->plane_clk,
+			    _dpu_plane_calc_clk(&crtc_state->adjusted_mode,
+						r_pipe_cfg));
+	}
+}
+
 /**
  * _dpu_plane_calc_fill_level - calculate fill level of the given source format
  * @plane:		Pointer to drm plane
@@ -1109,8 +1143,10 @@ static int dpu_plane_atomic_check(struct drm_plane *plane,
 	if (ret)
 		return ret;
 
-	if (!new_plane_state->visible)
+	if (!new_plane_state->visible) {
+		_dpu_plane_calc_perf(pdpu, new_plane_state, crtc_state);
 		return 0;
+	}
 
 	if (!dpu_plane_try_multirect_parallel(pipe, pipe_cfg, r_pipe, r_pipe_cfg,
 					      pipe->sspp,
@@ -1124,7 +1160,12 @@ static int dpu_plane_atomic_check(struct drm_plane *plane,
 		return -E2BIG;
 	}
 
-	return dpu_plane_atomic_check_sspp(plane, state, crtc_state);
+	ret = dpu_plane_atomic_check_sspp(plane, state, crtc_state);
+	if (ret)
+		return ret;
+
+	_dpu_plane_calc_perf(pdpu, new_plane_state, crtc_state);
+	return 0;
 }
 
 static int dpu_plane_virtual_atomic_check(struct drm_plane *plane,
@@ -1135,6 +1176,7 @@ static int dpu_plane_virtual_atomic_check(struct drm_plane *plane,
 	struct drm_plane_state *old_plane_state =
 		drm_atomic_get_old_plane_state(state, plane);
 	struct dpu_plane_state *pstate = to_dpu_plane_state(plane_state);
+	struct dpu_plane *pdpu = to_dpu_plane(plane);
 	struct drm_crtc_state *crtc_state = NULL;
 	int ret;
 
@@ -1148,6 +1190,8 @@ static int dpu_plane_virtual_atomic_check(struct drm_plane *plane,
 	ret = dpu_plane_atomic_check_nosspp(plane, plane_state, crtc_state);
 	if (ret)
 		return ret;
+
+	_dpu_plane_calc_perf(pdpu, plane_state, crtc_state);
 
 	if (!plane_state->visible) {
 		/*
