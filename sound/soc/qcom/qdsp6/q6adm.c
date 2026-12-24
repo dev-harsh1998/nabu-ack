@@ -62,7 +62,14 @@ struct q6adm {
 	u32 pending_cmd;
 	u32 cmd_status;
 	u16 opened_id;
+	struct {
+		u32 token;
+		u16 port;
+	} expired[MAX_COPPS_PER_PORT];
+	unsigned int expired_next;
 };
+
+static atomic_t adm_seq = ATOMIC_INIT(0);
 
 struct q6adm_cmd_device_open_v5 {
 	u16 flags;
@@ -111,7 +118,17 @@ static int q6adm_send_cmd(struct q6adm *adm, struct apr_pkt *pkt, struct q6copp 
 	guard(mutex)(&adm->lock);
 	scoped_guard(spinlock_irqsave, &adm->state_lock) {
 		reinit_completion(&adm->cmd_done);
-		pkt->hdr.token = ++adm->token;
+		adm->token = atomic_inc_return(&adm_seq);
+		if (!adm->token)
+			adm->token = atomic_inc_return(&adm_seq);
+		pkt->hdr.token = adm->token;
+		if (opening) {
+			unsigned int i;
+
+			for (i = 0; i < ARRAY_SIZE(adm->expired); i++)
+				if (adm->expired[i].token == adm->token)
+					adm->expired[i].token = 0;
+		}
 		adm->pending_cmd = pkt->hdr.opcode;
 		adm->cmd_status = 0;
 	}
@@ -123,6 +140,14 @@ static int q6adm_send_cmd(struct q6adm *adm, struct apr_pkt *pkt, struct q6copp 
 	/* A reply can win the race with timeout cancellation. */
 	scoped_guard(spinlock_irqsave, &adm->state_lock) {
 		if (adm->pending_cmd) {
+			if (opening && ret == -ETIMEDOUT) {
+				unsigned int index = adm->expired_next;
+
+				adm->expired[index].token = adm->token;
+				adm->expired[index].port = opening->afe_port;
+				if (++adm->expired_next == ARRAY_SIZE(adm->expired))
+					adm->expired_next = 0;
+			}
 			adm->pending_cmd = 0;
 		} else if (adm->cmd_status) {
 			ret = q6dsp_cmd_errno(adm->cmd_status);
@@ -138,7 +163,7 @@ static int q6adm_send_cmd(struct q6adm *adm, struct apr_pkt *pkt, struct q6copp 
 	return ret;
 }
 
-static int q6adm_device_close(struct q6adm *adm, struct q6copp *copp)
+static int q6adm_device_close(struct q6adm *adm, u16 port, u16 id, bool wait)
 {
 	struct apr_pkt close = {};
 
@@ -146,10 +171,12 @@ static int q6adm_device_close(struct q6adm *adm, struct q6copp *copp)
 					APR_HDR_LEN(APR_HDR_SIZE),
 					APR_PKT_VER);
 	close.hdr.pkt_size = sizeof(close);
-	close.hdr.src_port = copp->afe_port;
-	close.hdr.dest_port = copp->id;
+	close.hdr.src_port = port;
+	close.hdr.dest_port = id;
 	close.hdr.opcode = ADM_CMD_DEVICE_CLOSE_V5;
 
+	if (!wait)
+		return apr_send_pkt(adm->apr, &close);
 	return q6adm_send_cmd(adm, &close, NULL);
 }
 
@@ -161,7 +188,7 @@ static void q6adm_free_copp(struct kref *ref)
 	int ret;
 
 	if (c->id != INVALID_COPP_ID) {
-		ret = q6adm_device_close(adm, c);
+		ret = q6adm_device_close(adm, c->afe_port, c->id, true);
 		if (ret < 0)
 			dev_err(adm->dev, "Failed to close copp %d\n", ret);
 	}
@@ -178,13 +205,10 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 	const struct apr_hdr *hdr = &data->hdr;
 	struct q6adm *adm = dev_get_drvdata(&adev->dev);
 	u16 id = INVALID_COPP_ID;
+	int late_port = -1;
 	u32 cmd, status;
 
 	if (!adm)
-		return 0;
-
-	guard(spinlock_irqsave)(&adm->state_lock);
-	if (!adm->pending_cmd || hdr->token != adm->token)
 		return 0;
 
 	switch (hdr->opcode) {
@@ -220,12 +244,33 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		return 0;
 	}
 
-	if (cmd != adm->pending_cmd)
-		return 0;
-	adm->opened_id = id;
-	adm->cmd_status = status;
-	adm->pending_cmd = 0;
-	complete(&adm->cmd_done);
+	scoped_guard(spinlock_irqsave, &adm->state_lock) {
+		unsigned int i;
+
+		if (adm->pending_cmd && cmd == adm->pending_cmd && hdr->token == adm->token) {
+			adm->opened_id = id;
+			adm->cmd_status = status;
+			adm->pending_cmd = 0;
+			complete(&adm->cmd_done);
+			return 0;
+		}
+
+		/* A successful OPEN can arrive after the caller released the
+		 * local COPP. Only reclaim an explicitly timed-out transaction.
+		 */
+		if (cmd != ADM_CMD_DEVICE_OPEN_V5 || !hdr->token)
+			return 0;
+		for (i = 0; i < ARRAY_SIZE(adm->expired); i++) {
+			if (adm->expired[i].token != hdr->token)
+				continue;
+			late_port = adm->expired[i].port;
+			adm->expired[i].token = 0;
+			break;
+		}
+	}
+	/* Token zero is reserved for this asynchronous cleanup. */
+	if (!status && late_port >= 0 && q6adm_device_close(adm, late_port, id, false) < 0)
+		dev_err_ratelimited(adm->dev, "Cannot release late COPP %u\n", id);
 	return 0;
 }
 

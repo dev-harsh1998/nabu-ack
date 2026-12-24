@@ -1014,6 +1014,8 @@ int q6afe_get_port_id(int index)
 }
 EXPORT_SYMBOL_GPL(q6afe_get_port_id);
 
+static atomic_t afe_seq = ATOMIC_INIT(0);
+
 static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt, u32 *client_handle)
 {
 	int ret;
@@ -1021,7 +1023,7 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt, u32 *client_
 	guard(mutex)(&afe->lock);
 	scoped_guard(spinlock_irqsave, &afe->cmd_lock) {
 		reinit_completion(&afe->cmd_done);
-		afe->token = ((afe->token + BIT(16)) & GENMASK(31, 16)) |
+		afe->token = ((u32)atomic_inc_return(&afe_seq) << 16) |
 			     (pkt->hdr.token & GENMASK(15, 0));
 		pkt->hdr.token = afe->token;
 		afe->pending_cmd = pkt->hdr.opcode;

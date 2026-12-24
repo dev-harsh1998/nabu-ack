@@ -64,6 +64,7 @@ struct q6core {
 
 static DEFINE_MUTEX(core_lock);
 static struct q6core *g_core;
+static u32 core_seq;
 
 static int q6core_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 {
@@ -132,7 +133,8 @@ static int q6core_query(struct q6core *core, u32 cmd)
 	pkt.hdr.opcode = cmd;
 	scoped_guard(spinlock_irqsave, &core->response_lock) {
 		reinit_completion(&core->done);
-		pkt.hdr.token = ++core->token;
+		core->token = ++core_seq;
+		pkt.hdr.token = core->token;
 		core->pending = cmd;
 	}
 
