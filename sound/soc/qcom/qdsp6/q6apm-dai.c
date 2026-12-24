@@ -74,7 +74,7 @@ struct q6apm_dai_rtd {
 	bool next_track;
 	enum stream_state state;
 	struct q6apm_graph *graph;
-	spinlock_t lock;
+	struct mutex lock; /* compressed I/O and the GPR receive worker */
 	bool notify_on_drain;
 };
 
@@ -151,33 +151,31 @@ static void event_handler_compr(uint32_t opcode, uint32_t token,
 {
 	struct q6apm_dai_rtd *prtd = priv;
 	struct snd_compr_stream *substream = prtd->cstream;
-	unsigned long flags;
 	uint32_t wflags = 0;
 	uint64_t avail;
 	uint32_t bytes_written, bytes_to_write;
 	bool is_last_buffer = false;
 
+	/* Both graph submission and EOS can sleep. Never hold this lock
+	 * across a synchronous graph command or the port callback fence.
+	 */
+	guard(mutex)(&prtd->lock);
 	switch (opcode) {
 	case APM_CLIENT_EVENT_CMD_EOS_DONE:
-		spin_lock_irqsave(&prtd->lock, flags);
 		if (prtd->notify_on_drain) {
 			snd_compr_drain_notify(prtd->cstream);
 			prtd->notify_on_drain = false;
 		} else {
 			prtd->state = Q6APM_STREAM_STOPPED;
 		}
-		spin_unlock_irqrestore(&prtd->lock, flags);
 		break;
 	case APM_CLIENT_EVENT_DATA_WRITE_DONE:
-		spin_lock_irqsave(&prtd->lock, flags);
 		bytes_written = token >> APM_WRITE_TOKEN_LEN_SHIFT;
 		prtd->copied_total += bytes_written;
 		snd_compr_fragment_elapsed(substream);
 
-		if (prtd->state != Q6APM_STREAM_RUNNING) {
-			spin_unlock_irqrestore(&prtd->lock, flags);
+		if (prtd->state != Q6APM_STREAM_RUNNING || prtd->bytes_sent >= prtd->bytes_received)
 			break;
-		}
 
 		avail = prtd->bytes_received - prtd->bytes_sent;
 
@@ -193,8 +191,8 @@ static void event_handler_compr(uint32_t opcode, uint32_t token,
 			if (substream->partial_drain && is_last_buffer)
 				wflags |= APM_LAST_BUFFER_FLAG;
 
-			q6apm_write_async(prtd->graph,
-						bytes_to_write, 0, 0, wflags);
+			if (q6apm_write_async(prtd->graph, bytes_to_write, 0, 0, wflags) < 0)
+				break;
 
 			prtd->bytes_sent += bytes_to_write;
 
@@ -202,7 +200,6 @@ static void event_handler_compr(uint32_t opcode, uint32_t token,
 				audioreach_shared_memory_send_eos(prtd->graph);
 		}
 
-		spin_unlock_irqrestore(&prtd->lock, flags);
 		break;
 	default:
 		break;
@@ -359,7 +356,6 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	if (prtd == NULL)
 		return -ENOMEM;
 
-	spin_lock_init(&prtd->lock);
 	prtd->substream = substream;
 	prtd->graph = q6apm_graph_open(dev, event_handler, prtd, graph_id);
 	if (IS_ERR(prtd->graph)) {
@@ -504,7 +500,7 @@ static int q6apm_dai_compr_open(struct snd_soc_component *component,
 		return -ENOMEM;
 
 	prtd->cstream = stream;
-	spin_lock_init(&prtd->lock);
+	mutex_init(&prtd->lock);
 	prtd->graph = q6apm_graph_open(dev, event_handler_compr, prtd, graph_id);
 	if (IS_ERR(prtd->graph)) {
 		ret = PTR_ERR(prtd->graph);
@@ -538,6 +534,10 @@ static int q6apm_dai_compr_free(struct snd_soc_component *component,
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 
+	scoped_guard(mutex, &prtd->lock) {
+		prtd->state = Q6APM_STREAM_STOPPED;
+		prtd->notify_on_drain = false;
+	}
 	q6apm_graph_stop(prtd->graph);
 	q6apm_unmap_memory_regions(prtd->graph, SNDRV_PCM_STREAM_PLAYBACK);
 	q6apm_graph_close(prtd->graph);
@@ -588,14 +588,14 @@ static int q6apm_dai_compr_pointer(struct snd_soc_component *component,
 {
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
-	unsigned long flags;
 	uint64_t temp_copied_total;
 
-	spin_lock_irqsave(&prtd->lock, flags);
+	guard(mutex)(&prtd->lock);
+	if (!prtd->pcm_size)
+		return -EINVAL;
 	tstamp->copied_total = prtd->copied_total;
 	temp_copied_total = tstamp->copied_total;
 	tstamp->byte_offset = do_div(temp_copied_total, prtd->pcm_size);
-	spin_unlock_irqrestore(&prtd->lock, flags);
 
 	return 0;
 }
@@ -607,6 +607,7 @@ static int q6apm_dai_compr_trigger(struct snd_soc_component *component,
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 	int ret = 0;
 
+	guard(mutex)(&prtd->lock);
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
@@ -638,11 +639,9 @@ static int q6apm_dai_compr_ack(struct snd_soc_component *component, struct snd_c
 {
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
-	unsigned long flags;
 
-	spin_lock_irqsave(&prtd->lock, flags);
+	guard(mutex)(&prtd->lock);
 	prtd->bytes_received += count;
-	spin_unlock_irqrestore(&prtd->lock, flags);
 
 	return count;
 }
@@ -663,9 +662,15 @@ static int q6apm_dai_compr_set_params(struct snd_soc_component *component,
 	if (!pdata)
 		return -EINVAL;
 
-	prtd->periods = runtime->fragments;
-	prtd->pcm_count = runtime->fragment_size;
-	prtd->pcm_size = runtime->fragments * runtime->fragment_size;
+	if (!runtime->fragments || !runtime->fragment_size ||
+	    runtime->fragments > COMPR_PLAYBACK_MAX_NUM_FRAGMENTS ||
+	    runtime->fragment_size > COMPR_PLAYBACK_MAX_FRAGMENT_SIZE)
+		return -EINVAL;
+	scoped_guard(mutex, &prtd->lock) {
+		prtd->periods = runtime->fragments;
+		prtd->pcm_count = runtime->fragment_size;
+		prtd->pcm_size = runtime->fragments * runtime->fragment_size;
+	}
 	prtd->bits_per_sample = 16;
 
 	if (prtd->next_track != true) {
@@ -718,7 +723,8 @@ static int q6apm_dai_compr_set_params(struct snd_soc_component *component,
 		if (ret < 0)
 			return ret;
 	}
-	prtd->state = Q6APM_STREAM_RUNNING;
+	scoped_guard(mutex, &prtd->lock)
+		prtd->state = Q6APM_STREAM_RUNNING;
 
 	return 0;
 }
@@ -767,7 +773,6 @@ static int q6apm_compr_copy(struct snd_soc_component *component,
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
 	void *dstn;
-	unsigned long flags;
 	size_t copy;
 	u32 wflags = 0;
 	u32 app_pointer;
@@ -776,6 +781,8 @@ static int q6apm_compr_copy(struct snd_soc_component *component,
 	uint32_t bytes_to_write;
 	uint64_t avail, bytes_in_flight = 0;
 
+	if (!prtd->pcm_size || count > prtd->pcm_size)
+		return -EINVAL;
 	bytes_received = prtd->bytes_received;
 	temp_bytes_received = bytes_received;
 
@@ -802,7 +809,7 @@ static int q6apm_compr_copy(struct snd_soc_component *component,
 			return -EFAULT;
 	}
 
-	spin_lock_irqsave(&prtd->lock, flags);
+	guard(mutex)(&prtd->lock);
 	bytes_in_flight = prtd->bytes_received - prtd->copied_total;
 
 	if (prtd->next_track) {
@@ -821,11 +828,12 @@ static int q6apm_compr_copy(struct snd_soc_component *component,
 		if (avail < prtd->pcm_count)
 			bytes_to_write = avail;
 
-		q6apm_write_async(prtd->graph, bytes_to_write, 0, 0, wflags);
+		if (q6apm_write_async(prtd->graph, bytes_to_write, 0, 0, wflags) < 0) {
+			prtd->bytes_received = bytes_received;
+			return -EIO;
+		}
 		prtd->bytes_sent += bytes_to_write;
 	}
-
-	spin_unlock_irqrestore(&prtd->lock, flags);
 
 	return count;
 }
@@ -872,10 +880,12 @@ static int q6apm_dai_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	rc = of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args);
-	if (rc < 0)
+	if (rc < 0) {
 		pdata->sid = -1;
-	else
+	} else {
 		pdata->sid = args.args[0] & SID_MASK_DEFAULT;
+		of_node_put(args.np);
+	}
 
 	dev_set_drvdata(dev, pdata);
 

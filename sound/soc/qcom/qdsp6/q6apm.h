@@ -40,9 +40,9 @@
 #define APM_CLIENT_EVENT_CMD_RUN_DONE		0x1008
 #define APM_CLIENT_EVENT_DATA_WRITE_DONE	0x1009
 #define APM_CLIENT_EVENT_DATA_READ_DONE		0x100a
-#define APM_WRITE_TOKEN_MASK                   GENMASK(15, 0)
-#define APM_WRITE_TOKEN_LEN_MASK               GENMASK(31, 16)
-#define APM_WRITE_TOKEN_LEN_SHIFT              16
+/* Up to 64 compressed fragments, each up to 128 KiB. */
+#define APM_WRITE_TOKEN_MASK                   GENMASK(7, 0)
+#define APM_WRITE_TOKEN_LEN_SHIFT              8
 
 #define APM_MAX_SESSIONS			8
 #define APM_LAST_BUFFER_FLAG			BIT(30)

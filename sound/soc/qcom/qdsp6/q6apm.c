@@ -221,7 +221,8 @@ int q6apm_map_memory_regions(struct q6apm_graph *graph, unsigned int dir, phys_a
 	int cnt;
 	int rc;
 
-	if (!period_sz || !periods)
+	if (!period_sz || !periods || periods > APM_WRITE_TOKEN_MASK + 1 ||
+	    period_sz > (U32_MAX - 4095) / periods)
 		return -EINVAL;
 
 	if (dir == SNDRV_PCM_STREAM_PLAYBACK)
@@ -432,21 +433,25 @@ int q6apm_write_async(struct q6apm_graph *graph, uint32_t len, uint32_t msw_ts,
 	int rc, iid;
 
 	iid = q6apm_graph_get_rx_shmem_module_iid(graph);
+	if (iid < 0)
+		return iid;
 	pkt = audioreach_alloc_pkt(sizeof(*write_buffer), DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2,
-				   graph->rx_data.dsp_buf | (len << APM_WRITE_TOKEN_LEN_SHIFT),
-				   graph->port->id, iid);
+				   0, graph->port->id, iid);
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
 	write_buffer = (void *)pkt + GPR_HDR_SIZE;
 
 	mutex_lock(&graph->lock);
-	if (graph->rx_data.dsp_buf >= graph->rx_data.num_periods) {
+	if (graph->rx_data.dsp_buf >= graph->rx_data.num_periods || !len ||
+	    len > U32_MAX >> APM_WRITE_TOKEN_LEN_SHIFT ||
+	    len > graph->rx_data.buf[graph->rx_data.dsp_buf].size) {
 		mutex_unlock(&graph->lock);
 		kfree(pkt);
 		return -EINVAL;
 	}
 	ab = &graph->rx_data.buf[graph->rx_data.dsp_buf];
+	pkt->hdr.token = graph->rx_data.dsp_buf | (len << APM_WRITE_TOKEN_LEN_SHIFT);
 
 	write_buffer->buf_addr_lsw = lower_32_bits(ab->phys);
 	write_buffer->buf_addr_msw = upper_32_bits(ab->phys);
@@ -456,14 +461,11 @@ int q6apm_write_async(struct q6apm_graph *graph, uint32_t len, uint32_t msw_ts,
 	write_buffer->mem_map_handle = graph->rx_data.mem_map_handle;
 	write_buffer->flags = wflags;
 
-	graph->rx_data.dsp_buf++;
-
-	if (graph->rx_data.dsp_buf >= graph->rx_data.num_periods)
+	rc = gpr_send_port_pkt(graph->port, pkt);
+	if (rc >= 0 && ++graph->rx_data.dsp_buf >= graph->rx_data.num_periods)
 		graph->rx_data.dsp_buf = 0;
 
 	mutex_unlock(&graph->lock);
-
-	rc = gpr_send_port_pkt(graph->port, pkt);
 
 	kfree(pkt);
 
@@ -480,8 +482,10 @@ int q6apm_read(struct q6apm_graph *graph)
 	int rc, iid;
 
 	iid = q6apm_graph_get_tx_shmem_module_iid(graph);
+	if (iid < 0)
+		return iid;
 	pkt = audioreach_alloc_pkt(sizeof(*read_buffer), DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2,
-				   graph->tx_data.dsp_buf, graph->port->id, iid);
+				   0, graph->port->id, iid);
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
@@ -495,20 +499,19 @@ int q6apm_read(struct q6apm_graph *graph)
 		return -EINVAL;
 	}
 	ab = &port->buf[port->dsp_buf];
+	pkt->hdr.token = port->dsp_buf;
 
 	read_buffer->buf_addr_lsw = lower_32_bits(ab->phys);
 	read_buffer->buf_addr_msw = upper_32_bits(ab->phys);
 	read_buffer->mem_map_handle = port->mem_map_handle;
 	read_buffer->buf_size = ab->size;
 
-	port->dsp_buf++;
-
-	if (port->dsp_buf >= port->num_periods)
+	rc = gpr_send_port_pkt(graph->port, pkt);
+	if (rc >= 0 && ++port->dsp_buf >= port->num_periods)
 		port->dsp_buf = 0;
 
 	mutex_unlock(&graph->lock);
 
-	rc = gpr_send_port_pkt(graph->port, pkt);
 	kfree(pkt);
 
 	return rc;
