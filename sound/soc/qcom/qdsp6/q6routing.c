@@ -324,6 +324,8 @@
 
 struct session_data {
 	int port_id;
+	unsigned int mixer_numid;
+	bool changing;
 	int fedai_id;
 	int stream_type;
 	struct q6copp *copp;
@@ -390,6 +392,8 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	if (!routing_data)
 		return -ENODEV;
 	session = &routing_data->sessions[stream_id - 1];
+	if (session->changing)
+		return -EAGAIN;
 	if (session->copp || get_session_from_id(fedai_id, stream_type))
 		return -EBUSY;
 
@@ -485,6 +489,8 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 	int be_id = mc->reg;
 	int session_id = mc->shift;
 	struct session_data *session = &data->sessions[session_id];
+	struct snd_card *card = c->card->snd_card;
+	unsigned int previous;
 
 	/* Keep the selected port stable through ADM open and matrix map.
 	 * DAPM can re-enter the routing driver, so update power unlocked.
@@ -492,13 +498,33 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 	scoped_guard(mutex, &routing_lock) {
 		bool selected = session->port_id == be_id;
 
+		if (session->changing)
+			return -EBUSY;
 		if (enable == selected)
 			return 0;
 
+		session->changing = true;
+		previous = session->mixer_numid;
+		session->mixer_numid = enable ? kcontrol->id.numid : 0;
 		session->port_id = enable ? be_id : -1;
 	}
 
+	/* The session has one ADM destination. If userspace enables its new
+	 * mixer first, the later disable of the old one will be a no-op.
+	 * Disconnect it now while ALSA serializes control writes.
+	 */
+	if (enable && previous) {
+		struct snd_kcontrol *old = snd_ctl_find_numid(card, previous);
+
+		if (old && old->put == msm_routing_put_audio_mixer &&
+		    snd_soc_dapm_kcontrol_dapm(old) == dapm) {
+			snd_soc_dapm_mixer_update_power(dapm, old, 0, NULL);
+			snd_ctl_notify(card, SNDRV_CTL_EVENT_MASK_VALUE, &old->id);
+		}
+	}
 	snd_soc_dapm_mixer_update_power(dapm, kcontrol, enable, NULL);
+	scoped_guard(mutex, &routing_lock)
+		session->changing = false;
 	return 1;
 }
 
@@ -1075,7 +1101,7 @@ static int msm_routing_probe(struct snd_soc_component *c)
 		return -EBUSY;
 
 	for (i = 0; i < MAX_SESSIONS; i++)
-		data->sessions[i].port_id = -1;
+		data->sessions[i] = (struct session_data) { .port_id = -1 };
 	routing_data = data;
 	return 0;
 }
