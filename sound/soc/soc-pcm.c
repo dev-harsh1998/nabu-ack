@@ -2450,6 +2450,13 @@ static int dpcm_fe_dai_trigger(struct snd_pcm_substream *substream, int cmd)
 	struct snd_soc_pcm_runtime *fe = snd_soc_substream_to_rtd(substream);
 	int stream = substream->stream;
 
+	/* DRAIN only notifies the FE component under the PCM stream lock.
+	 * It must not replace a deferred START or PAUSE_RELEASE. A pending
+	 * start will see the DRAINING state when data submission begins.
+	 */
+	if (cmd == SNDRV_PCM_TRIGGER_DRAIN)
+		return soc_pcm_trigger(substream, cmd);
+
 	/* if FE's runtime_update is already set, we're in race;
 	 * process this trigger later at exit
 	 */

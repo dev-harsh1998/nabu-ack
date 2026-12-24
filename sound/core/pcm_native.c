@@ -2043,12 +2043,18 @@ static int snd_pcm_do_drain_init(struct snd_pcm_substream *substream,
 				 snd_pcm_state_t state)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
+	int ret;
+
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		switch (runtime->state) {
 		case SNDRV_PCM_STATE_PREPARED:
 			/* start playback stream if possible */
 			if (! snd_pcm_playback_empty(substream)) {
-				snd_pcm_do_start(substream, SNDRV_PCM_STATE_DRAINING);
+				ret = snd_pcm_do_start(substream, SNDRV_PCM_STATE_DRAINING);
+				if (ret < 0) {
+					snd_pcm_undo_start(substream, SNDRV_PCM_STATE_DRAINING);
+					return ret;
+				}
 				snd_pcm_post_start(substream, SNDRV_PCM_STATE_DRAINING);
 			} else {
 				__snd_pcm_set_state(runtime, SNDRV_PCM_STATE_SETUP);
@@ -2077,9 +2083,21 @@ static int snd_pcm_do_drain_init(struct snd_pcm_substream *substream,
 
 	if (runtime->state == SNDRV_PCM_STATE_DRAINING &&
 	    runtime->trigger_master == substream &&
-	    (runtime->hw.info & SNDRV_PCM_INFO_DRAIN_TRIGGER))
-		return substream->ops->trigger(substream,
-					       SNDRV_PCM_TRIGGER_DRAIN);
+	    (runtime->hw.info & SNDRV_PCM_INFO_DRAIN_TRIGGER)) {
+		/* With automatic XRUN disabled a queued DMA engine can already
+		 * be idle. No more period interrupts will arrive in that case.
+		 */
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+		    snd_pcm_playback_empty(substream))
+			return snd_pcm_drain_done(substream);
+
+		ret = substream->ops->trigger(substream, SNDRV_PCM_TRIGGER_DRAIN);
+		if (ret < 0) {
+			snd_pcm_action_single(&snd_pcm_action_stop, substream,
+					      SNDRV_PCM_STATE_XRUN);
+			return ret;
+		}
+	}
 
 	return 0;
 }
@@ -2127,8 +2145,11 @@ static int snd_pcm_drain(struct snd_pcm_substream *substream,
 
 	snd_pcm_stream_lock_irq(substream);
 	/* resume pause */
-	if (runtime->state == SNDRV_PCM_STATE_PAUSED)
-		snd_pcm_pause(substream, false);
+	if (runtime->state == SNDRV_PCM_STATE_PAUSED) {
+		result = snd_pcm_pause(substream, false);
+		if (result < 0)
+			goto unlock;
+	}
 
 	/* pre-start/stop - all running streams are changed to DRAINING state */
 	result = snd_pcm_action(&snd_pcm_action_drain_init, substream,
