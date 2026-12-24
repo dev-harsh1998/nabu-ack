@@ -658,7 +658,8 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 			client_event = ASM_CLIENT_EVENT_CMD_FLUSH_DONE;
 			break;
 		case ASM_SESSION_CMD_RUN_V2:
-			client_event = ASM_CLIENT_EVENT_CMD_RUN_DONE;
+			client_event = result->status ? ASM_CLIENT_EVENT_PLAYBACK_ERROR :
+							ASM_CLIENT_EVENT_CMD_RUN_DONE;
 			break;
 		case ASM_STREAM_CMD_CLOSE:
 			client_event = ASM_CLIENT_EVENT_CMD_CLOSE_DONE;
@@ -723,6 +724,8 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 				ret = -EINVAL;
 				goto done;
 			}
+			if (done->status)
+				client_event = ASM_CLIENT_EVENT_PLAYBACK_ERROR;
 			spin_unlock_irqrestore(&ac->lock, flags);
 		}
 		break;
