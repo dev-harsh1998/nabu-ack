@@ -1439,6 +1439,13 @@ static int snd_pcm_pre_start(struct snd_pcm_substream *substream,
 			     snd_pcm_state_t state)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
+
+	/* A non-atomic PREPARE, RESET or HW_FREE can still have the old
+	 * PREPARED state while replacing the DMA ring. Those operations
+	 * check the state under this stream lock after taking buffer_mutex.
+	 */
+	if (mutex_is_locked(&runtime->buffer_mutex))
+		return -EBUSY;
 	if (runtime->state != SNDRV_PCM_STATE_PREPARED)
 		return -EBADFD;
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
@@ -1897,6 +1904,8 @@ static int snd_pcm_pre_reset(struct snd_pcm_substream *substream,
 			     snd_pcm_state_t state)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
+
+	guard(pcm_stream_lock_irq)(substream);
 	switch (runtime->state) {
 	case SNDRV_PCM_STATE_RUNNING:
 	case SNDRV_PCM_STATE_PREPARED:
@@ -1957,6 +1966,7 @@ static int snd_pcm_pre_prepare(struct snd_pcm_substream *substream,
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	int f_flags = (__force int)state;
 
+	guard(pcm_stream_lock_irq)(substream);
 	if (runtime->state == SNDRV_PCM_STATE_OPEN ||
 	    runtime->state == SNDRV_PCM_STATE_DISCONNECTED)
 		return -EBADFD;
@@ -1981,8 +1991,12 @@ static void snd_pcm_post_prepare(struct snd_pcm_substream *substream,
 				 snd_pcm_state_t state)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
+
+	guard(pcm_stream_lock_irq)(substream);
+	if (runtime->state == SNDRV_PCM_STATE_DISCONNECTED)
+		return;
 	runtime->control->appl_ptr = runtime->status->hw_ptr;
-	snd_pcm_set_state(substream, SNDRV_PCM_STATE_PREPARED);
+	__snd_pcm_set_state(runtime, SNDRV_PCM_STATE_PREPARED);
 }
 
 static const struct action_ops snd_pcm_action_prepare = {
@@ -2033,6 +2047,10 @@ static int snd_pcm_pre_drain_init(struct snd_pcm_substream *substream,
 				  snd_pcm_state_t state)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
+
+	if (runtime->state == SNDRV_PCM_STATE_PREPARED &&
+	    mutex_is_locked(&runtime->buffer_mutex))
+		return -EBUSY;
 	switch (runtime->state) {
 	case SNDRV_PCM_STATE_OPEN:
 	case SNDRV_PCM_STATE_DISCONNECTED:
