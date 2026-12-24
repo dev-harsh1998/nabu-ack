@@ -341,10 +341,18 @@ static int snd_pcm_update_hw_ptr0(struct snd_pcm_substream *substream,
 	hw_base = runtime->hw_ptr_base;
 	new_hw_ptr = hw_base + pos;
 	if (in_interrupt) {
-		/* we know that one period was processed */
+		/* A drain trigger can submit a short final period. If it
+		 * reaches appl_ptr, a late interrupt is not evidence of a
+		 * missed ring wrap. Real wraps are checked below as usual.
+		 */
+		bool drain_end = runtime->state == SNDRV_PCM_STATE_DRAINING &&
+				 (runtime->hw.info & SNDRV_PCM_INFO_DRAIN_TRIGGER) &&
+				 new_hw_ptr == runtime->control->appl_ptr &&
+				 new_hw_ptr > old_hw_ptr;
+
 		/* delta = "expected next hw_ptr" for in_interrupt != 0 */
 		delta = runtime->hw_ptr_interrupt + runtime->period_size;
-		if (delta > new_hw_ptr) {
+		if (delta > new_hw_ptr && !drain_end) {
 			/* check for double acknowledged interrupts */
 			hdelta = curr_jiffies - runtime->hw_ptr_jiffies;
 			if (hdelta > runtime->hw_ptr_buffer_jiffies/2 + 1) {
