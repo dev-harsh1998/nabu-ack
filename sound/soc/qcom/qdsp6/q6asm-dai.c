@@ -48,6 +48,7 @@ enum stream_state {
 	Q6ASM_STREAM_IDLE = 0,
 	Q6ASM_STREAM_STOPPED,
 	Q6ASM_STREAM_RUNNING,
+	Q6ASM_STREAM_MAPPED,
 };
 
 struct q6asm_dai_rtd {
@@ -354,6 +355,34 @@ static void event_handler(u32 opcode, u32 token, void *payload, void *priv)
 	}
 }
 
+/* Remember which step succeeded so a retry never closes a closed stream
+ * or attempts a second map over a region the DSP still owns.
+ */
+static int q6asm_pcm_teardown(struct snd_pcm_substream *substream, bool final)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct q6asm_dai_rtd *prtd = substream->runtime->private_data;
+	int ret;
+
+	if (prtd->state == Q6ASM_STREAM_RUNNING) {
+		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
+		if (ret < 0 && !final)
+			return ret;
+
+		q6routing_stream_close(rtd->dai_link->id, substream->stream);
+		prtd->state = Q6ASM_STREAM_MAPPED;
+	}
+
+	if (prtd->state == Q6ASM_STREAM_MAPPED) {
+		ret = q6asm_unmap_memory_regions(substream->stream, prtd->audio_client);
+		if (ret < 0)
+			return ret;
+		prtd->state = Q6ASM_STREAM_STOPPED;
+	}
+
+	return 0;
+}
+
 static int q6asm_dai_prepare(struct snd_soc_component *component,
 			     struct snd_pcm_substream *substream)
 {
@@ -374,26 +403,9 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 		return -EINVAL;
 	}
 
-	/* rate and channels are sent to audio driver */
-	if (prtd->state == Q6ASM_STREAM_RUNNING) {
-		/* clear the previous setup if any  */
-		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
-		if (ret < 0) {
-			dev_err(dev, "Failed to close q6asm stream %d\n", prtd->stream_id);
-			return ret;
-		}
-
-		ret = q6asm_unmap_memory_regions(substream->stream, prtd->audio_client);
-		if (ret < 0) {
-			dev_err(dev, "Failed to unmap memory regions for q6asm stream %d\n",
-				prtd->stream_id);
-			return ret;
-		}
-
-		q6routing_stream_close(soc_prtd->dai_link->id,
-					 substream->stream);
-		prtd->state = Q6ASM_STREAM_STOPPED;
-	}
+	ret = q6asm_pcm_teardown(substream, false);
+	if (ret < 0)
+		return ret;
 
 	scoped_guard(pcm_stream_lock_irqsave, substream) {
 		prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
@@ -413,8 +425,9 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	if (ret < 0) {
 		dev_err(dev, "Audio Start: Buffer Allocation failed rc = %d\n",
 							ret);
-		return -ENOMEM;
+		return ret;
 	}
+	prtd->state = Q6ASM_STREAM_MAPPED;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		ret = q6asm_open_write(prtd->audio_client, prtd->stream_id,
@@ -427,16 +440,17 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	}
 
 	if (ret < 0) {
-		dev_err(dev, "%s: q6asm_open_write failed\n", __func__);
-		goto open_err;
+		dev_err(dev, "%s: q6asm open failed: %d\n", __func__, ret);
+		goto teardown;
 	}
 
+	prtd->state = Q6ASM_STREAM_RUNNING;
 	prtd->session_id = q6asm_get_session_id(prtd->audio_client);
 	ret = q6routing_stream_open(soc_prtd->dai_link->id, LEGACY_PCM_MODE,
 			      prtd->session_id, substream->stream);
 	if (ret) {
 		dev_err(dev, "%s: stream reg failed ret:%d\n", __func__, ret);
-		goto routing_err;
+		goto teardown;
 	}
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
@@ -451,22 +465,15 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 							   runtime->channels,
 							   prtd->bits_per_sample);
 
-		/* Queue the buffers */
-		for (i = 0; i < runtime->periods; i++)
-			q6asm_read(prtd->audio_client, prtd->stream_id);
-
+		for (i = 0; ret >= 0 && i < runtime->periods; i++)
+			ret = q6asm_read(prtd->audio_client, prtd->stream_id);
 	}
 	if (ret < 0)
-		dev_info(dev, "%s: CMD Format block failed\n", __func__);
-	else
-		prtd->state = Q6ASM_STREAM_RUNNING;
+		goto teardown;
+	return 0;
 
-	return ret;
-
-routing_err:
-	q6asm_cmd(prtd->audio_client, prtd->stream_id,  CMD_CLOSE);
-open_err:
-	q6asm_unmap_memory_regions(substream->stream, prtd->audio_client);
+teardown:
+	q6asm_pcm_teardown(substream, false);
 
 	return ret;
 }
@@ -620,21 +627,13 @@ static int q6asm_dai_close(struct snd_soc_component *component,
 			   struct snd_pcm_substream *substream)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
-	struct snd_soc_pcm_runtime *soc_prtd = snd_soc_substream_to_rtd(substream);
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 
 	if (prtd->audio_client) {
-		if (prtd->state == Q6ASM_STREAM_RUNNING) {
-			q6asm_cmd(prtd->audio_client, prtd->stream_id,
-				  CMD_CLOSE);
-			q6asm_unmap_memory_regions(substream->stream,
-					   prtd->audio_client);
-		}
+		q6asm_pcm_teardown(substream, true);
 		q6asm_audio_client_free(prtd->audio_client);
-		prtd->audio_client = NULL;
 	}
-	q6routing_stream_close(soc_prtd->dai_link->id,
-						substream->stream);
+	runtime->private_data = NULL;
 	kfree(prtd);
 	return 0;
 }
