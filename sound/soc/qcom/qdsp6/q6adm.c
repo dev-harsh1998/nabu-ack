@@ -2,6 +2,7 @@
 // Copyright (c) 2011-2017, The Linux Foundation. All rights reserved.
 // Copyright (c) 2018, Linaro Limited
 
+#include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
@@ -10,10 +11,8 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
-#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/apr.h>
-#include <linux/wait.h>
 #include <sound/asound.h>
 #include "q6adm.h"
 #include "q6afe.h"
@@ -27,7 +26,6 @@
 #define ADM_CMD_MATRIX_MAP_ROUTINGS_V5	0x00010325
 
 #define TIMEOUT_MS 1000
-#define RESET_COPP_ID 99
 #define INVALID_COPP_ID 0xFF
 /* Definition for a legacy device session. */
 #define ADM_LEGACY_DEVICE_SESSION	0
@@ -46,9 +44,7 @@ struct q6copp {
 	int app_type;
 	int acdb_id;
 
-	struct aprv2_ibasic_rsp_result_t result;
 	struct kref refcount;
-	wait_queue_head_t wait;
 	struct list_head node;
 	struct q6adm *adm;
 };
@@ -59,10 +55,13 @@ struct q6adm {
 	struct q6core_svc_api_info ainfo;
 	unsigned long copp_bitmap[AFE_MAX_PORTS];
 	struct list_head copps_list;
-	spinlock_t copps_list_lock;
-	struct aprv2_ibasic_rsp_result_t result;
-	struct mutex lock;
-	wait_queue_head_t matrix_map_wait;
+	spinlock_t state_lock; /* COPP list, IDs and pending APR transaction */
+	struct mutex lock; /* one synchronous command at a time */
+	struct completion cmd_done;
+	u32 token;
+	u32 pending_cmd;
+	u32 cmd_status;
+	u16 opened_id;
 };
 
 struct q6adm_cmd_device_open_v5 {
@@ -92,7 +91,7 @@ static struct q6copp *q6adm_find_copp_locked(struct q6adm *adm, int port_idx,
 {
 	struct q6copp *c;
 
-	lockdep_assert_held(&adm->copps_list_lock);
+	lockdep_assert_held(&adm->state_lock);
 	list_for_each_entry(c, &adm->copps_list, node) {
 		if (port_idx == c->afe_port && copp_idx == c->copp_idx)
 			return c;
@@ -101,74 +100,57 @@ static struct q6copp *q6adm_find_copp_locked(struct q6adm *adm, int port_idx,
 	return NULL;
 }
 
-static void q6adm_publish_result(struct aprv2_ibasic_rsp_result_t *result,
-				 u32 opcode, u32 status)
+/* ADM serializes all commands. A port and COPP index can be reused as
+ * soon as a timeout returns, so identify the transaction by its APR token.
+ * Only the owner touches the COPP; the receive worker just latches a reply.
+ */
+static int q6adm_send_cmd(struct q6adm *adm, struct apr_pkt *pkt, struct q6copp *opening)
 {
-	result->status = status;
-	/* Publish the status and any newly allocated ID before the opcode. */
-	smp_store_release(&result->opcode, opcode);
-}
-
-static bool q6adm_result_ready(struct aprv2_ibasic_rsp_result_t *result,
-			       u32 cmd, u32 rsp)
-{
-	/* Pair with q6adm_publish_result() even if the waiter never sleeps. */
-	u32 opcode = smp_load_acquire(&result->opcode);
-
-	return opcode == cmd || (rsp && opcode == rsp);
-}
-
-static int q6adm_apr_send_copp_pkt(struct q6adm *adm, struct q6copp *copp,
-				   struct apr_pkt *pkt, uint32_t rsp_opcode)
-{
-	struct device *dev = adm->dev;
-	uint32_t opcode = pkt->hdr.opcode;
 	int ret;
 
-	mutex_lock(&adm->lock);
-	WRITE_ONCE(copp->result.opcode, 0);
-	copp->result.status = 0;
+	guard(mutex)(&adm->lock);
+	scoped_guard(spinlock_irqsave, &adm->state_lock) {
+		reinit_completion(&adm->cmd_done);
+		pkt->hdr.token = ++adm->token;
+		adm->pending_cmd = pkt->hdr.opcode;
+		adm->cmd_status = 0;
+	}
+
 	ret = apr_send_pkt(adm->apr, pkt);
-	if (ret < 0) {
-		dev_err(dev, "Failed to send APR packet\n");
-		ret = -EINVAL;
-		goto err;
-	}
-
-	/* Wait for the callback with copp id */
-	ret = wait_event_timeout(copp->wait,
-				 q6adm_result_ready(&copp->result, opcode, rsp_opcode),
-				 msecs_to_jiffies(TIMEOUT_MS));
-
-	if (!ret) {
-		dev_err(dev, "ADM copp cmd timedout\n");
+	if (ret >= 0 && !wait_for_completion_timeout(&adm->cmd_done, msecs_to_jiffies(TIMEOUT_MS)))
 		ret = -ETIMEDOUT;
-	} else if (copp->result.status > 0) {
-		dev_err(dev, "DSP returned error[%d]\n",
-			copp->result.status);
-		ret = -EINVAL;
+
+	/* A reply can win the race with timeout cancellation. */
+	scoped_guard(spinlock_irqsave, &adm->state_lock) {
+		if (adm->pending_cmd) {
+			adm->pending_cmd = 0;
+		} else if (adm->cmd_status) {
+			ret = -EINVAL;
+		} else {
+			if (opening)
+				opening->id = adm->opened_id;
+			return 0;
+		}
 	}
 
-err:
-	mutex_unlock(&adm->lock);
+	dev_err(adm->dev, "ADM cmd %#x token %#x failed: %d (DSP %#x)\n",
+		pkt->hdr.opcode, pkt->hdr.token, ret, adm->cmd_status);
 	return ret;
 }
 
-static int q6adm_device_close(struct q6adm *adm, struct q6copp *copp,
-			      int port_id, int copp_idx)
+static int q6adm_device_close(struct q6adm *adm, struct q6copp *copp)
 {
-	struct apr_pkt close;
+	struct apr_pkt close = {};
 
 	close.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
 					APR_HDR_LEN(APR_HDR_SIZE),
 					APR_PKT_VER);
 	close.hdr.pkt_size = sizeof(close);
-	close.hdr.src_port = port_id;
+	close.hdr.src_port = copp->afe_port;
 	close.hdr.dest_port = copp->id;
-	close.hdr.token = port_id << 16 | copp_idx;
 	close.hdr.opcode = ADM_CMD_DEVICE_CLOSE_V5;
 
-	return q6adm_apr_send_copp_pkt(adm, copp, &close, 0);
+	return q6adm_send_cmd(adm, &close, NULL);
 }
 
 static void q6adm_free_copp(struct kref *ref)
@@ -179,111 +161,71 @@ static void q6adm_free_copp(struct kref *ref)
 	int ret;
 
 	if (c->id != INVALID_COPP_ID) {
-		ret = q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
+		ret = q6adm_device_close(adm, c);
 		if (ret < 0)
 			dev_err(adm->dev, "Failed to close copp %d\n", ret);
 	}
 
-	spin_lock_irqsave(&adm->copps_list_lock, flags);
+	spin_lock_irqsave(&adm->state_lock, flags);
 	clear_bit(c->copp_idx, &adm->copp_bitmap[c->afe_port]);
 	list_del(&c->node);
-	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
+	spin_unlock_irqrestore(&adm->state_lock, flags);
 	kfree(c);
 }
 
 static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 {
-	struct aprv2_ibasic_rsp_result_t *result = data->payload;
-	int port_idx, copp_idx;
-	struct apr_hdr *hdr = &data->hdr;
-	struct q6copp *copp;
+	const struct apr_hdr *hdr = &data->hdr;
 	struct q6adm *adm = dev_get_drvdata(&adev->dev);
+	u16 id = INVALID_COPP_ID;
+	u32 cmd, status;
 
-	if (!data->payload_size)
+	if (!adm)
 		return 0;
 
-	copp_idx = (hdr->token) & 0XFF;
-	port_idx = ((hdr->token) >> 16) & 0xFF;
-	if (port_idx < 0 || port_idx >= AFE_MAX_PORTS) {
-		dev_err(&adev->dev, "Invalid port idx %d token %d\n",
-		       port_idx, hdr->token);
+	guard(spinlock_irqsave)(&adm->state_lock);
+	if (!adm->pending_cmd || hdr->token != adm->token)
 		return 0;
-	}
-	if (copp_idx < 0 || copp_idx >= MAX_COPPS_PER_PORT) {
-		dev_err(&adev->dev, "Invalid copp idx %d token %d\n",
-			copp_idx, hdr->token);
-		return 0;
-	}
 
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT: {
+		const struct aprv2_ibasic_rsp_result_t *result = data->payload;
+
 		if (data->payload_size < (int)sizeof(*result))
 			return -EINVAL;
-		if (result->status != 0) {
-			dev_err(&adev->dev, "cmd = 0x%x return error = 0x%x\n",
-				result->opcode, result->status);
-		}
-		switch (result->opcode) {
-		case ADM_CMD_DEVICE_OPEN_V5:
-			/* A successful open must also provide a COPP ID. */
-			if (!result->status)
-				return 0;
-			fallthrough;
-		case ADM_CMD_DEVICE_CLOSE_V5: {
-			/* The final put waits for CLOSE on this very APR worker.
-			 * Pin by list lock until wake_up() has finished instead.
-			 */
-			guard(spinlock_irqsave)(&adm->copps_list_lock);
-			copp = q6adm_find_copp_locked(adm, port_idx, copp_idx);
-			if (copp) {
-				q6adm_publish_result(&copp->result, result->opcode, result->status);
-				wake_up(&copp->wait);
-			}
-			break;
-		}
-		case ADM_CMD_MATRIX_MAP_ROUTINGS_V5:
-			q6adm_publish_result(&adm->result, result->opcode, result->status);
-			wake_up(&adm->matrix_map_wait);
-			break;
-
-		default:
-			dev_err(&adev->dev, "Unknown Cmd: 0x%x\n",
-				result->opcode);
-			break;
-		}
-		return 0;
+		cmd = result->opcode;
+		status = result->status;
+		/* A successful open must also provide a COPP ID. */
+		if (cmd == ADM_CMD_DEVICE_OPEN_V5 && !status)
+			return 0;
+		break;
 	}
 	case ADM_CMDRSP_DEVICE_OPEN_V5: {
-		struct adm_cmd_rsp_device_open_v5 {
+		const struct adm_cmd_rsp_device_open_v5 {
 			u32 status;
 			u16 copp_id;
 			u16 reserved;
 		} __packed *open = data->payload;
-		u32 status;
 
 		if (data->payload_size < (int)sizeof(*open))
 			return -EINVAL;
-
-		guard(spinlock_irqsave)(&adm->copps_list_lock);
-		copp = q6adm_find_copp_locked(adm, port_idx, copp_idx);
-		if (!copp)
-			return 0;
-
+		cmd = ADM_CMD_DEVICE_OPEN_V5;
 		status = open->status;
-		if (!status && open->copp_id == INVALID_COPP_ID)
+		id = open->copp_id;
+		if (!status && id == INVALID_COPP_ID)
 			status = ADSP_EBADPARAM;
-		if (!status)
-			copp->id = open->copp_id;
-		q6adm_publish_result(&copp->result, hdr->opcode, status);
-		wake_up(&copp->wait);
-	}
-	break;
-	default:
-		dev_err(&adev->dev, "Unknown cmd:0x%x\n",
-		       hdr->opcode);
 		break;
 	}
+	default:
+		return 0;
+	}
 
+	if (cmd != adm->pending_cmd)
+		return 0;
+	adm->opened_id = id;
+	adm->cmd_status = status;
+	adm->pending_cmd = 0;
+	complete(&adm->cmd_done);
 	return 0;
 }
 
@@ -308,8 +250,6 @@ static struct q6copp *q6adm_alloc_copp(struct q6adm *adm, int port_idx)
 	c->afe_port = port_idx;
 	c->adm = adm;
 
-	init_waitqueue_head(&c->wait);
-
 	return c;
 }
 
@@ -323,7 +263,7 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 	struct q6copp *ret = NULL;
 	unsigned long flags;
 
-	spin_lock_irqsave(&adm->copps_list_lock, flags);
+	spin_lock_irqsave(&adm->state_lock, flags);
 
 	list_for_each_entry(c, &adm->copps_list, node) {
 		if ((port_id == c->afe_port) && (topology == c->topology) &&
@@ -335,7 +275,7 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 			break;
 		}
 	}
-	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
+	spin_unlock_irqrestore(&adm->state_lock, flags);
 
 	return ret;
 }
@@ -363,7 +303,6 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 	pkt->hdr.pkt_size = pkt_size;
 	pkt->hdr.src_port = afe_port;
 	pkt->hdr.dest_port = afe_port;
-	pkt->hdr.token = port_id << 16 | copp->copp_idx;
 	pkt->hdr.opcode = ADM_CMD_DEVICE_OPEN_V5;
 	open->flags = ADM_LEGACY_DEVICE_SESSION;
 	open->mode_of_operation = path;
@@ -378,8 +317,7 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 	if (ret)
 		goto err;
 
-	ret = q6adm_apr_send_copp_pkt(adm, copp, pkt,
-				      ADM_CMDRSP_DEVICE_OPEN_V5);
+	ret = q6adm_send_cmd(adm, pkt, copp);
 
 err:
 	kfree(pkt);
@@ -423,10 +361,10 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 		return copp;
 	}
 
-	spin_lock_irqsave(&adm->copps_list_lock, flags);
+	spin_lock_irqsave(&adm->state_lock, flags);
 	copp = q6adm_alloc_copp(adm, port_id);
 	if (IS_ERR(copp)) {
-		spin_unlock_irqrestore(&adm->copps_list_lock, flags);
+		spin_unlock_irqrestore(&adm->state_lock, flags);
 		return ERR_CAST(copp);
 	}
 
@@ -438,7 +376,7 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	copp->bit_width = bit_width;
 	copp->app_type = app_type;
 	list_add_tail(&copp->node, &adm->copps_list);
-	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
+	spin_unlock_irqrestore(&adm->state_lock, flags);
 
 	ret = q6adm_device_open(adm, copp, port_id, path, topology,
 				channel_mode, bit_width, rate);
@@ -489,7 +427,9 @@ int q6adm_matrix_map(struct device *dev, int path,
 	void *matrix_map;
 	struct q6copp *copp;
 
-	/* Assumes port_ids have already been validated during adm_open */
+	if (payload_map.num_copps <= 0 || payload_map.num_copps > MAX_COPPS_PER_PORT)
+		return -EINVAL;
+
 	pkt_size = (APR_HDR_SIZE + sizeof(*route) +  sizeof(*node) +
 		    (sizeof(uint32_t) * payload_map.num_copps));
 
@@ -506,7 +446,6 @@ int q6adm_matrix_map(struct device *dev, int path,
 					   APR_HDR_LEN(APR_HDR_SIZE),
 					   APR_PKT_VER);
 	pkt->hdr.pkt_size = pkt_size;
-	pkt->hdr.token = 0;
 	pkt->hdr.opcode = ADM_CMD_MATRIX_MAP_ROUTINGS_V5;
 	route->num_sessions = 1;
 
@@ -519,7 +458,8 @@ int q6adm_matrix_map(struct device *dev, int path,
 		break;
 	default:
 		dev_err(dev, "Wrong path set[%d]\n", path);
-		break;
+		kfree(pkt);
+		return -EINVAL;
 	}
 
 	node->session_id = payload_map.session_id;
@@ -528,7 +468,7 @@ int q6adm_matrix_map(struct device *dev, int path,
 	for (i = 0; i < payload_map.num_copps; i++) {
 		int port_idx = payload_map.port_id[i];
 
-		if (port_idx < 0) {
+		if (port_idx < 0 || port_idx >= AFE_MAX_PORTS) {
 			dev_err(dev, "Invalid port_id %d\n",
 				payload_map.port_id[i]);
 			kfree(pkt);
@@ -536,7 +476,7 @@ int q6adm_matrix_map(struct device *dev, int path,
 		}
 		copp_idx = payload_map.copp_idx[i];
 
-		guard(spinlock_irqsave)(&adm->copps_list_lock);
+		guard(spinlock_irqsave)(&adm->state_lock);
 		copp = q6adm_find_copp_locked(adm, port_idx, copp_idx);
 		if (!copp || copp->id == INVALID_COPP_ID) {
 			kfree(pkt);
@@ -546,33 +486,7 @@ int q6adm_matrix_map(struct device *dev, int path,
 		copps_list[i] = copp->id;
 	}
 
-	mutex_lock(&adm->lock);
-	adm->result.status = 0;
-	WRITE_ONCE(adm->result.opcode, 0);
-
-	ret = apr_send_pkt(adm->apr, pkt);
-	if (ret < 0) {
-		dev_err(dev, "routing for stream %d failed ret %d\n",
-		       payload_map.session_id, ret);
-		goto fail_cmd;
-	}
-	ret = wait_event_timeout(adm->matrix_map_wait,
-				 q6adm_result_ready(&adm->result, pkt->hdr.opcode, 0),
-				 msecs_to_jiffies(TIMEOUT_MS));
-	if (!ret) {
-		dev_err(dev, "routing for stream %d failed\n",
-		       payload_map.session_id);
-		ret = -ETIMEDOUT;
-		goto fail_cmd;
-	} else if (adm->result.status > 0) {
-		dev_err(dev, "DSP returned error[%d]\n",
-			adm->result.status);
-		ret = -EINVAL;
-		goto fail_cmd;
-	}
-
-fail_cmd:
-	mutex_unlock(&adm->lock);
+	ret = q6adm_send_cmd(adm, pkt, NULL);
 	kfree(pkt);
 	return ret;
 }
@@ -604,14 +518,14 @@ static int q6adm_probe(struct apr_device *adev)
 		return -ENOMEM;
 
 	adm->apr = adev;
-	dev_set_drvdata(dev, adm);
 	adm->dev = dev;
 	q6core_get_svc_api_info(adev->svc_id, &adm->ainfo);
 	mutex_init(&adm->lock);
-	init_waitqueue_head(&adm->matrix_map_wait);
+	init_completion(&adm->cmd_done);
 
 	INIT_LIST_HEAD(&adm->copps_list);
-	spin_lock_init(&adm->copps_list_lock);
+	spin_lock_init(&adm->state_lock);
+	dev_set_drvdata(dev, adm);
 
 	return devm_of_platform_populate(dev);
 }
