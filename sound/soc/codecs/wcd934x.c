@@ -1691,8 +1691,22 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
 	return 0;
 }
 
-static void wcd934x_slim_stream_cleanup(struct wcd_slim_codec_dai_data *dai_data)
+static int wcd934x_slim_stop(struct wcd_slim_codec_dai_data *dai_data)
 {
+	int ret, err;
+
+	if (!dai_data->stream_prepared)
+		return 0;
+	ret = slim_stream_disable(dai_data->sruntime);
+	err = slim_stream_unprepare(dai_data->sruntime);
+	dai_data->stream_prepared = false;
+	return ret ?: err;
+}
+
+static int wcd934x_slim_stream_cleanup(struct wcd_slim_codec_dai_data *dai_data)
+{
+	int ret;
+
 	/*
 	 * The stream config channels are reallocated by hw_params().  Free them
 	 * here so re-entry without hw_free() cannot leak the previous array.
@@ -1701,7 +1715,7 @@ static void wcd934x_slim_stream_cleanup(struct wcd_slim_codec_dai_data *dai_data
 	dai_data->sconfig.chs = NULL;
 
 	if (dai_data->sruntime == NULL || IS_ERR(dai_data->sruntime))
-		return;
+		return 0;
 
 	/*
 	 * Only streams that actually reached trigger(START) have ports/channels
@@ -1709,14 +1723,10 @@ static void wcd934x_slim_stream_cleanup(struct wcd_slim_codec_dai_data *dai_data
 	 * by hw_params but never started; this avoids redundant Slimbus manager
 	 * reconfiguration messages on normal hw_free() paths.
 	 */
-	if (dai_data->stream_prepared) {
-		slim_stream_disable(dai_data->sruntime);
-		slim_stream_unprepare(dai_data->sruntime);
-		dai_data->stream_prepared = false;
-	}
-
+	ret = wcd934x_slim_stop(dai_data);
 	slim_stream_free(dai_data->sruntime);
 	dai_data->sruntime = NULL;
+	return ret;
 }
 
 static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
@@ -1729,7 +1739,9 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 	u16 payload = 0;
 	int ret, i, port_id;
 
-	wcd934x_slim_stream_cleanup(dai_data);
+	ret = wcd934x_slim_stream_cleanup(dai_data);
+	if (ret)
+		return ret;
 
 	cfg->ch_count = 0;
 	cfg->direction = direction;
@@ -1907,9 +1919,7 @@ static int wcd934x_hw_free(struct snd_pcm_substream *substream,
 
 	dai_data = &wcd->dai[dai->id];
 
-	wcd934x_slim_stream_cleanup(dai_data);
-
-	return 0;
+	return wcd934x_slim_stream_cleanup(dai_data);
 }
 
 static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
@@ -1944,13 +1954,7 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		if (dai_data->stream_prepared &&
-		    dai_data->sruntime != NULL && !IS_ERR(dai_data->sruntime)) {
-			slim_stream_disable(dai_data->sruntime);
-			slim_stream_unprepare(dai_data->sruntime);
-			dai_data->stream_prepared = false;
-		}
-		break;
+		return wcd934x_slim_stop(dai_data);
 	default:
 		break;
 	}
@@ -5904,6 +5908,7 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 	struct device *dev = &wcd->sdev->dev;
 	struct wcd_mbhc_config *cfg = &wcd->mbhc_cfg;
 	struct device_node *ifc_dev_np;
+	int ret;
 
 	ifc_dev_np = of_parse_phandle(dev->of_node, "slim-ifc-dev", 0);
 	if (!ifc_dev_np)
@@ -5914,7 +5919,11 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 	if (!wcd->sidev)
 		return dev_err_probe(dev, -EINVAL, "Unable to get SLIM Interface device\n");
 
-	slim_get_logical_addr(wcd->sidev);
+	ret = slim_get_logical_addr(wcd->sidev);
+	if (ret) {
+		put_device(&wcd->sidev->dev);
+		return dev_err_probe(dev, -EPROBE_DEFER, "SLIM interface unavailable: %d\n", ret);
+	}
 	wcd->if_regmap = devm_regmap_init_slimbus(wcd->sidev,
 				  &wcd934x_ifc_regmap_config);
 	if (IS_ERR(wcd->if_regmap)) {

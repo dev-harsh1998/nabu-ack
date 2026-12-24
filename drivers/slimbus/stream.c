@@ -206,7 +206,7 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 {
 	struct slim_controller *ctrl = rt->dev->ctrl;
 	struct slim_port *port;
-	int num_ports, i, port_id, prrate;
+	int num_ports, i, port_id, prrate, ret;
 
 	if (rt->ports) {
 		dev_err(&rt->dev->dev, "Stream already Prepared\n");
@@ -214,6 +214,12 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 	}
 
 	num_ports = hweight32(cfg->port_mask);
+	if (!num_ports || num_ports > cfg->ch_count || !cfg->chs || !cfg->rate ||
+	    !ctrl->a_framer || !ctrl->a_framer->superfreq)
+		return -EINVAL;
+	prrate = slim_get_prate_code(cfg->rate);
+	if (prrate < 0)
+		return prrate;
 	rt->ports = kcalloc(num_ports, sizeof(*port), GFP_KERNEL);
 	if (!rt->ports)
 		return -ENOMEM;
@@ -222,13 +228,6 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 	rt->rate = cfg->rate;
 	rt->bps = cfg->bps;
 	rt->direction = cfg->direction;
-
-	prrate = slim_get_prate_code(cfg->rate);
-	if (prrate < 0) {
-		dev_err(&rt->dev->dev, "Cannot get presence rate for rate %d Hz\n",
-			cfg->rate);
-		return prrate;
-	}
 
 	if (cfg->rate % ctrl->a_framer->superfreq) {
 		/*
@@ -261,7 +260,13 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 		else
 			port->direction = SLIM_PORT_SOURCE;
 
-		slim_connect_port_channel(rt, port);
+		ret = slim_connect_port_channel(rt, port);
+		if (ret) {
+			/* The last connect may have succeeded before timing out. */
+			rt->num_ports = i + 1;
+			slim_stream_unprepare(rt);
+			return ret;
+		}
 		i++;
 	}
 
@@ -414,24 +419,28 @@ int slim_stream_disable(struct slim_stream_runtime *stream)
 	DEFINE_SLIM_BCAST_TXN(txn, SLIM_MSG_MC_BEGIN_RECONFIGURATION,
 				3, SLIM_LA_MANAGER, NULL);
 	struct slim_controller *ctrl = stream->dev->ctrl;
-	int ret, i;
+	int ret, err = 0, i;
 
 	if (!stream->ports || !stream->num_ports)
 		return -EINVAL;
 
 	if (ctrl->disable_stream)
-		ctrl->disable_stream(stream);
+		return ctrl->disable_stream(stream);
 
 	ret = slim_do_transfer(ctrl, &txn);
 	if (ret)
 		return ret;
 
-	for (i = 0; i < stream->num_ports; i++)
-		slim_deactivate_remove_channel(stream, &stream->ports[i]);
+	for (i = 0; i < stream->num_ports; i++) {
+		ret = slim_deactivate_remove_channel(stream, &stream->ports[i]);
+		if (ret && !err)
+			err = ret;
+	}
 
 	txn.mc = SLIM_MSG_MC_RECONFIGURE_NOW;
 
-	return slim_do_transfer(ctrl, &txn);
+	ret = slim_do_transfer(ctrl, &txn);
+	return err ?: ret;
 }
 EXPORT_SYMBOL_GPL(slim_stream_disable);
 
@@ -448,19 +457,23 @@ EXPORT_SYMBOL_GPL(slim_stream_disable);
  */
 int slim_stream_unprepare(struct slim_stream_runtime *stream)
 {
-	int i;
+	int i, ret = 0;
 
 	if (!stream->ports || !stream->num_ports)
 		return -EINVAL;
 
-	for (i = 0; i < stream->num_ports; i++)
-		slim_disconnect_port(stream, &stream->ports[i]);
+	for (i = 0; i < stream->num_ports; i++) {
+		int err = slim_disconnect_port(stream, &stream->ports[i]);
+
+		if (err && !ret)
+			ret = err;
+	}
 
 	kfree(stream->ports);
 	stream->ports = NULL;
 	stream->num_ports = 0;
 
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(slim_stream_unprepare);
 
@@ -485,6 +498,7 @@ int slim_stream_free(struct slim_stream_runtime *stream)
 	spin_unlock(&sdev->stream_list_lock);
 
 	kfree(stream->name);
+	kfree(stream->ports);
 	kfree(stream);
 
 	return 0;

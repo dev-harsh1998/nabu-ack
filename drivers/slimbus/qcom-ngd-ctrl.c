@@ -80,6 +80,8 @@
 #define SLIM_USR_MC_CONNECT_SINK	0x2D
 #define SLIM_USR_MC_DISCONNECT_PORT	0x2E
 #define SLIM_USR_MC_REPEAT_CHANGE_VALUE	0x0
+#define NGD_ACK_SUCCESS			BIT(5)
+#define NGD_REMOVE_CHANNELS		(2 << 6)
 
 #define SLIM_RX_MSGQ_TIMEOUT_VAL	0x10000
 
@@ -752,6 +754,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	int ret, i;
 	unsigned long time_left;
 	u8 wbuf[SLIM_MSGQ_BUF_LEN];
+	u8 ack;
 	u32 *pbuf;
 	u8 *puc;
 	u8 la = txn->la;
@@ -818,7 +821,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		if (txn->mc != SLIM_USR_MC_DISCONNECT_PORT)
 			wbuf[i++] = txn->msg->wbuf[1];
 
-		txn->reply = (struct slim_reply) { .comp = &done };
+		txn->reply = (struct slim_reply) { .comp = &done, .buf = &ack, .len = 1 };
 		ret = slim_alloc_txn_tid(sctrl, txn);
 		if (ret) {
 			dev_err(ctrl->dev, "Unable to allocate TID\n");
@@ -874,6 +877,8 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 			dev_err(sctrl->dev, "TX timed out:MC:0x%x,mt:0x%x",
 				txn->mc, txn->mt);
 			ret = -ETIMEDOUT;
+		} else if (!(ack & NGD_ACK_SUCCESS)) {
+			ret = -EREMOTEIO;
 		}
 	}
 
@@ -887,6 +892,7 @@ static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
 				       struct slim_msg_txn *txn, u8 *tid)
 {
 	DECLARE_COMPLETION_ONSTACK(done);
+	u8 ack;
 	int ret;
 	unsigned long time_left;
 
@@ -894,7 +900,7 @@ static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
 	if (ret < 0)
 		return ret;
 
-	txn->reply = (struct slim_reply) { .comp = &done };
+	txn->reply = (struct slim_reply) { .comp = &done, .buf = &ack, .len = 1 };
 	if (txn->mc == SLIM_USR_MC_ADDR_QUERY) {
 		txn->reply.buf = txn->msg->rbuf;
 		txn->reply.len = 7; /* six-byte enumeration address and logical address */
@@ -913,6 +919,8 @@ static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
 		dev_err(ctrl->dev, "TX timed out:MC:0x%x,mt:0x%x", txn->mc,
 				txn->mt);
 		ret = -ETIMEDOUT;
+	} else if (txn->mc != SLIM_USR_MC_ADDR_QUERY && !(ack & NGD_ACK_SUCCESS)) {
+		ret = -EREMOTEIO;
 	}
 cancel:
 	if (ret)
@@ -972,6 +980,37 @@ static int qcom_slim_calc_coef(struct slim_stream_runtime *rt, int *exp)
 	return coef;
 }
 
+static int qcom_slim_ngd_remove_channels(struct slim_stream_runtime *rt)
+{
+	struct slim_device *sdev = rt->dev;
+	struct slim_controller *ctrl = sdev->ctrl;
+	u8 wbuf[SLIM_MSGQ_BUF_LEN];
+	struct slim_val_inf msg = { .wbuf = wbuf };
+	DEFINE_SLIM_LDEST_TXN(txn, SLIM_USR_MC_CHAN_CTRL, 0, SLIM_LA_MGR, &msg);
+	int i, ret;
+
+	if (!rt->num_ports || rt->num_ports > SLIM_MSG_RL_MASK - 5)
+		return -EINVAL;
+	/* The NGD filters core reconfiguration messages. Ask the remote
+	 * manager to remove the group before disconnecting the ports.
+	 */
+	txn.mt = SLIM_MSG_MT_DEST_REFERRED_USER;
+	wbuf[0] = NGD_REMOVE_CHANNELS | (sdev->laddr & GENMASK(4, 0));
+	for (i = 0; i < rt->num_ports; i++)
+		wbuf[i + 2] = rt->ports[i].ch.id;
+	msg.num_bytes = rt->num_ports + 2;
+	txn.rl = msg.num_bytes + 4;
+	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn, &wbuf[1]);
+	if (ret)
+		return ret;
+
+	txn.mc = SLIM_USR_MC_RECONFIG_NOW;
+	msg.num_bytes = 2;
+	wbuf[1] = sdev->laddr;
+	txn.rl = msg.num_bytes + 4;
+	return qcom_slim_ngd_xfer_msg_sync(ctrl, &txn, &wbuf[0]);
+}
+
 static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 {
 	struct slim_device *sdev = rt->dev;
@@ -984,6 +1023,7 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	if (!rt->num_ports || rt->num_ports > SLIM_MSG_RL_MASK - 8)
 		return -EINVAL;
 
+	guard(mutex)(&ctrl->sched.m_reconf);
 	txn.mt = SLIM_MSG_MT_DEST_REFERRED_USER;
 	txn.dt = SLIM_MSG_DEST_LOGICALADDR;
 	txn.la = SLIM_LA_MGR;
@@ -1033,6 +1073,8 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	txn.rl = txn.msg->num_bytes + 4;
 	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn, &wbuf[4]);
 	if (ret) {
+		if (ret == -ETIMEDOUT)
+			qcom_slim_ngd_remove_channels(rt);
 		dev_err(&sdev->dev, "Define channel failed: %d\n", ret);
 		return ret;
 	}
@@ -1042,7 +1084,16 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
 	wbuf[1] = sdev->laddr;
 	txn.rl = txn.msg->num_bytes + 4;
 
-	return qcom_slim_ngd_xfer_msg_sync(ctrl, &txn, &wbuf[0]);
+	ret = qcom_slim_ngd_xfer_msg_sync(ctrl, &txn, &wbuf[0]);
+	if (ret)
+		qcom_slim_ngd_remove_channels(rt);
+	return ret;
+}
+
+static int qcom_slim_ngd_disable_stream(struct slim_stream_runtime *rt)
+{
+	guard(mutex)(&rt->dev->ctrl->sched.m_reconf);
+	return qcom_slim_ngd_remove_channels(rt);
 }
 
 static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
@@ -1567,6 +1618,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	ctrl->ctrl.clkgear = SLIM_MAX_CLK_GEAR;
 	ctrl->ctrl.get_laddr = qcom_slim_ngd_get_laddr;
 	ctrl->ctrl.enable_stream = qcom_slim_ngd_enable_stream;
+	ctrl->ctrl.disable_stream = qcom_slim_ngd_disable_stream;
 	ctrl->ctrl.xfer_msg = qcom_slim_ngd_xfer_msg;
 	ctrl->ctrl.wakeup = NULL;
 	ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
