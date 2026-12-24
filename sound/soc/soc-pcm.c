@@ -67,11 +67,17 @@ static int snd_soc_dpcm_check_state(struct snd_soc_pcm_runtime *fe,
 	int i;
 
 	for_each_dpcm_fe(be, stream, dpcm) {
+		struct snd_pcm_substream *s;
 
 		if (dpcm->fe == fe)
 			continue;
 
-		state = dpcm->fe->dpcm[stream].state;
+		/* The card mutex serializes configuration. Trigger state is
+		 * published under each FE's own stream lock.
+		 */
+		s = snd_soc_dpcm_get_substream(dpcm->fe, stream);
+		scoped_guard(pcm_stream_lock_irqsave, s)
+			state = dpcm->fe->dpcm[stream].state;
 		for (i = 0; i < num_states; i++) {
 			if (state == states[i]) {
 				ret = 0;
@@ -118,8 +124,8 @@ static int snd_soc_dpcm_can_be_params(struct snd_soc_pcm_runtime *fe,
 }
 
 /*
- * We can only prepare a BE DAI if any of it's FE are not prepared,
- * running or paused for the specified stream direction.
+ * A prepared, running, paused or suspended peer can start or resume
+ * without another prepare. Do not reconfigure its backend underneath it.
  */
 static int snd_soc_dpcm_can_be_prepared(struct snd_soc_pcm_runtime *fe,
 					struct snd_soc_pcm_runtime *be, int stream)
@@ -127,6 +133,7 @@ static int snd_soc_dpcm_can_be_prepared(struct snd_soc_pcm_runtime *fe,
 	const enum snd_soc_dpcm_state state[] = {
 		SND_SOC_DPCM_STATE_START,
 		SND_SOC_DPCM_STATE_PAUSED,
+		SND_SOC_DPCM_STATE_SUSPEND,
 		SND_SOC_DPCM_STATE_PREPARE,
 	};
 
@@ -2455,8 +2462,10 @@ static int dpcm_fe_dai_do_trigger(struct snd_pcm_substream *substream, int cmd)
 		fe->dpcm[stream].state = SND_SOC_DPCM_STATE_START;
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
-	case SNDRV_PCM_TRIGGER_SUSPEND:
 		fe->dpcm[stream].state = SND_SOC_DPCM_STATE_STOP;
+		break;
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+		fe->dpcm[stream].state = SND_SOC_DPCM_STATE_SUSPEND;
 		break;
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		fe->dpcm[stream].state = SND_SOC_DPCM_STATE_PAUSED;
@@ -2633,6 +2642,7 @@ static int dpcm_run_update_startup(struct snd_soc_pcm_runtime *fe, int stream)
 	/* keep going if FE state is > prepare */
 	if (fe->dpcm[stream].state == SND_SOC_DPCM_STATE_PREPARE ||
 	    fe->dpcm[stream].state == SND_SOC_DPCM_STATE_PAUSED ||
+	    fe->dpcm[stream].state == SND_SOC_DPCM_STATE_SUSPEND ||
 	    fe->dpcm[stream].state == SND_SOC_DPCM_STATE_STOP)
 		return 0;
 

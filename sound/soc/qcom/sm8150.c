@@ -610,9 +610,11 @@ static void sm8150_pm_port_failed(struct snd_soc_pcm_runtime *be)
 			s = snd_soc_dpcm_get_substream(dpcm->fe, stream);
 			if (!s || !s->runtime)
 				continue;
+			snd_soc_dapm_stream_stop(dpcm->fe, stream);
 			guard(pcm_stream_lock_irqsave)(s);
-			/* A paused or prepared peer would block BE prepare. */
+			/* No peer can resume this BE without a new prepare. */
 			if (fe->state == SND_SOC_DPCM_STATE_PAUSED ||
+			    fe->state == SND_SOC_DPCM_STATE_SUSPEND ||
 			    fe->state == SND_SOC_DPCM_STATE_PREPARE)
 				fe->state = SND_SOC_DPCM_STATE_STOP;
 			if (s->runtime->state == SNDRV_PCM_STATE_SUSPENDED)
