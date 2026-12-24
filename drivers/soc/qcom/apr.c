@@ -28,7 +28,6 @@ struct packet_router {
 	struct rpmsg_endpoint *ch;
 	struct device *dev;
 	spinlock_t svcs_lock;
-	spinlock_t rx_lock;
 	struct idr svcs_idr;
 	int dest_domain_id;
 	int type;
@@ -44,6 +43,11 @@ struct apr_rx_buf {
 	uint8_t buf[] __counted_by(len);
 };
 
+/* The RPMsg endpoint exists before probe and until after remove. The lock
+ * protecting publication and queueing must outlive the router itself.
+ */
+static DEFINE_SPINLOCK(apr_rx_lock);
+
 /**
  * apr_send_pkt() - Send a apr message from apr device
  *
@@ -54,12 +58,24 @@ struct apr_rx_buf {
  */
 int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt)
 {
-	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
+	struct packet_router *apr = adev->svc.pr;
 	struct apr_hdr *hdr;
 	unsigned long flags;
 	int ret;
 
 	spin_lock_irqsave(&adev->svc.lock, flags);
+
+	/* A child may issue a command during probe. Publish the service
+	 * before the first such send, but never recreate a removed slot.
+	 */
+	spin_lock(&apr->svcs_lock);
+	if (!idr_find(&apr->svcs_idr, adev->svc.id) &&
+	    IS_ERR(idr_replace(&apr->svcs_idr, &adev->svc, adev->svc.id))) {
+		spin_unlock(&apr->svcs_lock);
+		spin_unlock_irqrestore(&adev->svc.lock, flags);
+		return -ENODEV;
+	}
+	spin_unlock(&apr->svcs_lock);
 
 	hdr = &pkt->hdr;
 	hdr->src_domain = APR_DOMAIN_APPS;
@@ -161,12 +177,12 @@ static void apr_dev_release(struct device *dev)
 static int apr_callback(struct rpmsg_device *rpdev, void *buf,
 				  int len, void *priv, u32 addr)
 {
-	struct packet_router *apr = dev_get_drvdata(&rpdev->dev);
+	struct packet_router *apr;
 	struct apr_rx_buf *abuf;
 	unsigned long flags;
 
 	if (len <= APR_HDR_SIZE) {
-		dev_err(apr->dev, "APR: Improper apr pkt received:%p %d\n",
+		dev_err(&rpdev->dev, "APR: Improper apr pkt received:%p %d\n",
 			buf, len);
 		return -EINVAL;
 	}
@@ -178,11 +194,17 @@ static int apr_callback(struct rpmsg_device *rpdev, void *buf,
 	abuf->len = len;
 	memcpy(abuf->buf, buf, len);
 
-	spin_lock_irqsave(&apr->rx_lock, flags);
-	list_add_tail(&abuf->node, &apr->rx_list);
-	spin_unlock_irqrestore(&apr->rx_lock, flags);
-
-	queue_work(apr->rxwq, &apr->rx_work);
+	spin_lock_irqsave(&apr_rx_lock, flags);
+	apr = dev_get_drvdata(&rpdev->dev);
+	if (apr) {
+		list_add_tail(&abuf->node, &apr->rx_list);
+		queue_work(apr->rxwq, &apr->rx_work);
+	}
+	spin_unlock_irqrestore(&apr_rx_lock, flags);
+	if (!apr) {
+		kfree(abuf);
+		return -ENODEV;
+	}
 
 	return 0;
 }
@@ -191,9 +213,9 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 {
 	uint16_t hdr_size, msg_type, ver, svc_id;
 	struct pkt_router_svc *svc;
-	struct apr_device *adev;
+	struct apr_device *adev = NULL;
 	struct apr_driver *adrv = NULL;
-	struct apr_resp_pkt resp;
+	struct apr_resp_pkt resp = {};
 	struct apr_hdr *hdr;
 	unsigned long flags;
 	void *buf = abuf->buf;
@@ -205,7 +227,7 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 		return -EINVAL;
 
 	hdr_size = APR_HDR_FIELD_SIZE_BYTES(hdr->hdr_field);
-	if (hdr_size < APR_HDR_SIZE) {
+	if (hdr_size < APR_HDR_SIZE || hdr_size > len) {
 		dev_err(apr->dev, "APR: Wrong hdr size:%d\n", hdr_size);
 		return -EINVAL;
 	}
@@ -232,20 +254,20 @@ static int apr_do_rx_callback(struct packet_router *apr, struct apr_rx_buf *abuf
 	svc_id = hdr->dest_svc;
 	spin_lock_irqsave(&apr->svcs_lock, flags);
 	svc = idr_find(&apr->svcs_idr, svc_id);
-	if (svc && svc->dev->driver) {
+	if (svc) {
 		adev = svc_to_apr_device(svc);
 		adrv = to_apr_driver(adev->dev.driver);
 	}
 	spin_unlock_irqrestore(&apr->svcs_lock, flags);
 
-	if (!adrv || !adev) {
-		dev_err(apr->dev, "APR: service is not registered (%d)\n",
-			svc_id);
-		return -EINVAL;
-	}
+	if (!adrv || !adrv->callback)
+		return -ENODEV;
 
 	resp.hdr = *hdr;
 	resp.payload_size = hdr->pkt_size - hdr_size;
+	if (hdr->opcode == APR_BASIC_RSP_RESULT &&
+	    resp.payload_size < (int)sizeof(struct aprv2_ibasic_rsp_result_t))
+		return -EINVAL;
 
 	/*
 	 * NOTE: hdr_size is not same as APR_HDR_SIZE as remote can include
@@ -316,25 +338,22 @@ static void apr_rxwq(struct work_struct *work)
 {
 	struct packet_router *apr = container_of(work, struct packet_router, rx_work);
 	struct apr_rx_buf *abuf, *b;
-	unsigned long flags;
+	LIST_HEAD(packets);
 
-	if (!list_empty(&apr->rx_list)) {
-		list_for_each_entry_safe(abuf, b, &apr->rx_list, node) {
-			switch (apr->type) {
-			case PR_TYPE_APR:
-				apr_do_rx_callback(apr, abuf);
-				break;
-			case PR_TYPE_GPR:
-				gpr_do_rx_callback(apr, abuf);
-				break;
-			default:
-				break;
-			}
-			spin_lock_irqsave(&apr->rx_lock, flags);
-			list_del(&abuf->node);
-			spin_unlock_irqrestore(&apr->rx_lock, flags);
-			kfree(abuf);
+	scoped_guard(spinlock_irqsave, &apr_rx_lock)
+		list_splice_init(&apr->rx_list, &packets);
+
+	list_for_each_entry_safe(abuf, b, &packets, node) {
+		list_del(&abuf->node);
+		switch (apr->type) {
+		case PR_TYPE_APR:
+			apr_do_rx_callback(apr, abuf);
+			break;
+		case PR_TYPE_GPR:
+			gpr_do_rx_callback(apr, abuf);
+			break;
 		}
+		kfree(abuf);
 	}
 }
 
@@ -361,30 +380,52 @@ static int apr_device_match(struct device *dev, const struct device_driver *drv)
 	return 0;
 }
 
+static void apr_unpublish_service(struct apr_device *adev)
+{
+	struct packet_router *apr = adev->svc.pr;
+
+	scoped_guard(spinlock_irqsave, &apr->svcs_lock)
+		idr_remove(&apr->svcs_idr, adev->svc.id);
+
+	/* Only the single RX work item can already hold the old pointer.
+	 * Wait outside svcs_lock and before driver data can be released.
+	 */
+	flush_work(&apr->rx_work);
+}
+
 static int apr_device_probe(struct device *dev)
 {
 	struct apr_device *adev = to_apr_device(dev);
 	struct apr_driver *adrv = to_apr_driver(dev->driver);
+	struct packet_router *apr = adev->svc.pr;
+	int id = adev->svc.id;
 	int ret;
 
-	ret = adrv->probe(adev);
-	if (!ret)
-		adev->svc.callback = adrv->gpr_callback;
+	scoped_guard(spinlock_irqsave, &apr->svcs_lock)
+		ret = idr_alloc(&apr->svcs_idr, NULL, id, id + 1, GFP_ATOMIC);
+	if (ret < 0)
+		return ret;
 
-	return ret;
+	ret = adrv->probe(adev);
+	if (ret) {
+		apr_unpublish_service(adev);
+		return ret;
+	}
+
+	guard(spinlock_irqsave)(&apr->svcs_lock);
+	adev->svc.callback = adrv->gpr_callback;
+	idr_replace(&apr->svcs_idr, &adev->svc, id);
+	return 0;
 }
 
 static void apr_device_remove(struct device *dev)
 {
 	struct apr_device *adev = to_apr_device(dev);
 	struct apr_driver *adrv = to_apr_driver(dev->driver);
-	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
 
+	apr_unpublish_service(adev);
 	if (adrv->remove)
 		adrv->remove(adev);
-	spin_lock(&apr->svcs_lock);
-	idr_remove(&apr->svcs_idr, adev->svc.id);
-	spin_unlock(&apr->svcs_lock);
 }
 
 static int apr_uevent(const struct device *dev, struct kobj_uevent_env *env)
@@ -416,9 +457,20 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 	struct pkt_router_svc *svc;
 	int ret;
 
+	if (svc_id >= INT_MAX)
+		return -EINVAL;
+
 	adev = kzalloc(sizeof(*adev), GFP_KERNEL);
 	if (!adev)
 		return -ENOMEM;
+
+	/* Protection domain is optional on older platforms. */
+	ret = of_property_read_string_index(np, "qcom,protection-domain",
+					    1, &adev->service_path);
+	if (ret < 0 && ret != -EINVAL) {
+		kfree(adev);
+		return ret;
+	}
 
 	adev->svc_id = svc_id;
 	svc = &adev->svc;
@@ -453,22 +505,6 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 	adev->dev.release = apr_dev_release;
 	adev->dev.driver = NULL;
 
-	spin_lock(&apr->svcs_lock);
-	ret = idr_alloc(&apr->svcs_idr, svc, svc_id, svc_id + 1, GFP_ATOMIC);
-	spin_unlock(&apr->svcs_lock);
-	if (ret < 0) {
-		dev_err(dev, "idr_alloc failed: %d\n", ret);
-		goto out;
-	}
-
-	/* Protection domain is optional, it does not exist on older platforms */
-	ret = of_property_read_string_index(np, "qcom,protection-domain",
-					    1, &adev->service_path);
-	if (ret < 0 && ret != -EINVAL) {
-		dev_err(dev, "Failed to read second value of qcom,protection-domain\n");
-		goto out;
-	}
-
 	dev_info(dev, "Adding APR/GPR dev: %s\n", dev_name(&adev->dev));
 
 	ret = device_register(&adev->dev);
@@ -477,7 +513,6 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 		put_device(&adev->dev);
 	}
 
-out:
 	return ret;
 }
 
@@ -564,12 +599,8 @@ static int apr_remove_device(struct device *dev, void *svc_path)
 {
 	struct apr_device *adev = to_apr_device(dev);
 
-	if (svc_path && adev->service_path) {
-		if (!strcmp(adev->service_path, (char *)svc_path))
-			device_unregister(&adev->dev);
-	} else {
+	if (!svc_path || (adev->service_path && !strcmp(adev->service_path, svc_path)))
 		device_unregister(&adev->dev);
-	}
 
 	return 0;
 }
@@ -614,7 +645,6 @@ static int apr_probe(struct rpmsg_device *rpdev)
 		return ret;
 	}
 
-	dev_set_drvdata(dev, apr);
 	apr->ch = rpdev->ept;
 	apr->dev = dev;
 	apr->rxwq = create_singlethread_workqueue("qcom_apr_rx");
@@ -623,6 +653,9 @@ static int apr_probe(struct rpmsg_device *rpdev)
 		return -ENOMEM;
 	}
 	INIT_WORK(&apr->rx_work, apr_rxwq);
+	INIT_LIST_HEAD(&apr->rx_list);
+	spin_lock_init(&apr->svcs_lock);
+	idr_init(&apr->svcs_idr);
 
 	apr->pdr = pdr_handle_alloc(apr_pd_status, apr);
 	if (IS_ERR(apr->pdr)) {
@@ -631,10 +664,8 @@ static int apr_probe(struct rpmsg_device *rpdev)
 		goto destroy_wq;
 	}
 
-	INIT_LIST_HEAD(&apr->rx_list);
-	spin_lock_init(&apr->rx_lock);
-	spin_lock_init(&apr->svcs_lock);
-	idr_init(&apr->svcs_idr);
+	scoped_guard(spinlock_irqsave, &apr_rx_lock)
+		dev_set_drvdata(dev, apr);
 
 	ret = of_apr_add_pd_lookups(dev);
 	if (ret)
@@ -646,8 +677,12 @@ static int apr_probe(struct rpmsg_device *rpdev)
 
 handle_release:
 	pdr_handle_release(apr->pdr);
+	device_for_each_child(dev, NULL, apr_remove_device);
+	scoped_guard(spinlock_irqsave, &apr_rx_lock)
+		dev_set_drvdata(dev, NULL);
 destroy_wq:
 	destroy_workqueue(apr->rxwq);
+	idr_destroy(&apr->svcs_idr);
 	return ret;
 }
 
@@ -657,7 +692,10 @@ static void apr_remove(struct rpmsg_device *rpdev)
 
 	pdr_handle_release(apr->pdr);
 	device_for_each_child(&rpdev->dev, NULL, apr_remove_device);
+	scoped_guard(spinlock_irqsave, &apr_rx_lock)
+		dev_set_drvdata(&rpdev->dev, NULL);
 	destroy_workqueue(apr->rxwq);
+	idr_destroy(&apr->svcs_idr);
 }
 
 /*
