@@ -642,7 +642,7 @@ static bool sm8150_be_running(struct snd_soc_pcm_runtime *be)
 		if (!s)
 			continue;
 		guard(pcm_stream_lock_irqsave)(s);
-		if (be->dpcm[stream].be_start)
+		if (be->dpcm[stream].be_start || be->dpcm[stream].be_stop_pending)
 			return true;
 	}
 	return false;

@@ -497,6 +497,7 @@ struct wcd_slim_codec_dai_data {
 	struct slim_stream_config sconfig;
 	struct slim_stream_runtime *sruntime;
 	bool stream_prepared;
+	bool channels_enabled;
 };
 
 static const struct regmap_range_cfg wcd934x_ifc_ranges[] = {
@@ -1693,14 +1694,21 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
 
 static int wcd934x_slim_stop(struct wcd_slim_codec_dai_data *dai_data)
 {
-	int ret, err;
+	int ret;
 
 	if (!dai_data->stream_prepared)
 		return 0;
-	ret = slim_stream_disable(dai_data->sruntime);
-	err = slim_stream_unprepare(dai_data->sruntime);
+	if (dai_data->channels_enabled) {
+		ret = slim_stream_disable(dai_data->sruntime);
+		if (ret)
+			return ret;
+		dai_data->channels_enabled = false;
+	}
+	ret = slim_stream_unprepare(dai_data->sruntime);
+	if (ret)
+		return ret;
 	dai_data->stream_prepared = false;
-	return ret ?: err;
+	return 0;
 }
 
 static int wcd934x_slim_stream_cleanup(struct wcd_slim_codec_dai_data *dai_data)
@@ -1724,6 +1732,10 @@ static int wcd934x_slim_stream_cleanup(struct wcd_slim_codec_dai_data *dai_data)
 	 * reconfiguration messages on normal hw_free() paths.
 	 */
 	ret = wcd934x_slim_stop(dai_data);
+	if (ret && dai_data->channels_enabled)
+		slim_stream_unprepare(dai_data->sruntime);
+	dai_data->stream_prepared = false;
+	dai_data->channels_enabled = false;
 	slim_stream_free(dai_data->sruntime);
 	dai_data->sruntime = NULL;
 	return ret;
@@ -1940,16 +1952,20 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		if (dai_data->sruntime == NULL || IS_ERR(dai_data->sruntime))
 			return -EINVAL;
+		ret = wcd934x_slim_stop(dai_data);
+		if (ret)
+			return ret;
 		cfg = &dai_data->sconfig;
 		ret = slim_stream_prepare(dai_data->sruntime, cfg);
 		if (ret)
 			return ret;
+		dai_data->stream_prepared = true;
 		ret = slim_stream_enable(dai_data->sruntime);
 		if (ret) {
-			slim_stream_unprepare(dai_data->sruntime);
+			wcd934x_slim_stop(dai_data);
 			return ret;
 		}
-		dai_data->stream_prepared = true;
+		dai_data->channels_enabled = true;
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:

@@ -104,6 +104,7 @@ struct snd_soc_dpcm_runtime {
 
 	int be_start; /* refcount protected by BE stream pcm lock */
 	int be_pause; /* refcount protected by BE stream pcm lock */
+	bool be_stop_pending; /* last hardware stop could not be confirmed */
 };
 
 #define for_each_dpcm_fe(be, stream, _dpcm)				\

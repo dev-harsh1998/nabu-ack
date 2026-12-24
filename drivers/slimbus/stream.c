@@ -150,12 +150,18 @@ static int slim_disconnect_port(struct slim_stream_runtime *stream,
 	struct slim_val_inf msg = {0, 1, NULL, wbuf, NULL};
 	u8 mc = SLIM_MSG_MC_DISCONNECT_PORT;
 	DEFINE_SLIM_LDEST_TXN(txn, mc, 5, stream->dev->laddr, &msg);
+	int ret;
 
+	if (port->state == SLIM_PORT_DISCONNECTED)
+		return 0;
 	wbuf[0] = port->id;
+	ret = slim_do_transfer(sdev->ctrl, &txn);
+	if (ret)
+		return ret;
 	port->ch.state = SLIM_CH_STATE_DISCONNECTED;
 	port->state = SLIM_PORT_DISCONNECTED;
 
-	return slim_do_transfer(sdev->ctrl, &txn);
+	return 0;
 }
 
 static int slim_deactivate_remove_channel(struct slim_stream_runtime *stream,
@@ -208,10 +214,8 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 	struct slim_port *port;
 	int num_ports, i, port_id, prrate, ret;
 
-	if (rt->ports) {
-		dev_err(&rt->dev->dev, "Stream already Prepared\n");
-		return -EINVAL;
-	}
+	if (rt->ports)
+		return -EBUSY;
 
 	num_ports = hweight32(cfg->port_mask);
 	if (!num_ports || num_ports > cfg->ch_count || !cfg->chs || !cfg->rate ||
@@ -264,7 +268,11 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 		if (ret) {
 			/* The last connect may have succeeded before timing out. */
 			rt->num_ports = i + 1;
-			slim_stream_unprepare(rt);
+			if (slim_stream_unprepare(rt)) {
+				kfree(rt->ports);
+				rt->ports = NULL;
+				rt->num_ports = 0;
+			}
 			return ret;
 		}
 		i++;
@@ -469,11 +477,13 @@ int slim_stream_unprepare(struct slim_stream_runtime *stream)
 			ret = err;
 	}
 
+	if (ret)
+		return ret;
 	kfree(stream->ports);
 	stream->ports = NULL;
 	stream->num_ports = 0;
 
-	return ret;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(slim_stream_unprepare);
 

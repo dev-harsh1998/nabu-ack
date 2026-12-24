@@ -1691,6 +1691,9 @@ void dpcm_be_dai_stop(struct snd_soc_pcm_runtime *fe, int stream,
 		}
 
 		__soc_pcm_close(be, be_substream);
+		be->dpcm[stream].be_stop_pending = false;
+		be->dpcm[stream].be_start = 0;
+		be->dpcm[stream].be_pause = 0;
 		be_substream->runtime = NULL;
 		be->dpcm[stream].state = SND_SOC_DPCM_STATE_CLOSE;
 	}
@@ -2067,11 +2070,12 @@ void dpcm_be_dai_hw_free(struct snd_soc_pcm_runtime *fe, int stream)
 		if (be->dpcm[stream].users > 1)
 			continue;
 
-		if ((be->dpcm[stream].state != SND_SOC_DPCM_STATE_HW_PARAMS) &&
-		    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_PREPARE) &&
-		    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_PAUSED) &&
-		    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_STOP) &&
-		    (be->dpcm[stream].state != SND_SOC_DPCM_STATE_SUSPEND))
+		if (!be->dpcm[stream].be_stop_pending &&
+		    be->dpcm[stream].state != SND_SOC_DPCM_STATE_HW_PARAMS &&
+		    be->dpcm[stream].state != SND_SOC_DPCM_STATE_PREPARE &&
+		    be->dpcm[stream].state != SND_SOC_DPCM_STATE_PAUSED &&
+		    be->dpcm[stream].state != SND_SOC_DPCM_STATE_STOP &&
+		    be->dpcm[stream].state != SND_SOC_DPCM_STATE_SUSPEND)
 			continue;
 
 		dev_dbg(be->dev, "ASoC: hw_free BE %s\n",
@@ -2079,6 +2083,7 @@ void dpcm_be_dai_hw_free(struct snd_soc_pcm_runtime *fe, int stream)
 
 		__soc_pcm_hw_free(be, be_substream);
 
+		be->dpcm[stream].be_stop_pending = false;
 		be->dpcm[stream].state = SND_SOC_DPCM_STATE_HW_FREE;
 	}
 }
@@ -2209,8 +2214,7 @@ out:
 }
 
 /* A shared BE can have running, paused and suspended users at once.
- * Account for this link only, and update counts after the hardware
- * transition succeeds. Called with the BE stream lock held.
+ * Account for this link only. Called with the BE stream lock held.
  */
 static int dpcm_be_trigger_one(struct snd_soc_dpcm *dpcm,
 			       struct snd_pcm_substream *s, int cmd)
@@ -2223,6 +2227,19 @@ static int dpcm_be_trigger_one(struct snd_soc_dpcm *dpcm,
 	int start = be->be_start - running;
 	int pause = be->be_pause - paused;
 	int trigger = -1, ret;
+
+	/* ALSA commits STOP and SUSPEND even if the driver failed. The last
+	 * user has gone, but part of the hardware may still be active. Retry
+	 * the stop before interpreting a later START as a shared reference.
+	 */
+	if (be->be_stop_pending) {
+		ret = soc_pcm_trigger(s, SNDRV_PCM_TRIGGER_STOP);
+		if (ret)
+			return ret;
+		be->be_stop_pending = false;
+		be->state = SND_SOC_DPCM_STATE_STOP;
+		state = be->state;
+	}
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -2287,8 +2304,15 @@ static int dpcm_be_trigger_one(struct snd_soc_dpcm *dpcm,
 
 	if (trigger >= 0) {
 		ret = soc_pcm_trigger(s, trigger);
-		if (ret)
+		if (ret) {
+			if (cmd == SNDRV_PCM_TRIGGER_STOP || cmd == SNDRV_PCM_TRIGGER_SUSPEND) {
+				be->be_stop_pending = true;
+				be->be_start = start;
+				be->be_pause = pause;
+				dpcm->trigger_state = next;
+			}
 			return ret;
+		}
 	}
 	be->be_start = start;
 	be->be_pause = pause;
@@ -2473,7 +2497,7 @@ static int dpcm_fe_dai_do_trigger(struct snd_pcm_substream *substream, int cmd)
 		break;
 	}
 
-	if (ret < 0)
+	if (ret < 0 && cmd != SNDRV_PCM_TRIGGER_STOP && cmd != SNDRV_PCM_TRIGGER_SUSPEND)
 		goto out;
 
 	switch (cmd) {
