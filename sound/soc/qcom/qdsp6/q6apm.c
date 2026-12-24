@@ -45,12 +45,12 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
 
 	mutex_lock(&apm->lock);
 	graph = idr_find(&apm->graph_idr, graph_id);
+	if (graph && !kref_get_unless_zero(&graph->refcount))
+		graph = ERR_PTR(-EBUSY);
 	mutex_unlock(&apm->lock);
 
-	if (graph) {
-		kref_get(&graph->refcount);
+	if (graph)
 		return graph;
-	}
 
 	info = idr_find(&apm->graph_info_idr, graph_id);
 
@@ -73,6 +73,7 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
 		return ERR_CAST(err);
 	}
 
+	kref_init(&graph->refcount);
 	mutex_lock(&apm->lock);
 	id = idr_alloc(&apm->graph_idr, graph, graph_id, graph_id + 1, GFP_KERNEL);
 	if (id < 0) {
@@ -83,8 +84,6 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
 		return ERR_PTR(id);
 	}
 	mutex_unlock(&apm->lock);
-
-	kref_init(&graph->refcount);
 
 	q6apm_send_cmd_sync(apm, graph->graph, 0);
 
@@ -217,6 +216,9 @@ int q6apm_map_memory_regions(struct q6apm_graph *graph, unsigned int dir, phys_a
 	struct audio_buffer *buf;
 	int cnt;
 	int rc;
+
+	if (!period_sz || !periods)
+		return -EINVAL;
 
 	if (dir == SNDRV_PCM_STREAM_PLAYBACK)
 		data = &graph->rx_data;
@@ -435,6 +437,11 @@ int q6apm_write_async(struct q6apm_graph *graph, uint32_t len, uint32_t msw_ts,
 	write_buffer = (void *)pkt + GPR_HDR_SIZE;
 
 	mutex_lock(&graph->lock);
+	if (graph->rx_data.dsp_buf >= graph->rx_data.num_periods) {
+		mutex_unlock(&graph->lock);
+		kfree(pkt);
+		return -EINVAL;
+	}
 	ab = &graph->rx_data.buf[graph->rx_data.dsp_buf];
 
 	write_buffer->buf_addr_lsw = lower_32_bits(ab->phys);
@@ -478,6 +485,11 @@ int q6apm_read(struct q6apm_graph *graph)
 
 	mutex_lock(&graph->lock);
 	port = &graph->tx_data;
+	if (port->dsp_buf >= port->num_periods) {
+		mutex_unlock(&graph->lock);
+		kfree(pkt);
+		return -EINVAL;
+	}
 	ab = &port->buf[port->dsp_buf];
 
 	read_buffer->buf_addr_lsw = lower_32_bits(ab->phys);
@@ -529,11 +541,15 @@ static int graph_callback(struct gpr_resp_pkt *data, void *priv, int op)
 
 	switch (hdr->opcode) {
 	case DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2:
-		if (!graph->ar_graph)
-			break;
+		if (data->payload_size < (int)offsetofend(typeof(*done), status))
+			return -EINVAL;
 		client_event = APM_CLIENT_EVENT_DATA_WRITE_DONE;
 		mutex_lock(&graph->lock);
 		token = hdr->token & APM_WRITE_TOKEN_MASK;
+		if (token >= graph->rx_data.num_periods) {
+			mutex_unlock(&graph->lock);
+			break;
+		}
 
 		done = data->payload;
 		phys = graph->rx_data.buf[token].phys;
@@ -553,6 +569,8 @@ static int graph_callback(struct gpr_resp_pkt *data, void *priv, int op)
 
 		break;
 	case APM_CMD_RSP_SHARED_MEM_MAP_REGIONS:
+		if (data->payload_size < (int)sizeof(*rsp))
+			return -EINVAL;
 		graph->result.opcode = hdr->opcode;
 		graph->result.status = 0;
 		rsp = data->payload;
@@ -565,10 +583,14 @@ static int graph_callback(struct gpr_resp_pkt *data, void *priv, int op)
 		wake_up(&graph->cmd_wait);
 		break;
 	case DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_V2:
-		if (!graph->ar_graph)
-			break;
+		if (data->payload_size < (int)offsetofend(typeof(*rd_done), buf_addr_msw))
+			return -EINVAL;
 		client_event = APM_CLIENT_EVENT_DATA_READ_DONE;
 		mutex_lock(&graph->lock);
+		if (hdr->token >= graph->tx_data.num_periods) {
+			mutex_unlock(&graph->lock);
+			break;
+		}
 		rd_done = data->payload;
 		phys = graph->tx_data.buf[hdr->token].phys;
 		mutex_unlock(&graph->lock);
@@ -672,11 +694,10 @@ EXPORT_SYMBOL_GPL(q6apm_graph_open);
 
 int q6apm_graph_close(struct q6apm_graph *graph)
 {
-	struct audioreach_graph *ar_graph = graph->ar_graph;
-
-	graph->ar_graph = NULL;
-	kref_put(&ar_graph->refcount, q6apm_put_audioreach_graph);
+	/* An in-flight port callback can still requeue through ar_graph. */
 	gpr_free_port(graph->port);
+	kref_put(&graph->ar_graph->refcount, q6apm_put_audioreach_graph);
+	audioreach_graph_free_buf(graph);
 	kfree(graph);
 
 	return 0;
