@@ -1222,6 +1222,7 @@ int snd_soc_pcm_component_trigger(struct snd_pcm_substream *substream,
 	int i, r, ret = 0;
 
 	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_DRAIN:
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
@@ -1229,7 +1230,8 @@ int snd_soc_pcm_component_trigger(struct snd_pcm_substream *substream,
 			ret = soc_component_trigger(component, substream, cmd);
 			if (ret < 0)
 				break;
-			soc_component_mark_push(component, substream, trigger);
+			if (cmd != SNDRV_PCM_TRIGGER_DRAIN)
+				soc_component_mark_push(component, substream, trigger);
 		}
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:

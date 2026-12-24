@@ -1191,6 +1191,12 @@ static int soc_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 	int rollback = 0;
 	int start = 0, stop = 0;
 
+	/* Only PCMs advertising DRAIN_TRIGGER get this notification. The
+	 * platform may have a short final buffer; the DAIs are already running.
+	 */
+	if (cmd == SNDRV_PCM_TRIGGER_DRAIN)
+		return snd_soc_pcm_component_trigger(substream, cmd, 0);
+
 	/*
 	 * select START/STOP sequence
 	 */
