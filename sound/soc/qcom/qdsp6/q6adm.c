@@ -565,7 +565,6 @@ static int q6adm_probe(struct apr_device *adev)
 
 	adm->apr = adev;
 	adm->dev = dev;
-	q6core_get_svc_api_info(adev->svc_id, &adm->ainfo);
 	mutex_init(&adm->lock);
 	init_completion(&adm->cmd_done);
 

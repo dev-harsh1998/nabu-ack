@@ -2010,8 +2010,6 @@ static int q6asm_probe(struct apr_device *adev)
 	if (!q6asm)
 		return -ENOMEM;
 
-	q6core_get_svc_api_info(adev->svc_id, &q6asm->ainfo);
-
 	q6asm->dev = dev;
 	q6asm->adev = adev;
 	spin_lock_init(&q6asm->slock);

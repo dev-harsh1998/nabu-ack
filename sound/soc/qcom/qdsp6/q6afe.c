@@ -1898,7 +1898,6 @@ static int q6afe_probe(struct apr_device *adev)
 	if (!afe)
 		return -ENOMEM;
 
-	q6core_get_svc_api_info(adev->svc_id, &afe->ainfo);
 	afe->apr = adev;
 	mutex_init(&afe->lock);
 	spin_lock_init(&afe->cmd_lock);
