@@ -225,6 +225,13 @@ struct asm_data_cmd_write_v2 {
 	u32 flags;
 } __packed;
 
+struct asm_data_event_write_done_v2 {
+	u32 buf_addr_lsw;
+	u32 buf_addr_msw;
+	u32 mem_map_handle;
+	u32 status;
+} __packed;
+
 struct asm_stream_cmd_open_write_v3 {
 	uint32_t mode_flags;
 	uint16_t sink_endpointype;
@@ -269,6 +276,7 @@ struct audio_client {
 	struct mutex cmd_lock;
 	spinlock_t lock;
 	struct kref refcount;
+	struct completion released;
 	/* idx:1 out port, 0: in port */
 	struct audio_port_data port[2];
 	struct completion cmd_done;
@@ -358,8 +366,7 @@ cancel:
 	return rc;
 }
 
-static int __q6asm_memory_unmap(struct audio_client *ac,
-				phys_addr_t buf_add, int dir)
+static int __q6asm_memory_unmap(struct audio_client *ac, int dir)
 {
 	struct avs_cmd_shared_mem_unmap_regions *mem_unmap;
 	struct apr_pkt *pkt;
@@ -389,28 +396,22 @@ static int __q6asm_memory_unmap(struct audio_client *ac,
 	mem_unmap->mem_map_handle = ac->port[dir].mem_map_handle;
 
 	rc = q6asm_ac_send_cmd_sync(ac, pkt);
-	if (rc < 0) {
-		kfree(pkt);
-		return rc;
-	}
-
-	ac->port[dir].mem_map_handle = 0;
-
 	kfree(pkt);
-	return 0;
+	return rc;
 }
 
 
 static void q6asm_audio_client_free_buf(struct audio_client *ac,
 					struct audio_port_data *port)
 {
+	struct audio_buffer *buf;
 	unsigned long flags;
 
 	spin_lock_irqsave(&ac->lock, flags);
-	port->num_periods = 0;
+	buf = port->buf;
+	*port = (struct audio_port_data) {};
 	spin_unlock_irqrestore(&ac->lock, flags);
-	kfree(port->buf);
-	port->buf = NULL;
+	kfree(buf);
 }
 
 /**
@@ -423,30 +424,18 @@ static void q6asm_audio_client_free_buf(struct audio_client *ac,
  */
 int q6asm_unmap_memory_regions(unsigned int dir, struct audio_client *ac)
 {
-	struct audio_port_data *port;
-	int cnt = 0;
-	int rc = 0;
+	struct audio_port_data *port = &ac->port[dir];
+	int rc;
 
-	port = &ac->port[dir];
-	if (!port->buf) {
-		rc = -EINVAL;
-		goto err;
-	}
+	if (!port->buf)
+		return -EINVAL;
 
-	cnt = port->num_periods - 1;
-	if (cnt >= 0) {
-		rc = __q6asm_memory_unmap(ac, port->buf[dir].phys, dir);
-		if (rc < 0) {
-			dev_err(ac->dev, "%s: Memory_unmap_regions failed %d\n",
-				__func__, rc);
-			goto err;
-		}
-	}
+	rc = __q6asm_memory_unmap(ac, dir);
+	if (rc < 0)
+		return rc;
 
 	q6asm_audio_client_free_buf(ac, port);
-
-err:
-	return rc;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(q6asm_unmap_memory_regions);
 
@@ -536,11 +525,14 @@ int q6asm_map_memory_regions(unsigned int dir, struct audio_client *ac,
 	int cnt;
 	int rc;
 
+	if (!periods || !period_sz)
+		return -EINVAL;
+
 	spin_lock_irqsave(&ac->lock, flags);
 	if (ac->port[dir].buf) {
 		dev_err(ac->dev, "Buffer already allocated\n");
 		spin_unlock_irqrestore(&ac->lock, flags);
-		return 0;
+		return -EBUSY;
 	}
 
 	buf = kcalloc(periods, sizeof(*buf), GFP_ATOMIC);
@@ -577,28 +569,32 @@ EXPORT_SYMBOL_GPL(q6asm_map_memory_regions);
 
 static void q6asm_audio_client_release(struct kref *ref)
 {
-	struct audio_client *ac;
-	struct q6asm *a;
-	unsigned long flags;
+	struct audio_client *ac = container_of(ref, struct audio_client, refcount);
 
-	ac = container_of(ref, struct audio_client, refcount);
-	a = ac->q6asm;
-
-	spin_lock_irqsave(&a->slock, flags);
-	a->session[ac->session] = NULL;
-	spin_unlock_irqrestore(&a->slock, flags);
-
-	kfree(ac);
+	complete(&ac->released);
 }
 
 /**
- * q6asm_audio_client_free() - Freee allocated audio client
+ * q6asm_audio_client_free() - Unregister a client and drain its APR callbacks
  *
  * @ac: audio client to free
  */
 void q6asm_audio_client_free(struct audio_client *ac)
 {
+	struct q6asm *a = ac->q6asm;
+	unsigned long flags;
+
+	/* After returning the DAI may immediately free ac->priv. */
+	spin_lock_irqsave(&a->slock, flags);
+	a->session[ac->session] = NULL;
+	spin_unlock_irqrestore(&a->slock, flags);
+
 	kref_put(&ac->refcount, q6asm_audio_client_release);
+	wait_for_completion(&ac->released);
+	/* An unmap error may have left the host-side descriptors allocated. */
+	kfree(ac->port[SNDRV_PCM_STREAM_PLAYBACK].buf);
+	kfree(ac->port[SNDRV_PCM_STREAM_CAPTURE].buf);
+	kfree(ac);
 }
 EXPORT_SYMBOL_GPL(q6asm_audio_client_free);
 
@@ -701,24 +697,26 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 	case ASM_DATA_EVENT_WRITE_DONE_V2:
 		client_event = ASM_CLIENT_EVENT_DATA_WRITE_DONE;
 		if (ac->io_mode & ASM_SYNC_IO_MODE) {
+			struct asm_data_event_write_done_v2 *done = data->payload;
 			phys_addr_t phys;
 			unsigned long flags;
-			int token = hdr->token & ASM_WRITE_TOKEN_MASK;
+			u32 token = hdr->token & ASM_WRITE_TOKEN_MASK;
 
 			spin_lock_irqsave(&ac->lock, flags);
 
-			port =  &ac->port[SNDRV_PCM_STREAM_PLAYBACK];
+			port = &ac->port[SNDRV_PCM_STREAM_PLAYBACK];
 
-			if (!port->buf) {
+			if (!port->buf || token >= port->num_periods ||
+			    data->payload_size < (int)sizeof(*done) ||
+			    done->mem_map_handle != port->mem_map_handle) {
 				spin_unlock_irqrestore(&ac->lock, flags);
-				ret = 0;
 				goto done;
 			}
 
 			phys = port->buf[token].phys;
 
-			if (lower_32_bits(phys) != result->opcode ||
-			    upper_32_bits(phys) != result->status) {
+			if (lower_32_bits(phys) != done->buf_addr_lsw ||
+			    upper_32_bits(phys) != done->buf_addr_msw) {
 				dev_err(ac->dev, "Expected addr %pa\n",
 					&port->buf[token].phys);
 				spin_unlock_irqrestore(&ac->lock, flags);
@@ -737,7 +735,8 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 
 			spin_lock_irqsave(&ac->lock, flags);
 			port =  &ac->port[SNDRV_PCM_STREAM_CAPTURE];
-			if (!port->buf) {
+			if (!port->buf || hdr->token >= port->num_periods ||
+			    data->payload_size < (int)sizeof(*done)) {
 				spin_unlock_irqrestore(&ac->lock, flags);
 				ret = 0;
 				goto done;
@@ -870,19 +869,13 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 	struct audio_client *ac;
 	unsigned long flags;
 
-	ac = q6asm_get_audio_client(a, session_id + 1);
-	if (ac) {
-		dev_err(dev, "Audio Client already active\n");
-		return ac;
-	}
+	if (session_id < 0 || session_id >= MAX_SESSIONS)
+		return ERR_PTR(-EINVAL);
 
 	ac = kzalloc(sizeof(*ac), GFP_KERNEL);
 	if (!ac)
 		return ERR_PTR(-ENOMEM);
 
-	spin_lock_irqsave(&a->slock, flags);
-	a->session[session_id + 1] = ac;
-	spin_unlock_irqrestore(&a->slock, flags);
 	ac->session = session_id + 1;
 	ac->cb = cb;
 	ac->dev = dev;
@@ -893,9 +886,20 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 	ac->adev = a->adev;
 	kref_init(&ac->refcount);
 
+	init_completion(&ac->released);
 	init_completion(&ac->cmd_done);
 	mutex_init(&ac->cmd_lock);
 	spin_lock_init(&ac->lock);
+
+	/* A session has exactly one DAI callback and private data owner. */
+	spin_lock_irqsave(&a->slock, flags);
+	if (a->session[ac->session]) {
+		spin_unlock_irqrestore(&a->slock, flags);
+		kfree(ac);
+		return ERR_PTR(-EBUSY);
+	}
+	a->session[ac->session] = ac;
+	spin_unlock_irqrestore(&a->slock, flags);
 
 	return ac;
 }
@@ -1458,6 +1462,10 @@ int q6asm_read(struct audio_client *ac, uint32_t stream_id)
 
 	spin_lock_irqsave(&ac->lock, flags);
 	port = &ac->port[SNDRV_PCM_STREAM_CAPTURE];
+	if (!port->mem_map_handle || port->dsp_buf >= port->num_periods) {
+		rc = -EINVAL;
+		goto unlock;
+	}
 	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, false, stream_id);
 	ab = &port->buf[port->dsp_buf];
 	pkt->hdr.opcode = ASM_DATA_CMD_READ_V2;
@@ -1469,18 +1477,15 @@ int q6asm_read(struct audio_client *ac, uint32_t stream_id)
 	read->seq_id = port->dsp_buf;
 	pkt->hdr.token = port->dsp_buf;
 
-	port->dsp_buf++;
-
-	if (port->dsp_buf >= port->num_periods)
-		port->dsp_buf = 0;
-
-	spin_unlock_irqrestore(&ac->lock, flags);
 	rc = apr_send_pkt(ac->adev, pkt);
-	if (rc == pkt_size)
+	if (rc == pkt_size) {
+		if (++port->dsp_buf == port->num_periods)
+			port->dsp_buf = 0;
 		rc = 0;
-	else
-		pr_err("read op[0x%x]rc[%d]\n", pkt->hdr.opcode, rc);
+	}
 
+unlock:
+	spin_unlock_irqrestore(&ac->lock, flags);
 	kfree(pkt);
 	return rc;
 }
@@ -1580,6 +1585,11 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 
 	spin_lock_irqsave(&ac->lock, flags);
 	port = &ac->port[SNDRV_PCM_STREAM_PLAYBACK];
+	if (!port->mem_map_handle || port->dsp_buf >= port->num_periods ||
+	    len > port->buf[port->dsp_buf].size) {
+		rc = -EINVAL;
+		goto unlock;
+	}
 	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, false, stream_id);
 
 	ab = &port->buf[port->dsp_buf];
@@ -1596,16 +1606,15 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 
 	write->flags = wflags;
 
-	port->dsp_buf++;
-
-	if (port->dsp_buf >= port->num_periods)
-		port->dsp_buf = 0;
-
-	spin_unlock_irqrestore(&ac->lock, flags);
 	rc = apr_send_pkt(ac->adev, pkt);
-	if (rc == pkt_size)
+	if (rc == pkt_size) {
+		if (++port->dsp_buf == port->num_periods)
+			port->dsp_buf = 0;
 		rc = 0;
+	}
 
+unlock:
+	spin_unlock_irqrestore(&ac->lock, flags);
 	kfree(pkt);
 	return rc;
 }

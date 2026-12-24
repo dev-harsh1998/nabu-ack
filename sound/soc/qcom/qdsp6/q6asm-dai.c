@@ -681,6 +681,7 @@ static int q6asm_dai_compr_open(struct snd_soc_component *component,
 	prtd->stream_id = 1;
 
 	prtd->cstream = stream;
+	spin_lock_init(&prtd->lock);
 	prtd->audio_client = q6asm_audio_client_alloc(dev,
 					(q6asm_cb)compress_event_handler,
 					prtd, stream_id, LEGACY_PCM_MODE);
@@ -705,7 +706,6 @@ static int q6asm_dai_compr_open(struct snd_soc_component *component,
 		prtd->phys = prtd->dma_buffer.addr | (pdata->sid << 32);
 
 	snd_compr_set_runtime_buffer(stream, &prtd->dma_buffer);
-	spin_lock_init(&prtd->lock);
 	runtime->private_data = prtd;
 
 	return 0;
@@ -738,9 +738,9 @@ static int q6asm_dai_compr_free(struct snd_soc_component *component,
 			q6asm_unmap_memory_regions(stream->direction,
 					   prtd->audio_client);
 		}
-		snd_dma_free_pages(&prtd->dma_buffer);
 		q6asm_audio_client_free(prtd->audio_client);
 		prtd->audio_client = NULL;
+		snd_dma_free_pages(&prtd->dma_buffer);
 	}
 	q6routing_stream_close(rtd->dai_link->id, stream->direction);
 	kfree(prtd);
