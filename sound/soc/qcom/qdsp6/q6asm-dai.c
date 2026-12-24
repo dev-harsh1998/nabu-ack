@@ -99,6 +99,7 @@ static const struct snd_pcm_hardware q6asm_dai_hardware_capture = {
 	.info =                 (SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_BATCH |
 				SNDRV_PCM_INFO_BLOCK_TRANSFER |
 				SNDRV_PCM_INFO_MMAP_VALID |
+				SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR |
 				SNDRV_PCM_INFO_INTERLEAVED |
 				SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME),
 	.formats =              (SNDRV_PCM_FMTBIT_S16_LE |
@@ -206,7 +207,7 @@ static void q6asm_capture_s24(__le32 *samples, unsigned int count)
  * high-aligned to S24_LE conversion; 16-bit samples arrive right-justified.
  * The token identifies which ring-buffer period the DSP filled, so bounds
  * are checked against the fixed buffer before touching it. Keep the stream
- * lock through conversion, pointer update, notification and resubmission.
+ * lock through conversion, pointer update and notification.
  */
 static bool q6asm_capture_period(struct q6asm_dai_rtd *prtd, u32 token)
 {
@@ -290,6 +291,32 @@ static int q6asm_queue_playback(struct q6asm_dai_rtd *prtd)
 	return 0;
 }
 
+/* READ_DONE makes a slot available to the application. The DSP can
+ * reuse it only after the application has consumed the entire period.
+ * Count completions held over a pause as still outstanding until the
+ * corresponding hardware pointer advance.
+ */
+static int q6asm_queue_capture(struct q6asm_dai_rtd *prtd)
+{
+	struct snd_pcm_substream *substream = prtd->substream;
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	snd_pcm_uframes_t avail;
+
+	if (!prtd->pcm_ready || !snd_pcm_running(substream))
+		return 0;
+
+	avail = snd_pcm_capture_hw_avail(runtime);
+	if (avail > runtime->buffer_size || avail < prtd->queued_frames)
+		return -EPIPE;
+
+	while (avail - prtd->queued_frames >= runtime->period_size) {
+		if (q6asm_read(prtd->audio_client, prtd->stream_id) < 0)
+			return -EPIPE;
+		prtd->queued_frames += runtime->period_size;
+	}
+	return 0;
+}
+
 static void event_handler(u32 opcode, u32 token, void *payload, void *priv)
 {
 	struct q6asm_dai_rtd *prtd = priv;
@@ -319,8 +346,7 @@ static void event_handler(u32 opcode, u32 token, void *payload, void *priv)
 	case ASM_CLIENT_EVENT_DATA_READ_DONE:
 		if (token != prtd->next_period || prtd->completed_periods >= prtd->periods)
 			goto xrun;
-		if (playback &&
-		    prtd->completed_periods * runtime->period_size >= prtd->queued_frames)
+		if (prtd->completed_periods * runtime->period_size >= prtd->queued_frames)
 			goto xrun;
 		if (!playback) {
 			if (token >= ARRAY_SIZE(prtd->reads) || !payload)
@@ -343,23 +369,20 @@ static void event_handler(u32 opcode, u32 token, void *payload, void *priv)
 	while (prtd->pcm_ready && prtd->completed_periods && snd_pcm_running(substream)) {
 		snd_pcm_uframes_t frames = runtime->period_size;
 
-		if (playback) {
+		if (playback)
 			frames = min(prtd->queued_frames, frames);
-			prtd->queued_frames -= frames;
-		} else if (!prtd->pcm_count ||
-			   !q6asm_capture_period(prtd, prtd->pcm_irq_pos / prtd->pcm_count)) {
+		else if (!prtd->pcm_count ||
+			 !q6asm_capture_period(prtd, prtd->pcm_irq_pos / prtd->pcm_count))
 			goto xrun;
-		}
+		prtd->queued_frames -= frames;
 		prtd->completed_periods--;
 		prtd->pcm_irq_pos += frames_to_bytes(runtime, frames);
 		if (prtd->pcm_irq_pos >= prtd->pcm_size)
 			prtd->pcm_irq_pos = 0;
 		snd_pcm_period_elapsed_under_stream_lock(substream);
-		if (!playback && prtd->pcm_ready && snd_pcm_running(substream) &&
-		    q6asm_read(prtd->audio_client, prtd->stream_id) < 0)
-			goto xrun;
 	}
-	if (playback && opcode == ASM_CLIENT_EVENT_CMD_RUN_DONE && q6asm_queue_playback(prtd))
+	if (opcode == ASM_CLIENT_EVENT_CMD_RUN_DONE &&
+	    (playback ? q6asm_queue_playback(prtd) : q6asm_queue_capture(prtd)))
 		goto xrun;
 	return;
 
@@ -506,6 +529,7 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 				ret = q6asm_read(prtd->audio_client, prtd->stream_id);
 				if (ret < 0)
 					goto teardown;
+				prtd->queued_frames += runtime->period_size;
 			}
 		}
 	}
@@ -545,8 +569,8 @@ static int q6asm_dai_ioctl(struct snd_soc_component *component,
 static int q6asm_dai_ack(struct snd_soc_component *component,
 			 struct snd_pcm_substream *substream)
 {
-	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
-		return 0;
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		return q6asm_queue_capture(substream->runtime->private_data);
 
 	return q6asm_queue_playback(substream->runtime->private_data);
 }
@@ -613,6 +637,8 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 	case SNDRV_PCM_TRIGGER_DRAIN:
 		return q6asm_queue_playback(prtd);
 	case SNDRV_PCM_TRIGGER_STOP:
+		if (!prtd->pcm_prepared)
+			return 0;
 		/* Keep the configured session for prepare/close, but prevent
 		 * late completions from advancing this or the next PCM ring.
 		 */
@@ -768,9 +794,17 @@ static int q6asm_dai_hw_params(struct snd_soc_component *component,
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	u64 bytes = (u64)params_periods(params) * params_period_bytes(params);
+	int ret;
 
 	if (!bytes || bytes > substream->dma_buffer.bytes || bytes != params_buffer_bytes(params))
 		return -EINVAL;
+
+	/* HW_PARAMS can replace a prepared ring without an intervening
+	 * HW_FREE. Revoke the previous DMA geometry before changing it.
+	 */
+	ret = q6asm_pcm_teardown(substream, false);
+	if (ret)
+		return ret;
 
 	prtd->pcm_size = params_buffer_bytes(params);
 	prtd->periods = params_periods(params);
