@@ -16,6 +16,7 @@
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/slimbus.h>
+#include <linux/wait.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
@@ -54,6 +55,7 @@
 #define WCD934X_SLIM_IRQ_OVERFLOW	BIT(0)
 #define WCD934X_SLIM_IRQ_UNDERFLOW	BIT(1)
 #define WCD934X_SLIM_IRQ_PORT_CLOSED	BIT(2)
+#define WCD934X_TX_CLOSE_TIMEOUT_MS	20
 
 #define WCD934X_MCLK_CLK_12P288MHZ	12288000
 #define WCD934X_MCLK_CLK_9P6MHZ		9600000
@@ -496,6 +498,7 @@ struct wcd_slim_codec_dai_data {
 	struct list_head slim_ch_list;
 	struct slim_stream_config sconfig;
 	struct slim_stream_runtime *sruntime;
+	atomic_long_t tx_pending;
 	bool stream_prepared;
 	bool channels_enabled;
 };
@@ -535,6 +538,7 @@ struct wcd934x_codec {
 	struct wcd934x_slim_ch rx_chs[WCD934X_RX_MAX];
 	struct wcd934x_slim_ch tx_chs[WCD934X_TX_MAX];
 	struct wcd_slim_codec_dai_data dai[NUM_CODEC_DAIS];
+	wait_queue_head_t tx_wait;
 	int rate;
 	u32 version;
 	u32 hph_mode;
@@ -1692,17 +1696,46 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
 	return 0;
 }
 
-static int wcd934x_slim_stop(struct wcd_slim_codec_dai_data *dai_data)
+static void wcd934x_wait_tx_close(struct wcd934x_codec *wcd,
+				  struct wcd_slim_codec_dai_data *dai_data)
 {
+	unsigned long pending;
+
+	if (wait_event_timeout(wcd->tx_wait, !atomic_long_read(&dai_data->tx_pending),
+			       msecs_to_jiffies(WCD934X_TX_CLOSE_TIMEOUT_MS)))
+		return;
+
+	/* An IRQ is a timing hint. Always require the manager disconnects. */
+	pending = atomic_long_xchg(&dai_data->tx_pending, 0);
+	if (pending)
+		dev_warn_ratelimited(wcd->dev, "TX close timeout, disconnecting ports %#lx\n",
+				     pending);
+}
+
+static int wcd934x_slim_stop(struct wcd934x_codec *wcd,
+			     struct wcd_slim_codec_dai_data *dai_data)
+{
+	const struct slim_stream_config *cfg = &dai_data->sconfig;
 	int ret;
 
 	if (!dai_data->stream_prepared)
 		return 0;
 	if (dai_data->channels_enabled) {
+		/*
+		 * The manager can acknowledge removal before the codec finishes
+		 * closing the group. Arm before removal so an early IRQ counts.
+		 */
+		if (cfg->direction == SNDRV_PCM_STREAM_CAPTURE)
+			atomic_long_set(&dai_data->tx_pending, cfg->port_mask);
 		ret = slim_stream_disable(dai_data->sruntime);
-		if (ret)
+		if (ret) {
+			atomic_long_set(&dai_data->tx_pending, 0);
 			return ret;
+		}
 		dai_data->channels_enabled = false;
+
+		if (cfg->direction == SNDRV_PCM_STREAM_CAPTURE)
+			wcd934x_wait_tx_close(wcd, dai_data);
 	}
 	ret = slim_stream_unprepare(dai_data->sruntime);
 	if (ret)
@@ -1711,7 +1744,8 @@ static int wcd934x_slim_stop(struct wcd_slim_codec_dai_data *dai_data)
 	return 0;
 }
 
-static int wcd934x_slim_stream_cleanup(struct wcd_slim_codec_dai_data *dai_data)
+static int wcd934x_slim_stream_cleanup(struct wcd934x_codec *wcd,
+				       struct wcd_slim_codec_dai_data *dai_data)
 {
 	int ret;
 
@@ -1731,7 +1765,7 @@ static int wcd934x_slim_stream_cleanup(struct wcd_slim_codec_dai_data *dai_data)
 	 * by hw_params but never started; this avoids redundant Slimbus manager
 	 * reconfiguration messages on normal hw_free() paths.
 	 */
-	ret = wcd934x_slim_stop(dai_data);
+	ret = wcd934x_slim_stop(wcd, dai_data);
 	if (ret && dai_data->channels_enabled)
 		slim_stream_unprepare(dai_data->sruntime);
 	dai_data->stream_prepared = false;
@@ -1751,7 +1785,7 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 	u16 payload = 0;
 	int ret, i, port_id;
 
-	ret = wcd934x_slim_stream_cleanup(dai_data);
+	ret = wcd934x_slim_stream_cleanup(wcd, dai_data);
 	if (ret)
 		return ret;
 
@@ -1938,7 +1972,23 @@ static int wcd934x_hw_free(struct snd_pcm_substream *substream,
 
 	dai_data = &wcd->dai[dai->id];
 
-	return wcd934x_slim_stream_cleanup(dai_data);
+	return wcd934x_slim_stream_cleanup(wcd, dai_data);
+}
+
+static int wcd934x_enable_tx_irqs(struct wcd934x_codec *wcd, unsigned long ports)
+{
+	unsigned int reg = WCD934X_SLIM_PGD_PORT_INT_TX_EN0;
+	int ret;
+
+	for (; ports; ports >>= 8, reg++) {
+		if (!(ports & 0xff))
+			continue;
+		ret = regmap_set_bits(wcd->if_regmap, reg, ports & 0xff);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
@@ -1959,17 +2009,23 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		if (dai_data->sruntime == NULL || IS_ERR(dai_data->sruntime))
 			return -EINVAL;
-		ret = wcd934x_slim_stop(dai_data);
+		ret = wcd934x_slim_stop(wcd, dai_data);
 		if (ret)
 			return ret;
 		cfg = &dai_data->sconfig;
+		if (cfg->direction == SNDRV_PCM_STREAM_CAPTURE) {
+			/* Pause can leave DAPM powered with a FIFO IRQ masked. */
+			ret = wcd934x_enable_tx_irqs(wcd, cfg->port_mask);
+			if (ret)
+				return ret;
+		}
 		ret = slim_stream_prepare(dai_data->sruntime, cfg);
 		if (ret)
 			return ret;
 		dai_data->stream_prepared = true;
 		ret = slim_stream_enable(dai_data->sruntime);
 		if (ret) {
-			wcd934x_slim_stop(dai_data);
+			wcd934x_slim_stop(wcd, dai_data);
 			return ret;
 		}
 		dai_data->channels_enabled = true;
@@ -1977,7 +2033,7 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		return wcd934x_slim_stop(dai_data);
+		return wcd934x_slim_stop(wcd, dai_data);
 	default:
 		break;
 	}
@@ -2324,15 +2380,14 @@ static irqreturn_t wcd934x_slim_irq_handler(int irq, void *data)
 {
 	struct wcd934x_codec *wcd = data;
 	unsigned long status = 0;
-	unsigned int i, j, port_id;
-	unsigned int val, int_val = 0;
+	unsigned int i, j, port_id, val;
 	irqreturn_t ret = IRQ_NONE;
 	bool tx;
-	unsigned short reg = 0;
 
 	for (i = WCD934X_SLIM_PGD_PORT_INT_STATUS_RX_0, j = 0;
 	     i <= WCD934X_SLIM_PGD_PORT_INT_STATUS_TX_1; i++, j++) {
-		regmap_read(wcd->if_regmap, i, &val);
+		if (regmap_read(wcd->if_regmap, i, &val))
+			continue;
 		status |= ((u32)val << (8 * j));
 	}
 
@@ -2345,17 +2400,9 @@ static irqreturn_t wcd934x_slim_irq_handler(int irq, void *data)
 			port_id = j - 16;
 		}
 
-		regmap_read(wcd->if_regmap,
-			    WCD934X_SLIM_PGD_PORT_INT_RX_SOURCE0 + j, &val);
-		if (val) {
-			if (!tx)
-				reg = WCD934X_SLIM_PGD_PORT_INT_EN0 +
-					(port_id / 8);
-			else
-				reg = WCD934X_SLIM_PGD_PORT_INT_TX_EN0 +
-					(port_id / 8);
-			regmap_read(wcd->if_regmap, reg, &int_val);
-		}
+		if (regmap_read(wcd->if_regmap,
+				WCD934X_SLIM_PGD_PORT_INT_RX_SOURCE0 + j, &val))
+			continue;
 
 		if (val & WCD934X_SLIM_IRQ_OVERFLOW)
 			dev_err_ratelimited(wcd->dev,
@@ -2367,22 +2414,9 @@ static irqreturn_t wcd934x_slim_irq_handler(int irq, void *data)
 					    "underflow error on %s port %d, value %x\n",
 					    (tx ? "TX" : "RX"), port_id, val);
 
-		if ((val & WCD934X_SLIM_IRQ_OVERFLOW) ||
-		    (val & WCD934X_SLIM_IRQ_UNDERFLOW)) {
-			if (!tx)
-				reg = WCD934X_SLIM_PGD_PORT_INT_EN0 +
-					(port_id / 8);
-			else
-				reg = WCD934X_SLIM_PGD_PORT_INT_TX_EN0 +
-					(port_id / 8);
-			regmap_read(
-				wcd->if_regmap, reg, &int_val);
-			if (int_val & (1 << (port_id % 8))) {
-				int_val = int_val ^ (1 << (port_id % 8));
-				regmap_write(wcd->if_regmap,
-					     reg, int_val);
-			}
-		}
+		if (val & (WCD934X_SLIM_IRQ_OVERFLOW | WCD934X_SLIM_IRQ_UNDERFLOW))
+			regmap_clear_bits(wcd->if_regmap, WCD934X_SLIM_PGD_PORT_INT_EN0 + j / 8,
+					  BIT(j % 8));
 
 		/* Port closure is a normal stream-stop notification. Keep
 		 * FIFO overflow/underflow reports above at error level.
@@ -2392,10 +2426,18 @@ static irqreturn_t wcd934x_slim_irq_handler(int irq, void *data)
 					    "Port Closed %s port %d, value %x\n",
 					    (tx ? "TX" : "RX"), port_id, val);
 
-		regmap_write(wcd->if_regmap,
-			     WCD934X_SLIM_PGD_PORT_INT_CLR_RX_0 + (j / 8),
-				BIT(j % 8));
+		if (regmap_write(wcd->if_regmap, WCD934X_SLIM_PGD_PORT_INT_CLR_RX_0 + j / 8,
+				 BIT(j % 8)))
+			continue;
 		ret = IRQ_HANDLED;
+		if (tx && (val & WCD934X_SLIM_IRQ_PORT_CLOSED)) {
+			for (i = 0; i < NUM_CODEC_DAIS; i++) {
+				atomic_long_t *pending = &wcd->dai[i].tx_pending;
+
+				if (atomic_long_fetch_andnot(BIT(port_id), pending) == BIT(port_id))
+					wake_up(&wcd->tx_wait);
+			}
+		}
 	}
 
 	return ret;
@@ -4203,7 +4245,6 @@ static void wcd934x_codec_enable_int_port(struct wcd_slim_codec_dai_data *dai,
 {
 	int port_num = 0;
 	unsigned short reg = 0;
-	unsigned int val = 0;
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
 	struct wcd934x_slim_ch *ch;
 
@@ -4216,10 +4257,7 @@ static void wcd934x_codec_enable_int_port(struct wcd_slim_codec_dai_data *dai,
 			reg = WCD934X_SLIM_PGD_PORT_INT_TX_EN0 + (port_num / 8);
 		}
 
-		regmap_read(wcd->if_regmap, reg, &val);
-		if (!(val & BIT(port_num % 8)))
-			regmap_write(wcd->if_regmap, reg,
-				     val | BIT(port_num % 8));
+		regmap_set_bits(wcd->if_regmap, reg, BIT(port_num % 8));
 	}
 }
 
@@ -5987,6 +6025,7 @@ static int wcd934x_codec_probe(struct platform_device *pdev)
 	wcd->regmap = data->regmap;
 	wcd->extclk = data->extclk;
 	wcd->sdev = to_slim_device(data->dev);
+	init_waitqueue_head(&wcd->tx_wait);
 	mutex_init(&wcd->sysclk_mutex);
 	mutex_init(&wcd->micb_lock);
 	wcd->common.dev = dev->parent;
