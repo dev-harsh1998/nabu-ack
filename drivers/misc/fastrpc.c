@@ -263,14 +263,20 @@ struct fastrpc_map {
 	struct dma_buf_attachment *attach;
 	u64 phys;
 	u64 size;
-	void *va;
 	u64 len;
-	u64 raddr;
 	u32 attr;
-	/* One process-lifetime reference for unanswered mapping requests. */
+	/* One process-lifetime reference for init or uncertain mappings. */
 	bool retained;
 	bool is_dma_handle;
 	struct kref refcount;
+};
+
+/* Each successful MEM_MAP owns one reference to the underlying DMA map. */
+struct fastrpc_mem_mapping {
+	struct list_head node;
+	struct fastrpc_map *map;
+	u64 raddr;
+	u64 len;
 };
 
 struct fastrpc_invoke_ctx {
@@ -367,6 +373,7 @@ struct fastrpc_device {
 struct fastrpc_user {
 	struct list_head user;
 	struct list_head maps;
+	struct list_head mem_maps;
 	struct list_head pending;
 	struct list_head interrupted;
 	struct list_head mmaps;
@@ -731,6 +738,7 @@ static void fastrpc_user_free(struct kref *ref)
 {
 	struct fastrpc_user *fl = container_of(ref, struct fastrpc_user, refcount);
 	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	struct fastrpc_mem_mapping *mapping, *next;
 	struct fastrpc_map *map, *m;
 	struct fastrpc_buf *buf, *b;
 	unsigned long flags;
@@ -740,8 +748,14 @@ static void fastrpc_user_free(struct kref *ref)
 	list_del_init(&fl->user);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
+	list_for_each_entry_safe(mapping, next, &fl->mem_maps, node) {
+		list_del(&mapping->node);
+		fastrpc_map_put(mapping->map);
+		kfree(mapping);
+	}
+
 	list_for_each_entry_safe(map, m, &fl->maps, node) {
-		/* A retained map may also have a normal explicit mapping. */
+		/* A retained map may also have a DSP handle reference. */
 		if (map->retained && kref_put(&map->refcount, fastrpc_free_map))
 			continue;
 		fastrpc_map_put(map);
@@ -1169,7 +1183,6 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 		err = -EINVAL;
 		goto get_err;
 	}
-	map->va = sg_virt(map->table->sgl);
 	map->len = len;
 
 	if (attr & FASTRPC_ATTR_SECUREMAP) {
@@ -1938,8 +1951,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, args, &unanswered);
 	if (!err || unanswered) {
 		fastrpc_keep_allocation(fl, imem);
-		if (unanswered)
-			fastrpc_keep_map(map);
+		fastrpc_keep_map(map);
 		goto out;
 	}
 	fastrpc_buf_free(imem);
@@ -2063,6 +2075,7 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 	INIT_LIST_HEAD(&fl->pending);
 	INIT_LIST_HEAD(&fl->interrupted);
 	INIT_LIST_HEAD(&fl->maps);
+	INIT_LIST_HEAD(&fl->mem_maps);
 	INIT_LIST_HEAD(&fl->mmaps);
 	INIT_LIST_HEAD(&fl->allocations);
 	INIT_LIST_HEAD(&fl->user);
@@ -2456,33 +2469,20 @@ err_assign:
 	return err;
 }
 
-static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_mem_unmap *req)
+/* The caller has exclusive ownership of this unpublished mapping. */
+static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl,
+				      struct fastrpc_mem_mapping *mapping, bool rollback)
 {
 	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
-	struct fastrpc_map *map = NULL, *iter, *m;
+	struct fastrpc_map *map = mapping->map;
 	struct fastrpc_mem_unmap_req_msg req_msg = { 0 };
-	int err = 0;
+	bool unanswered;
+	int err;
 	u32 sc;
-	struct device *dev = fl->sctx->dev;
-
-	spin_lock(&fl->lock);
-	list_for_each_entry_safe(iter, m, &fl->maps, node) {
-		if ((req->fd < 0 || iter->fd == req->fd) && (iter->raddr == req->vaddr)) {
-			map = iter;
-			break;
-		}
-	}
-
-	spin_unlock(&fl->lock);
-
-	if (!map) {
-		dev_err(dev, "map not in list\n");
-		return -EINVAL;
-	}
 
 	req_msg.client_id = fl->client_id;
-	req_msg.len = map->len;
-	req_msg.vaddrin = map->raddr;
+	req_msg.len = mapping->len;
+	req_msg.vaddrin = mapping->raddr;
 	req_msg.fd = map->fd;
 
 	args[0].ptr = (u64) (uintptr_t) &req_msg;
@@ -2490,24 +2490,43 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
 
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MEM_UNMAP, 1, 0);
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc,
-				      &args[0], NULL);
-	if (err) {
-		dev_err(dev, "unmmap\tpt fd = %d, 0x%09llx error\n",  map->fd, map->raddr);
+				      args, &unanswered);
+	if (!err) {
+		fastrpc_map_put(map);
+	} else if (unanswered || rollback) {
+		/* A late unmap can make this DSP address available for reuse. */
+		fastrpc_keep_map(map);
+	} else {
+		/* Only a definite failure leaves a known mapping to retry. */
+		spin_lock(&fl->lock);
+		list_add_tail(&mapping->node, &fl->mem_maps);
+		spin_unlock(&fl->lock);
 		return err;
 	}
-	fastrpc_map_put(map);
-
-	return 0;
+	kfree(mapping);
+	return err;
 }
 
 static int fastrpc_req_mem_unmap(struct fastrpc_user *fl, char __user *argp)
 {
+	struct fastrpc_mem_mapping *mapping;
 	struct fastrpc_mem_unmap req;
 
 	if (copy_from_user(&req, argp, sizeof(req)))
 		return -EFAULT;
 
-	return fastrpc_req_mem_unmap_impl(fl, &req);
+	spin_lock(&fl->lock);
+	list_for_each_entry(mapping, &fl->mem_maps, node) {
+		if (mapping->raddr != req.vaddr ||
+		    (req.fd >= 0 && mapping->map->fd != req.fd))
+			continue;
+
+		list_del(&mapping->node);
+		spin_unlock(&fl->lock);
+		return fastrpc_req_mem_unmap_impl(fl, mapping, false);
+	}
+	spin_unlock(&fl->lock);
+	return -EINVAL;
 }
 
 static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
@@ -2515,7 +2534,7 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 	struct fastrpc_invoke_args args[4] = { [0 ... 3] = { 0 } };
 	struct fastrpc_mem_map_req_msg req_msg = { 0 };
 	struct fastrpc_mmap_rsp_msg rsp_msg = { 0 };
-	struct fastrpc_mem_unmap req_unmap = { 0 };
+	struct fastrpc_mem_mapping *mapping;
 	struct fastrpc_phy_page pages = { 0 };
 	struct fastrpc_mem_map req;
 	struct device *dev = fl->sctx->dev;
@@ -2527,18 +2546,28 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 	if (copy_from_user(&req, argp, sizeof(req)))
 		return -EFAULT;
 
+	mapping = kzalloc_obj(*mapping);
+	if (!mapping)
+		return -ENOMEM;
+
 	/* create SMMU mapping */
 	err = fastrpc_map_create(fl, req.fd, req.length, 0, &map);
 	if (err) {
 		dev_err(dev, "failed to map buffer, fd = %d\n", req.fd);
-		return err;
+		goto free_mapping;
 	}
+	if (req.length > map->size) {
+		fastrpc_map_put(map);
+		err = -EINVAL;
+		goto free_mapping;
+	}
+	mapping->map = map;
+	mapping->len = req.length;
 
 	req_msg.client_id = fl->client_id;
 	req_msg.fd = req.fd;
 	req_msg.offset = req.offset;
 	req_msg.vaddrin = req.vaddrin;
-	map->va = (void *) (uintptr_t) req.vaddrin;
 	req_msg.flags = req.flags;
 	req_msg.num = sizeof(pages);
 	req_msg.data_len = 0;
@@ -2547,7 +2576,7 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 	args[0].length = sizeof(req_msg);
 
 	pages.addr = map->phys;
-	pages.size = map->len;
+	pages.size = mapping->len;
 
 	args[1].ptr = (u64) (uintptr_t) &pages;
 	args[1].length = sizeof(pages);
@@ -2562,31 +2591,31 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, args, &unanswered);
 	if (err) {
 		dev_err(dev, "mem mmap error, fd %d, vaddr %llx, size %lld\n",
-			req.fd, req.vaddrin, map->len);
+			req.fd, req.vaddrin, mapping->len);
 		/* If no reply arrived, keep the mapping on fl->maps. */
 		if (unanswered)
 			fastrpc_keep_map(map);
 		else
 			fastrpc_map_put(map);
-		return err;
+		goto free_mapping;
 	}
 
-	/* update the buffer to be able to deallocate the memory on the DSP */
-	map->raddr = rsp_msg.vaddr;
-
-	/* let the client know the address to use */
+	mapping->raddr = rsp_msg.vaddr;
 	req.vaddrout = rsp_msg.vaddr;
 
 	if (copy_to_user((void __user *)argp, &req, sizeof(req))) {
-		/* unmap the memory and release the buffer */
-		req_unmap.fd = req.fd;
-		req_unmap.vaddr = (uintptr_t) rsp_msg.vaddr;
-		req_unmap.length = map->len;
-		fastrpc_req_mem_unmap_impl(fl, &req_unmap);
+		fastrpc_req_mem_unmap_impl(fl, mapping, true);
 		return -EFAULT;
 	}
 
+	spin_lock(&fl->lock);
+	list_add_tail(&mapping->node, &fl->mem_maps);
+	spin_unlock(&fl->lock);
 	return 0;
+
+free_mapping:
+	kfree(mapping);
+	return err;
 }
 
 static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
