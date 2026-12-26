@@ -24,6 +24,7 @@
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/pdr.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <uapi/misc/fastrpc.h>
@@ -75,6 +76,7 @@
 #define INIT_FILE_NAMELEN_MAX (128)
 #define FASTRPC_DEVICE_NAME	"fastrpc"
 #define FASTRPC_ATTACH_PD_TIMEOUT	(15 * HZ)
+#define NABU_FASTRPC_RELEASE_MS		750
 
 /* Add memory to static PD pool, protection thru XPU */
 #define ADSP_MMAP_HEAP_ADDR  4
@@ -356,6 +358,7 @@ struct fastrpc_channel_ctx {
 	bool unsigned_support;
 	bool poll_mode_supported;
 	bool ctx_seq_supported;
+	bool nabu_quiesce;
 	const struct fastrpc_soc_data *soc_data;
 	struct device *dev;
 	bool sdsp_iova_workaround;
@@ -395,6 +398,9 @@ struct fastrpc_user {
 	bool release_pending;
 	unsigned int release_retries;
 	struct delayed_work release_work;
+	/* Nabu: covers ioctl entry through process release or DSP shutdown. */
+	unsigned int pm_calls;
+	bool pm_active;
 	/* Flags poll mode state */
 	bool poll_mode;
 	/* Lock for lists */
@@ -434,6 +440,84 @@ static LIST_HEAD(fastrpc_ssr_list);
 static DEFINE_MUTEX(fastrpc_ssr_mutex);
 /* Do not restart the sequence when a GLINK channel is reprobed. */
 static atomic64_t fastrpc_ctx_seq = ATOMIC64_INIT(0);
+
+/*
+ * Nabu's priority-zero notifier signals the listeners and gives them two
+ * seconds to close. Before freezing tasks, exclude new clients atomically
+ * with checking that the old sessions have actually drained.
+ */
+static DEFINE_MUTEX(fastrpc_pm_lock);
+static DECLARE_WAIT_QUEUE_HEAD(fastrpc_pm_wait);
+static unsigned int fastrpc_pm_users;
+static bool fastrpc_pm_blocked;
+
+static int fastrpc_pm_notify(struct notifier_block *nb, unsigned long event, void *data)
+{
+	guard(mutex)(&fastrpc_pm_lock);
+
+	if (event == PM_SUSPEND_PREPARE) {
+		if (fastrpc_pm_users) {
+			pr_warn_ratelimited("fastrpc: %u Nabu clients still active, deferring suspend\n",
+					    fastrpc_pm_users);
+			/* Robust notifier rollback sends SIGUSR2 via nabu_pm_notify. */
+			return notifier_from_errno(-EBUSY);
+		}
+		WRITE_ONCE(fastrpc_pm_blocked, true);
+	} else if (event == PM_POST_SUSPEND) {
+		WRITE_ONCE(fastrpc_pm_blocked, false);
+		wake_up_all(&fastrpc_pm_wait);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block fastrpc_pm_nb = {
+	.notifier_call = fastrpc_pm_notify,
+	.priority = -1,
+};
+
+/* Wait before taking any driver locks, including the static PD heap lock. */
+static int fastrpc_pm_enter(struct fastrpc_user *fl)
+{
+	int ret;
+
+	for (;;) {
+		scoped_guard(mutex, &fastrpc_pm_lock) {
+			if (!READ_ONCE(fl->cctx->rpdev))
+				return -EPIPE;
+			if (!fastrpc_pm_blocked) {
+				fl->pm_calls++;
+				if (!fl->pm_active) {
+					fl->pm_active = true;
+					fastrpc_pm_users++;
+				}
+				return 0;
+			}
+		}
+
+		/* SIGUSR2 may already have woken the daemon on the resume path. */
+		ret = wait_event_freezable(fastrpc_pm_wait, !READ_ONCE(fastrpc_pm_blocked));
+		if (ret)
+			return ret;
+	}
+}
+
+static void fastrpc_pm_leave(struct fastrpc_user *fl, bool ioctl_done)
+{
+	if (!fl->cctx->nabu_quiesce)
+		return;
+
+	guard(mutex)(&fastrpc_pm_lock);
+	if (ioctl_done) {
+		fl->pm_calls--;
+		/* A failed attach or an idle capability reader must not veto PM. */
+		if (fl->pm_calls || READ_ONCE(fl->needs_release))
+			return;
+	}
+	if (fl->pm_active) {
+		fl->pm_active = false;
+		fastrpc_pm_users--;
+	}
+}
 
 static void fastrpc_free_map(struct kref *ref)
 {
@@ -779,6 +863,7 @@ static void fastrpc_user_free(struct kref *ref)
 	fl->sctx->used = false;
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
+	fastrpc_pm_leave(fl, false);
 	fastrpc_channel_ctx_put(cctx);
 	mutex_destroy(&fl->mutex);
 	kfree(fl);
@@ -1694,7 +1779,14 @@ static inline int fastrpc_wait_for_response(struct fastrpc_invoke_ctx *ctx,
 {
 	int err = 0;
 
-	if (kernel) {
+	if (kernel && ctx->cctx->nabu_quiesce) {
+		long left;
+
+		/* Let SIGUSR1 reach the daemon during attach and mapping calls. */
+		left = wait_for_completion_interruptible_timeout(&ctx->work, 10 * HZ);
+		if (left <= 0)
+			err = left ? -EINTR : -ETIMEDOUT;
+	} else if (kernel) {
 		if (!wait_for_completion_timeout(&ctx->work, 10 * HZ))
 			err = -ETIMEDOUT;
 	} else {
@@ -1792,9 +1884,9 @@ wait:
 	if (handle == FASTRPC_INIT_HANDLE && (err || ctx->cancelled || !ctx->retval))
 		WRITE_ONCE(fl->needs_release, true);
 
+	if (err && unanswered)
+		*unanswered = true;
 	if (err == -ETIMEDOUT) {
-		if (unanswered)
-			*unanswered = true;
 		dev_warn(fl->sctx->dev,
 			 "fastrpc_invoke: TIMEOUT ctxid=0x%llx handle=0x%x nscalars=%d\n",
 			 ctx->ctxid, handle, ctx->nscalars);
@@ -2113,6 +2205,7 @@ static void fastrpc_release_current_dsp_process(struct fastrpc_user *fl, bool wa
 {
 	struct fastrpc_invoke_args args[1] = { 0 };
 	struct fastrpc_invoke_ctx *ctx;
+	unsigned long timeout = 10 * HZ;
 	int client_id = fl->client_id;
 
 	if (!READ_ONCE(fl->cctx->rpdev))
@@ -2129,7 +2222,9 @@ static void fastrpc_release_current_dsp_process(struct fastrpc_user *fl, bool wa
 	}
 
 	/* The response worker owns the outcome, even after close returns. */
-	if (wait && !wait_for_completion_timeout(&ctx->work, 10 * HZ))
+	if (fl->cctx->nabu_quiesce)
+		timeout = msecs_to_jiffies(NABU_FASTRPC_RELEASE_MS);
+	if (wait && !wait_for_completion_timeout(&ctx->work, timeout))
 		dev_warn_ratelimited(fl->cctx->dev, "awaiting release of client %d\n", client_id);
 	fastrpc_context_put(ctx);
 }
@@ -2752,11 +2847,18 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
 {
 	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
+	bool quiesce = fl->cctx->nabu_quiesce && cmd != FASTRPC_IOCTL_ALLOC_DMA_BUFF;
 	char __user *argp = (char __user *)arg;
 	int err;
 
 	if (!READ_ONCE(fl->cctx->rpdev))
 		return -EPIPE;
+
+	if (quiesce) {
+		err = fastrpc_pm_enter(fl);
+		if (err)
+			return err;
+	}
 
 	switch (cmd) {
 	case FASTRPC_IOCTL_INVOKE:
@@ -2797,6 +2899,8 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 		break;
 	}
 
+	if (quiesce)
+		fastrpc_pm_leave(fl, true);
 	return err;
 }
 
@@ -3131,6 +3235,7 @@ static void fastrpc_ssr_release(struct fastrpc_ssr *ssr)
 
 	list_for_each_entry_safe(fl, tmp, &users, user) {
 		list_del_init(&fl->user);
+		fastrpc_pm_leave(fl, false);
 		fastrpc_user_put(fl);
 	}
 
@@ -3366,6 +3471,8 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	 */
 	data->ctx_seq_supported = data->poll_mode_supported ||
 				  of_machine_is_compatible("xiaomi,nabu");
+	data->nabu_quiesce = (domain_id == SDSP_DOMAIN_ID || domain_id == ADSP_DOMAIN_ID) &&
+			     of_machine_is_compatible("xiaomi,nabu");
 	data->dev = rdev;
 	init_waitqueue_head(&data->attach_pd_wait);
 	data->domain_id = domain_id;
@@ -3543,15 +3650,24 @@ static void fastrpc_cleanup(void)
 
 static int __init fastrpc_init(void)
 {
-	int ret;
+	int ret = 0;
 
 	fastrpc_put_wq = alloc_workqueue("fastrpc_put", WQ_UNBOUND, 0);
 	if (!fastrpc_put_wq)
 		return -ENOMEM;
 
-	ret = register_rpmsg_driver(&fastrpc_driver);
+	if (of_machine_is_compatible("xiaomi,nabu"))
+		ret = register_pm_notifier(&fastrpc_pm_nb);
 	if (ret)
-		fastrpc_cleanup();
+		goto cleanup;
+
+	ret = register_rpmsg_driver(&fastrpc_driver);
+	if (!ret)
+		return 0;
+	if (of_machine_is_compatible("xiaomi,nabu"))
+		unregister_pm_notifier(&fastrpc_pm_nb);
+cleanup:
+	fastrpc_cleanup();
 	return ret;
 }
 module_init(fastrpc_init);
@@ -3559,6 +3675,8 @@ module_init(fastrpc_init);
 static void __exit fastrpc_exit(void)
 {
 	unregister_rpmsg_driver(&fastrpc_driver);
+	if (of_machine_is_compatible("xiaomi,nabu"))
+		unregister_pm_notifier(&fastrpc_pm_nb);
 	fastrpc_cleanup();
 }
 module_exit(fastrpc_exit);
