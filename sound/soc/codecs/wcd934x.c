@@ -1795,6 +1795,13 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 			if (ret < 0)
 				goto err;
 		} else {
+			/* Enable TX FIFO overrun recovery before arming the port. */
+			ret = regmap_write(wcd->if_regmap,
+					   WCD934X_SLIM_PGD_TX_PORT_OR_UR_CFG(ch->port),
+					   WCD934X_SLIM_PGD_TX_OVERRUN_AUTO_RECOVERY);
+			if (ret < 0)
+				goto err;
+
 			ret = regmap_write(wcd->if_regmap,
 				WCD934X_SLIM_PGD_TX_PORT_MULTI_CHNL_0(ch->port),
 				payload & 0x00FF);
