@@ -396,6 +396,7 @@ struct fastrpc_user {
 	bool needs_release;
 	/* Protected by cctx->lock; owns one reference until RELEASE or SSR. */
 	bool release_pending;
+	bool release_retryable;
 	unsigned int release_retries;
 	struct delayed_work release_work;
 	/* Nabu: covers ioctl entry through process release or DSP shutdown. */
@@ -961,6 +962,8 @@ static void fastrpc_process_released(struct fastrpc_user *fl)
 	fl->release_pending = false;
 	WRITE_ONCE(fl->has_sent, false);
 	spin_unlock_irqrestore(&cctx->lock, flags);
+	if (cctx->nabu_quiesce)
+		wake_up_all(&cctx->attach_pd_wait);
 
 	spin_lock(&fl->lock);
 	list_for_each_entry(ctx, &fl->pending, node)
@@ -982,6 +985,7 @@ static void fastrpc_retry_release(struct fastrpc_user *fl, int err)
 			return;
 
 		if (fl->release_retries == ARRAY_SIZE(delays_ms)) {
+			fl->release_retryable = true;
 			dev_warn_ratelimited(cctx->dev,
 					     "retaining client %d after failed release: %d\n",
 					     fl->client_id, err);
@@ -2386,32 +2390,67 @@ static int fastrpc_dmabuf_alloc(struct fastrpc_user *fl, char __user *argp)
 	return 0;
 }
 
+/*
+ * Repeated suspend aborts must not leave one new unresolved listener per
+ * session. Only a new attach attempt may claim a stalled, definitively
+ * failed release. A waiter must never replay a submitted request.
+ */
+static bool fastrpc_listener_closing(struct fastrpc_channel_ctx *cctx, int pd,
+				     struct fastrpc_user **retry)
+{
+	struct fastrpc_user *old;
+
+	guard(spinlock_irqsave)(&cctx->lock);
+	list_for_each_entry(old, &cctx->users, user) {
+		if (!old->release_pending || old->pd != pd)
+			continue;
+
+		if (retry && old->release_retryable) {
+			old->release_retryable = false;
+			fastrpc_user_get(old);
+			*retry = old;
+		}
+		return true;
+	}
+	return false;
+}
+
 static int fastrpc_init_attach(struct fastrpc_user *fl, int pd)
 {
 	struct fastrpc_invoke_args args[1] = { 0 };
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	struct fastrpc_user *retry = NULL;
+	long remaining = FASTRPC_ATTACH_PD_TIMEOUT;
 	int client_id = fl->client_id;
-	long wait_ret;
 	u32 sc;
 
-	if (pd == SENSORS_PD && READ_ONCE(fl->cctx->attach_pdr) &&
-	    !READ_ONCE(fl->cctx->attach_pd_up)) {
-		dev_info(fl->cctx->dev,
-			 "waiting for attach protection domain\n");
-		wait_ret = wait_event_interruptible_timeout(
-			fl->cctx->attach_pd_wait,
-			READ_ONCE(fl->cctx->attach_pd_up) ||
-			!READ_ONCE(fl->cctx->rpdev),
-			FASTRPC_ATTACH_PD_TIMEOUT);
-		if (wait_ret < 0)
-			return wait_ret;
-		if (!wait_ret) {
-			dev_err(fl->cctx->dev,
-				"timed out waiting for attach protection domain\n");
+	if (pd == SENSORS_PD && READ_ONCE(cctx->attach_pdr) &&
+	    !READ_ONCE(cctx->attach_pd_up)) {
+		dev_info(cctx->dev, "waiting for attach protection domain\n");
+		remaining = wait_event_interruptible_timeout(cctx->attach_pd_wait,
+				READ_ONCE(cctx->attach_pd_up) || !READ_ONCE(cctx->rpdev),
+				remaining);
+		if (remaining < 0)
+			return remaining;
+		if (!remaining) {
+			dev_err(cctx->dev, "timed out waiting for attach protection domain\n");
 			return -ETIMEDOUT;
 		}
-		if (!READ_ONCE(fl->cctx->rpdev))
-			return -EPIPE;
 	}
+
+	if (cctx->nabu_quiesce && fastrpc_listener_closing(cctx, pd, &retry)) {
+		if (retry) {
+			fastrpc_release_current_dsp_process(retry, false);
+			fastrpc_user_put(retry);
+		}
+		remaining = wait_event_interruptible_timeout(cctx->attach_pd_wait,
+				!READ_ONCE(cctx->rpdev) ||
+				!fastrpc_listener_closing(cctx, pd, NULL), remaining);
+		if (remaining <= 0)
+			return remaining ?: -ETIMEDOUT;
+	}
+	if (!READ_ONCE(cctx->rpdev))
+		return -EPIPE;
 
 	args[0].ptr = (u64)(uintptr_t) &client_id;
 	args[0].length = sizeof(client_id);
