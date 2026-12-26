@@ -490,14 +490,8 @@ static int __maybe_unused cci_resume_runtime(struct device *dev)
 
 	ret = cci_enable_clocks(cci);
 	if (ret) {
-		/*
-		 * SM8150: the CCI clock controller may not restore its PLL state
-		 * after s2idle, making clk_bulk_prepare_enable() time out.  Never
-		 * let that abort system resume; leave CCI off and continue.
-		 */
-		dev_warn(dev, "cci clock enable failed (%d); leaving CCI off after resume\n",
-			 ret);
-		return 0;
+		dev_err(dev, "Failed to enable CCI clocks: %d\n", ret);
+		return ret;
 	}
 
 	/*
