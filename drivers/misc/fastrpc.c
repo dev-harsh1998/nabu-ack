@@ -2390,7 +2390,7 @@ static int fastrpc_dmabuf_alloc(struct fastrpc_user *fl, char __user *argp)
 
 static int fastrpc_init_attach(struct fastrpc_user *fl, int pd)
 {
-	struct fastrpc_invoke_args args[1];
+	struct fastrpc_invoke_args args[1] = { 0 };
 	int client_id = fl->client_id;
 	long wait_ret;
 	u32 sc;
@@ -2548,11 +2548,13 @@ static int fastrpc_get_dsp_info(struct fastrpc_user *fl, char __user *argp)
 	return 0;
 }
 
-static int fastrpc_req_munmap_impl(struct fastrpc_user *fl, struct fastrpc_buf *buf)
+static int fastrpc_req_munmap_impl(struct fastrpc_user *fl, struct fastrpc_buf *buf,
+				  bool rollback)
 {
 	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
-	struct fastrpc_munmap_req_msg req_msg;
+	struct fastrpc_munmap_req_msg req_msg = { 0 };
 	struct device *dev = fl->sctx->dev;
+	bool unanswered;
 	int err;
 	u32 sc;
 
@@ -2565,12 +2567,18 @@ static int fastrpc_req_munmap_impl(struct fastrpc_user *fl, struct fastrpc_buf *
 
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MUNMAP, 1, 0);
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc,
-				      &args[0], NULL);
+				      args, &unanswered);
 	if (!err) {
 		dev_dbg(dev, "unmmap\tpt 0x%09lx OK\n", buf->raddr);
 		fastrpc_buf_free(buf);
+	} else if (unanswered || rollback) {
+		/* Never offer an uncertain DSP address for another unmap. */
+		fastrpc_keep_allocation(fl, buf);
 	} else {
 		dev_err(dev, "unmmap\tpt 0x%09lx ERROR\n", buf->raddr);
+		spin_lock(&fl->lock);
+		list_add_tail(&buf->node, &fl->mmaps);
+		spin_unlock(&fl->lock);
 	}
 
 	return err;
@@ -2581,7 +2589,6 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
 	struct fastrpc_buf *buf = NULL, *iter, *b;
 	struct fastrpc_req_munmap req;
 	struct device *dev = fl->sctx->dev;
-	int err;
 
 	if (copy_from_user(&req, argp, sizeof(req)))
 		return -EFAULT;
@@ -2602,22 +2609,15 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
 		return -EINVAL;
 	}
 
-	err = fastrpc_req_munmap_impl(fl, buf);
-	if (err) {
-		spin_lock(&fl->lock);
-		list_add_tail(&buf->node, &fl->mmaps);
-		spin_unlock(&fl->lock);
-	}
-
-	return err;
+	return fastrpc_req_munmap_impl(fl, buf, false);
 }
 
 static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 {
 	struct fastrpc_invoke_args args[3] = { [0 ... 2] = { 0 } };
 	struct fastrpc_buf *buf = NULL;
-	struct fastrpc_mmap_req_msg req_msg;
-	struct fastrpc_mmap_rsp_msg rsp_msg;
+	struct fastrpc_mmap_req_msg req_msg = { 0 };
+	struct fastrpc_mmap_rsp_msg rsp_msg = { 0 };
 	struct fastrpc_phy_page pages;
 	struct fastrpc_req_mmap req;
 	struct device *dev = fl->sctx->dev;
@@ -2709,8 +2709,7 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 	return 0;
 
 err_assign:
-	if (fastrpc_req_munmap_impl(fl, buf))
-		fastrpc_keep_allocation(fl, buf);
+	fastrpc_req_munmap_impl(fl, buf, true);
 
 	return err;
 }
