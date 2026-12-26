@@ -347,8 +347,7 @@ struct fastrpc_channel_ctx {
 	bool secure;
 	bool unsigned_support;
 	bool poll_mode_supported;
-	/* Per-channel sequence counter; incremented on every context allocation */
-	atomic_t ctx_seq;
+	bool ctx_seq_supported;
 	const struct fastrpc_soc_data *soc_data;
 	struct device *dev;
 	bool sdsp_iova_workaround;
@@ -418,6 +417,8 @@ struct fastrpc_ssr {
 
 static LIST_HEAD(fastrpc_ssr_list);
 static DEFINE_MUTEX(fastrpc_ssr_mutex);
+/* Do not restart the sequence when a GLINK channel is reprobed. */
+static atomic64_t fastrpc_ctx_seq = ATOMIC64_INIT(0);
 
 static void fastrpc_free_map(struct kref *ref)
 {
@@ -966,13 +967,13 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 		spin_unlock_irqrestore(&cctx->lock, flags);
 		goto err_idr;
 	}
-	if (cctx->poll_mode_supported) {
-		ctx->ctxid = FIELD_PREP(FASTRPC_CTXID_MASK, ret) |
-			     FIELD_PREP(FASTRPC_CTXID_SEQ_MASK,
-					(u64)atomic_inc_return(&cctx->ctx_seq));
-	} else {
+	if (cctx->poll_mode_supported)
+		ctx->ctxid = FIELD_PREP(FASTRPC_CTXID_MASK, ret);
+	else
 		ctx->ctxid = FIELD_PREP(FASTRPC_CTXID_LEGACY_MASK, ret);
-	}
+	if (cctx->ctx_seq_supported)
+		ctx->ctxid |= FIELD_PREP(FASTRPC_CTXID_SEQ_MASK,
+					 atomic64_inc_return(&fastrpc_ctx_seq));
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
 	return ctx;
@@ -3156,6 +3157,12 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	data->soc_data = soc_data;
 	data->poll_mode_supported = soc_data->poll_mode_supported ||
 		!!of_machine_get_match_data(fastrpc_poll_supported_machines);
+	/*
+	 * Nabu's vendor driver validated the echoed upper bits while using
+	 * a legacy slot in bits 11:4. No poll word is needed on this wire ABI.
+	 */
+	data->ctx_seq_supported = data->poll_mode_supported ||
+				  of_machine_is_compatible("xiaomi,nabu");
 	data->dev = rdev;
 	init_waitqueue_head(&data->attach_pd_wait);
 	data->domain_id = domain_id;
@@ -3175,7 +3182,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	}
 
 	kref_init(&data->refcount);
-	atomic_set(&data->ctx_seq, 0);
 
 	/* Open files can outlive unbind; callbacks can outlive ->remove(). */
 	err = devm_add_action(rdev, fastrpc_channel_release, data);
@@ -3285,7 +3291,7 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 	 * driver would call complete() on the wrong context, waking a thread
 	 * whose buffers are still being accessed by the DSP.
 	 */
-	if (cctx->poll_mode_supported &&
+	if (cctx->ctx_seq_supported &&
 	    FIELD_GET(FASTRPC_CTXID_SEQ_MASK, rsp->ctx) !=
 	    FIELD_GET(FASTRPC_CTXID_SEQ_MASK, ctx->ctxid)) {
 		dev_dbg(&rpdev->dev,
