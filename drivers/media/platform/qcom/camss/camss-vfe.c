@@ -696,6 +696,8 @@ int vfe_reset(struct vfe_device *vfe)
 
 	time = wait_for_completion_timeout(&vfe->reset_complete,
 		msecs_to_jiffies(VFE_RESET_TIMEOUT_MS));
+	/* The reset ACK can share an IRQ with a buffer completion. */
+	synchronize_irq(vfe->irq);
 	if (!time) {
 		dev_err(vfe->camss->dev, "VFE reset timeout\n");
 		return -EIO;
@@ -837,10 +839,9 @@ int vfe_disable(struct vfe_line *line)
 	int ret;
 
 	ret = vfe_disable_output(line);
-
-	/* The reset ACK can share an IRQ with a buffer completion. */
-	synchronize_irq(vfe->irq);
-	vfe_put_output(line);
+	/* On timeout, keep the WM reserved until the next power-on reset. */
+	if (!ret)
+		vfe_put_output(line);
 
 	mutex_lock(&vfe->stream_lock);
 
@@ -1105,6 +1106,7 @@ int vfe_get(struct vfe_device *vfe)
 		if (ret < 0)
 			goto error_pm_runtime_get;
 
+		enable_irq(vfe->irq);
 		ret = vfe_reset(vfe);
 		if (ret < 0)
 			goto error_reset;
@@ -1126,6 +1128,7 @@ int vfe_get(struct vfe_device *vfe)
 	return 0;
 
 error_reset:
+	disable_irq(vfe->irq);
 	camss_disable_clocks(vfe->nclocks, vfe->clock);
 
 error_pm_runtime_get:
@@ -1155,6 +1158,7 @@ void vfe_put(struct vfe_device *vfe)
 			vfe->was_streaming = 0;
 			vfe->res->hw_ops->vfe_halt(vfe);
 		}
+		disable_irq(vfe->irq);
 		camss_disable_clocks(vfe->nclocks, vfe->clock);
 		pm_runtime_put_sync(vfe->camss->dev);
 		vfe->res->hw_ops->pm_domain_off(vfe);
@@ -1249,7 +1253,12 @@ static int vfe_set_stream(struct v4l2_subdev *sd, int enable)
 	int ret;
 
 	if (enable) {
-		line->output.state = VFE_OUTPUT_RESERVED;
+		scoped_guard(spinlock_irqsave, &vfe->output_lock) {
+			/* A failed stop needs a successful reset in vfe_get(). */
+			if (line->output.state == VFE_OUTPUT_STOPPING)
+				return -EIO;
+			line->output.state = VFE_OUTPUT_RESERVED;
+		}
 		ret = vfe->res->hw_ops->vfe_enable(line);
 		if (ret < 0)
 			dev_err(vfe->camss->dev,
@@ -1844,7 +1853,8 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 	snprintf(vfe->irq_name, sizeof(vfe->irq_name), "%s_%s%d",
 		 dev_name(dev), MSM_VFE_NAME, id);
 	ret = devm_request_irq(dev, vfe->irq, vfe->res->hw_ops->isr,
-			       IRQF_TRIGGER_RISING, vfe->irq_name, vfe);
+			       IRQF_TRIGGER_RISING | IRQF_NO_AUTOEN,
+			       vfe->irq_name, vfe);
 	if (ret < 0) {
 		dev_err(dev, "request_irq failed: %d\n", ret);
 		return ret;
