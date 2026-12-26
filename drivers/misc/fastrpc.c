@@ -133,6 +133,7 @@
 #define FASTRPC_RMID_INIT_CREATE_STATIC	8
 #define FASTRPC_RMID_INIT_MEM_MAP      10
 #define FASTRPC_RMID_INIT_MEM_UNMAP    11
+#define FASTRPC_ATTACH_SC	FASTRPC_SCALARS(FASTRPC_RMID_INIT_ATTACH, 1, 0)
 #define FASTRPC_RELEASE_SC	FASTRPC_SCALARS(FASTRPC_RMID_INIT_RELEASE, 1, 0)
 
 /* Protection Domain(PD) ids */
@@ -300,6 +301,8 @@ struct fastrpc_invoke_ctx {
 	bool is_polled;
 	/* Channel removal woke the waiter without a DSP reply. */
 	bool cancelled;
+	/* The attach waiter left before learning whether a process exists. */
+	bool deferred_attach;
 	/* One outstanding DSP reference, independent of the invoker. */
 	atomic_t rsp_pending;
 	struct kref refcount;
@@ -394,6 +397,7 @@ struct fastrpc_user {
 	bool has_sent;
 	/* A process may exist even if the last invocation already completed. */
 	bool needs_release;
+	unsigned int deferred_attaches;
 	/* Protected by cctx->lock; owns one reference until RELEASE or SSR. */
 	bool release_pending;
 	bool release_retryable;
@@ -879,6 +883,38 @@ static void fastrpc_user_put(struct fastrpc_user *fl)
 	kref_put(&fl->refcount, fastrpc_user_free);
 }
 
+/* A queued response can outlive the file and the RPMSG driver binding. */
+static struct workqueue_struct *fastrpc_put_wq;
+
+/*
+ * The final context put observes both the wait outcome and the reply.
+ * If close got here first, send RELEASE only once the last attach has
+ * completed. A rejected first attach created no process to release.
+ */
+static void fastrpc_finish_attach(struct fastrpc_invoke_ctx *ctx)
+{
+	struct fastrpc_user *fl = ctx->fl;
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+
+	scoped_guard(spinlock_irqsave, &cctx->lock) {
+		if (!ctx->cancelled && !ctx->retval)
+			WRITE_ONCE(fl->needs_release, true);
+		fl->deferred_attaches--;
+		if (fl->deferred_attaches || !fl->release_pending)
+			return;
+
+		if (READ_ONCE(fl->needs_release)) {
+			fastrpc_user_get(fl);
+			if (queue_delayed_work(fastrpc_put_wq, &fl->release_work, 0))
+				return;
+		} else {
+			fl->release_pending = false;
+		}
+	}
+	wake_up_all(&cctx->attach_pd_wait);
+	fastrpc_user_put(fl);
+}
+
 static void fastrpc_context_free(struct kref *ref)
 {
 	struct fastrpc_invoke_ctx *ctx;
@@ -909,6 +945,10 @@ static void fastrpc_context_free(struct kref *ref)
 		fastrpc_map_put(ctx->maps[i]);
 
 	fastrpc_buf_free(ctx->buf);
+	if (ctx->deferred_attach) {
+		fastrpc_finish_attach(ctx);
+		fastrpc_pm_leave(fl, true);
+	}
 
 	kfree(ctx->maps);
 	kfree(ctx->olaps);
@@ -929,9 +969,6 @@ static void fastrpc_context_put(struct fastrpc_invoke_ctx *ctx)
 {
 	kref_put(&ctx->refcount, fastrpc_context_free);
 }
-
-/* A queued response can outlive the file and the RPMSG driver binding. */
-static struct workqueue_struct *fastrpc_put_wq;
 
 /*
  * A slot in ctx_idr only reserves the ID. The sender publishes the extra
@@ -1895,9 +1932,20 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel, u32 hand
 
 wait:
 	err = fastrpc_wait_for_completion(ctx, kernel);
-	/* A rejected attach or a capability query alone creates no process. */
-	if (handle == FASTRPC_INIT_HANDLE && (err || ctx->cancelled || !ctx->retval))
-		WRITE_ONCE(fl->needs_release, true);
+	if (handle == FASTRPC_INIT_HANDLE) {
+		if (err && sc == FASTRPC_ATTACH_SC && ctx->cctx->nabu_quiesce) {
+			/* Extend the active ioctl until the attach result is known. */
+			scoped_guard(mutex, &fastrpc_pm_lock)
+				fl->pm_calls++;
+
+			/* The invoker reference prevents a racing final put. */
+			guard(spinlock_irqsave)(&ctx->cctx->lock);
+			ctx->deferred_attach = true;
+			fl->deferred_attaches++;
+		} else if (err || ctx->cancelled || !ctx->retval) {
+			WRITE_ONCE(fl->needs_release, true);
+		}
+	}
 
 	if (err && unanswered)
 		*unanswered = true;
@@ -2282,10 +2330,10 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 	 * If removal won, it already pinned every user that sent a request.
 	 */
 	spin_lock_irqsave(&cctx->lock, flags);
-	if (READ_ONCE(fl->needs_release) && cctx->rpdev) {
+	if (cctx->rpdev && (fl->deferred_attaches || READ_ONCE(fl->needs_release))) {
 		fastrpc_user_get(fl);
 		fl->release_pending = true;
-		release = true;
+		release = !fl->deferred_attaches;
 	}
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
@@ -2455,7 +2503,7 @@ static int fastrpc_init_attach(struct fastrpc_user *fl, int pd)
 	args[0].ptr = (u64)(uintptr_t) &client_id;
 	args[0].length = sizeof(client_id);
 	args[0].fd = -1;
-	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_ATTACH, 1, 0);
+	sc = FASTRPC_ATTACH_SC;
 	fl->pd = pd;
 
 	return fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
