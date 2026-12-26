@@ -521,14 +521,19 @@ static void fastrpc_pm_leave(struct fastrpc_user *fl, bool ioctl_done)
 
 static void fastrpc_free_map(struct kref *ref)
 {
-	struct fastrpc_map *map;
+	struct fastrpc_map *map = container_of(ref, struct fastrpc_map, refcount);
+	struct fastrpc_user *fl = map->fl;
 
-	map = container_of(ref, struct fastrpc_map, refcount);
+	/* Even a failed SCM reclaim must not leave a zero-ref map on fl. */
+	spin_lock(&fl->lock);
+	list_del_init(&map->node);
+	spin_unlock(&fl->lock);
+	map->fl = NULL;
 
 	if (map->table) {
 		if (map->attr & FASTRPC_ATTR_SECUREMAP) {
 			struct qcom_scm_vmperm perm;
-			int vmid = map->fl->cctx->vmperms[0].vmid;
+			int vmid = fl->cctx->vmperms[0].vmid;
 			u64 src_perms = BIT(QCOM_SCM_VMID_HLOS) | BIT(vmid);
 			int err = 0;
 
@@ -537,8 +542,8 @@ static void fastrpc_free_map(struct kref *ref)
 			err = qcom_scm_assign_mem(map->phys, map->len,
 				&src_perms, &perm, 1);
 			if (err) {
-				dev_err(map->fl->sctx->dev, "Failed to assign memory phys 0x%llx size 0x%llx err %d\n",
-						map->phys, map->len, err);
+				dev_err(fl->sctx->dev, "cannot reclaim secure map, retaining DMA: %d\n",
+					err);
 				return;
 			}
 		}
@@ -546,13 +551,6 @@ static void fastrpc_free_map(struct kref *ref)
 						  DMA_BIDIRECTIONAL);
 		dma_buf_detach(map->buf, map->attach);
 		dma_buf_put(map->buf);
-	}
-
-	if (map->fl) {
-		spin_lock(&map->fl->lock);
-		list_del(&map->node);
-		spin_unlock(&map->fl->lock);
-		map->fl = NULL;
 	}
 
 	kfree(map);
