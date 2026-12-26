@@ -379,6 +379,8 @@ struct fastrpc_user {
 	int client_id;
 	int pd;
 	bool is_secure_dev;
+	/* At least one submission succeeded before the channel was removed. */
+	bool has_sent;
 	/* Flags poll mode state */
 	bool poll_mode;
 	/* Lock for lists */
@@ -1470,9 +1472,7 @@ cleanup_fdlist:
 	return ret;
 }
 
-static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
-			       struct fastrpc_invoke_ctx *ctx,
-			       u32 kernel, uint32_t handle)
+static int fastrpc_invoke_send(struct fastrpc_invoke_ctx *ctx, u32 kernel)
 {
 	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_user *fl = ctx->fl;
@@ -1487,7 +1487,7 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 		msg->client_id = 0;
 
 	msg->ctx = ctx->ctxid | fl->pd;
-	msg->handle = handle;
+	msg->handle = ctx->handle;
 	msg->sc = ctx->sc;
 	msg->addr = ctx->buf ? ctx->buf->phys : 0;
 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
@@ -1504,7 +1504,9 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	atomic_set_release(&ctx->rsp_pending, 1);
 
 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
-	if (ret && fastrpc_context_claim_response(ctx))
+	if (!ret)
+		WRITE_ONCE(fl->has_sent, true);
+	else if (fastrpc_context_claim_response(ctx))
 		fastrpc_context_put(ctx);
 
 	return ret;
@@ -1597,15 +1599,23 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel, u32 hand
 		return PTR_ERR(ctx);
 
 	err = fastrpc_get_args(kernel, ctx);
-	if (err)
-		goto bail;
+	if (!err) {
+		/* Publish the packet contents before notifying the DSP. */
+		dma_wmb();
+		err = fastrpc_invoke_send(ctx, kernel);
+	}
+	if (err) {
+		int i;
 
-	/* make sure that all CPU memory writes are seen by DSP */
-	dma_wmb();
-	/* Send invoke buffer to remote dsp */
-	err = fastrpc_invoke_send(fl->sctx, ctx, kernel, handle);
-	if (err)
+		/*
+		 * The context owns the buffer maps. Handle maps normally stay
+		 * until the DSP returns them in fdlist, which cannot happen for
+		 * a request that never left the host.
+		 */
+		for (i = ctx->nbufs; i < ctx->nscalars; i++)
+			fastrpc_map_put(ctx->maps[i]);
 		goto bail;
+	}
 
 	/*
 	 * Set message context as polled if the call is for a user PD
@@ -3057,7 +3067,7 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	 */
 	spin_lock(&ssr->lock);
 	list_for_each_entry_safe(fl, tmp, &cctx->users, user)
-		if (kref_get_unless_zero(&fl->refcount))
+		if (READ_ONCE(fl->has_sent) && kref_get_unless_zero(&fl->refcount))
 			list_move_tail(&fl->user, &ssr->users);
 
 	/*
