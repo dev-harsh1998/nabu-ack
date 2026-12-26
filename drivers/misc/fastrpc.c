@@ -131,6 +131,7 @@
 #define FASTRPC_RMID_INIT_CREATE_STATIC	8
 #define FASTRPC_RMID_INIT_MEM_MAP      10
 #define FASTRPC_RMID_INIT_MEM_UNMAP    11
+#define FASTRPC_RELEASE_SC	FASTRPC_SCALARS(FASTRPC_RMID_INIT_RELEASE, 1, 0)
 
 /* Protection Domain(PD) ids */
 #define ROOT_PD		(0)
@@ -388,6 +389,10 @@ struct fastrpc_user {
 	bool is_secure_dev;
 	/* At least one submission succeeded before the channel was removed. */
 	bool has_sent;
+	/* A process may exist even if the last invocation already completed. */
+	bool needs_release;
+	/* Protected by cctx->lock; owns one reference until RELEASE or SSR. */
+	bool release_pending;
 	/* Flags poll mode state */
 	bool poll_mode;
 	/* Lock for lists */
@@ -767,6 +772,11 @@ static void fastrpc_user_free(struct kref *ref)
 		fastrpc_buf_free(buf);
 	}
 
+	/* Do not reuse the client ID or CB while the old user still owns DMA. */
+	spin_lock_irqsave(&cctx->lock, flags);
+	fl->sctx->used = false;
+	spin_unlock_irqrestore(&cctx->lock, flags);
+
 	fastrpc_channel_ctx_put(cctx);
 	mutex_destroy(&fl->mutex);
 	kfree(fl);
@@ -837,14 +847,6 @@ static void fastrpc_context_put(struct fastrpc_invoke_ctx *ctx)
 /* A queued response can outlive the file and the RPMSG driver binding. */
 static struct workqueue_struct *fastrpc_put_wq;
 
-static void fastrpc_context_put_wq(struct work_struct *work)
-{
-	struct fastrpc_invoke_ctx *ctx =
-			container_of(work, struct fastrpc_invoke_ctx, put_work);
-
-	fastrpc_context_put(ctx);
-}
-
 /*
  * A slot in ctx_idr only reserves the ID. The sender publishes the extra
  * reference immediately before sending. Only the winning path may complete
@@ -853,6 +855,46 @@ static void fastrpc_context_put_wq(struct work_struct *work)
 static bool fastrpc_context_claim_response(struct fastrpc_invoke_ctx *ctx)
 {
 	return atomic_xchg(&ctx->rsp_pending, 0);
+}
+
+/*
+ * Only a successful RELEASE response covers the other outstanding calls.
+ * Run this for late replies too. Removal may already have transferred the
+ * process reference to the SSR notifier, in which case leave it there.
+ */
+static void fastrpc_process_released(struct fastrpc_user *fl)
+{
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	struct fastrpc_invoke_ctx *ctx;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cctx->lock, flags);
+	if (!fl->release_pending) {
+		spin_unlock_irqrestore(&cctx->lock, flags);
+		return;
+	}
+	fl->release_pending = false;
+	WRITE_ONCE(fl->has_sent, false);
+	spin_unlock_irqrestore(&cctx->lock, flags);
+
+	spin_lock(&fl->lock);
+	list_for_each_entry(ctx, &fl->pending, node)
+		if (fastrpc_context_claim_response(ctx))
+			queue_work(fastrpc_put_wq, &ctx->put_work);
+	spin_unlock(&fl->lock);
+	fastrpc_user_put(fl);
+}
+
+static void fastrpc_context_put_wq(struct work_struct *work)
+{
+	struct fastrpc_invoke_ctx *ctx =
+			container_of(work, struct fastrpc_invoke_ctx, put_work);
+
+	if (ctx->handle == FASTRPC_INIT_HANDLE && ctx->sc == FASTRPC_RELEASE_SC &&
+	    !ctx->retval)
+		fastrpc_process_released(ctx->fl);
+
+	fastrpc_context_put(ctx);
 }
 
 /* References held by ctx are left intact; only list membership changes. */
@@ -944,6 +986,7 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 {
 	struct fastrpc_channel_ctx *cctx = user->cctx;
 	struct fastrpc_invoke_ctx *ctx = NULL;
+	int end = FASTRPC_CTX_MAX;
 	unsigned long flags;
 	int ret;
 
@@ -998,9 +1041,12 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 	INIT_WORK(&ctx->put_work, fastrpc_context_put_wq);
 	kref_init(&ctx->refcount);
 
+	/* Parked invocations must leave room for each session to release. */
+	if (handle != FASTRPC_INIT_HANDLE || sc != FASTRPC_RELEASE_SC)
+		end -= cctx->sesscount;
+
 	spin_lock_irqsave(&cctx->lock, flags);
-	ret = idr_alloc_cyclic(&cctx->ctx_idr, ctx, 1,
-			       FASTRPC_CTX_MAX, GFP_ATOMIC);
+	ret = idr_alloc_cyclic(&cctx->ctx_idr, ctx, 1, end, GFP_ATOMIC);
 	if (ret < 0) {
 		spin_unlock_irqrestore(&cctx->lock, flags);
 		goto err_idr;
@@ -1575,7 +1621,8 @@ static int fastrpc_invoke_send(struct fastrpc_invoke_ctx *ctx, u32 kernel)
 
 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
 	if (!ret) {
-		WRITE_ONCE(fl->has_sent, true);
+		if (ctx->handle != FASTRPC_INIT_HANDLE || ctx->sc != FASTRPC_RELEASE_SC)
+			WRITE_ONCE(fl->has_sent, true);
 		fastrpc_publish_handles(ctx);
 	} else if (fastrpc_context_claim_response(ctx)) {
 		fastrpc_context_put(ctx);
@@ -1679,6 +1726,9 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel, u32 hand
 	if (err)
 		goto bail;
 
+	if (!kernel)
+		WRITE_ONCE(fl->needs_release, true);
+
 	/*
 	 * Set message context as polled if the call is for a user PD
 	 * dynamic module and user has enabled poll mode.
@@ -1689,6 +1739,11 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel, u32 hand
 
 wait:
 	err = fastrpc_wait_for_completion(ctx, kernel);
+	/* A rejected attach or a capability query alone creates no process. */
+	if (handle == FASTRPC_INIT_HANDLE && sc != FASTRPC_RELEASE_SC &&
+	    (err || ctx->cancelled || !ctx->retval))
+		WRITE_ONCE(fl->needs_release, true);
+
 	if (err == -ETIMEDOUT) {
 		if (unanswered)
 			*unanswered = true;
@@ -1977,11 +2032,22 @@ static struct fastrpc_session_ctx *fastrpc_session_alloc(
 {
 	struct fastrpc_channel_ctx *cctx = fl->cctx;
 	struct fastrpc_session_ctx *session = NULL;
+	struct fastrpc_user *old;
+	unsigned long reserved = 0;
 	unsigned long flags;
 	int i;
 
 	spin_lock_irqsave(&cctx->lock, flags);
+	/* A GLINK reprobe need not imply that the DSP has shut down. */
+	spin_lock(&cctx->ssr->lock);
+	list_for_each_entry(old, &cctx->ssr->users, user)
+		if (old->cctx->domain_id == cctx->domain_id)
+			reserved |= BIT(old->client_id - 1);
+	spin_unlock(&cctx->ssr->lock);
+
 	for (i = 0; i < cctx->sesscount; i++) {
+		if (reserved & BIT(i))
+			continue;
 		if (!cctx->session[i].used && cctx->session[i].valid) {
 			cctx->session[i].used = true;
 			session = &cctx->session[i];
@@ -1995,30 +2061,17 @@ static struct fastrpc_session_ctx *fastrpc_session_alloc(
 	return session;
 }
 
-static void fastrpc_session_free(struct fastrpc_channel_ctx *cctx,
-				 struct fastrpc_session_ctx *session)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&cctx->lock, flags);
-	session->used = false;
-	spin_unlock_irqrestore(&cctx->lock, flags);
-}
-
 static int fastrpc_release_current_dsp_process(struct fastrpc_user *fl)
 {
-	struct fastrpc_invoke_args args[1];
-	int client_id = 0;
-	u32 sc;
+	struct fastrpc_invoke_args args[1] = { 0 };
+	int client_id = fl->client_id;
 
-	client_id = fl->client_id;
 	args[0].ptr = (u64)(uintptr_t) &client_id;
 	args[0].length = sizeof(client_id);
 	args[0].fd = -1;
-	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_RELEASE, 1, 0);
 
 	return fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
-				       sc, &args[0], NULL);
+				       FASTRPC_RELEASE_SC, args, NULL);
 }
 
 static int fastrpc_device_release(struct inode *inode, struct file *file)
@@ -2026,9 +2079,9 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
 	struct fastrpc_channel_ctx *cctx = fl->cctx;
 	struct fastrpc_invoke_ctx *ctx, *n;
-	int release_err;
-
-	release_err = fastrpc_release_current_dsp_process(fl);
+	unsigned long flags;
+	bool release = false;
+	int err;
 
 	/*
 	 * No retry can arrive once the file is closed. Only parked calls
@@ -2041,19 +2094,28 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 		fastrpc_context_put(ctx);
 		spin_lock(&fl->lock);
 	}
-
-	/*
-	 * A confirmed release covers the whole process, including polled
-	 * and timed-out calls. Otherwise leave them for a reply or SSR.
-	 */
-	if (!release_err) {
-		list_for_each_entry(ctx, &fl->pending, node)
-			if (fastrpc_context_claim_response(ctx))
-				queue_work(fastrpc_put_wq, &ctx->put_work);
-	}
 	spin_unlock(&fl->lock);
 
-	fastrpc_session_free(cctx, fl->sctx);
+	/*
+	 * Pin before submission: the callback can run before send returns.
+	 * If removal won, it already pinned every user that sent a request.
+	 */
+	spin_lock_irqsave(&cctx->lock, flags);
+	if (READ_ONCE(fl->needs_release) && cctx->rpdev) {
+		fastrpc_user_get(fl);
+		fl->release_pending = true;
+		release = true;
+	}
+	spin_unlock_irqrestore(&cctx->lock, flags);
+
+	if (release) {
+		err = fastrpc_release_current_dsp_process(fl);
+		if (err)
+			dev_warn_ratelimited(cctx->dev,
+					     "retaining client %d after failed release: %d\n",
+					     fl->client_id, err);
+	}
+
 	file->private_data = NULL;
 	/* Release the reference taken in fastrpc_device_open */
 	fastrpc_user_put(fl);
@@ -3139,9 +3201,14 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	 * close until shutdown, without resurrecting users in their last put.
 	 */
 	spin_lock(&ssr->lock);
-	list_for_each_entry_safe(fl, tmp, &cctx->users, user)
-		if (READ_ONCE(fl->has_sent) && kref_get_unless_zero(&fl->refcount))
+	list_for_each_entry_safe(fl, tmp, &cctx->users, user) {
+		if (fl->release_pending ||
+		    (READ_ONCE(fl->has_sent) && kref_get_unless_zero(&fl->refcount))) {
+			/* Transfer an existing release pin instead of taking two. */
+			fl->release_pending = false;
 			list_move_tail(&fl->user, &ssr->users);
+		}
+	}
 
 	/*
 	 * The IDR covers both pending and interrupted invocations. Never
