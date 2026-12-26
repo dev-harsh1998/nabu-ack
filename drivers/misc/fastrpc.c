@@ -400,9 +400,10 @@ struct fastrpc_ssr {
 	const char *name;
 	struct notifier_block nb;
 	void *notifier;
-	/* Protects ctxs */
+	/* Protects the deferred lists. */
 	spinlock_t lock;
 	struct list_head ctxs;
+	struct list_head users;
 };
 
 static LIST_HEAD(fastrpc_ssr_list);
@@ -673,9 +674,9 @@ static void fastrpc_user_free(struct kref *ref)
 	struct fastrpc_buf *buf, *b;
 	unsigned long flags;
 
-	/* fl stays on cctx->users until this point, so an SSR before fd close can still find it. */
+	/* On shutdown the notifier has already detached this user. */
 	spin_lock_irqsave(&cctx->lock, flags);
-	list_del(&fl->user);
+	list_del_init(&fl->user);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
 	if (fl->init_mem)
@@ -692,6 +693,7 @@ static void fastrpc_user_free(struct kref *ref)
 	fastrpc_channel_ctx_put(cctx);
 	mutex_destroy(&fl->mutex);
 	kfree(fl);
+	module_put(THIS_MODULE);
 }
 
 static void fastrpc_user_get(struct fastrpc_user *fl)
@@ -1990,10 +1992,12 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 		return -EBUSY;
 	}
 
+	/* An outstanding reply can keep the user alive past the final fput. */
+	__module_get(THIS_MODULE);
+	kref_init(&fl->refcount);
 	spin_lock_irqsave(&cctx->lock, flags);
 	list_add_tail(&fl->user, &cctx->users);
 	spin_unlock_irqrestore(&cctx->lock, flags);
-	kref_init(&fl->refcount);
 
 	return 0;
 }
@@ -2848,22 +2852,30 @@ static void fastrpc_attach_pdr_release(struct fastrpc_channel_ctx *cctx)
 }
 #endif
 
-/* Drop the DSP-response references held until the remote processor stopped */
+/* Release the deferred references only once the remote processor stopped. */
 static void fastrpc_ssr_release(struct fastrpc_ssr *ssr)
 {
 	struct fastrpc_invoke_ctx *ctx, *n;
+	struct fastrpc_user *fl, *tmp;
 	unsigned long flags;
 	unsigned int count = 0;
 	LIST_HEAD(ctxs);
+	LIST_HEAD(users);
 
 	spin_lock_irqsave(&ssr->lock, flags);
 	list_splice_init(&ssr->ctxs, &ctxs);
+	list_splice_init(&ssr->users, &users);
 	spin_unlock_irqrestore(&ssr->lock, flags);
 
 	list_for_each_entry_safe(ctx, n, &ctxs, ssr_node) {
 		list_del_init(&ctx->ssr_node);
 		fastrpc_context_put(ctx);
 		count++;
+	}
+
+	list_for_each_entry_safe(fl, tmp, &users, user) {
+		list_del_init(&fl->user);
+		fastrpc_user_put(fl);
 	}
 
 	if (count)
@@ -2898,7 +2910,7 @@ static struct fastrpc_ssr *fastrpc_ssr_get(struct rpmsg_device *rpdev,
 	guard(mutex)(&fastrpc_ssr_mutex);
 
 	list_for_each_entry(ssr, &fastrpc_ssr_list, node)
-		if (!strcmp(ssr->name, name))
+		if (!!ssr->notifier == !!ssr_name && !strcmp(ssr->name, name))
 			return ssr;
 
 	ssr = kzalloc_obj(*ssr);
@@ -2912,21 +2924,24 @@ static struct fastrpc_ssr *fastrpc_ssr_get(struct rpmsg_device *rpdev,
 	}
 	spin_lock_init(&ssr->lock);
 	INIT_LIST_HEAD(&ssr->ctxs);
+	INIT_LIST_HEAD(&ssr->users);
 	ssr->nb.notifier_call = fastrpc_ssr_notify;
 
-	/*
-	 * Without a notifier, the references are dropped at module exit: for
-	 * the in-flight contexts of a channel, a leak is better than freeing
-	 * memory the DSP may write to.
-	 */
+	/* A missing shutdown notification cannot authorize a DMA teardown. */
 	notifier = ssr_name ? qcom_register_ssr_notifier(ssr->name, &ssr->nb) :
 			      ERR_PTR(-ENODEV);
-	if (IS_ERR(notifier))
+	if (IS_ERR(notifier)) {
 		dev_warn(&rpdev->dev,
-			 "no SSR notifier for %s (%pe), deferred releases wait for module exit\n",
+			 "no SSR notifier for %s (%pe), DSP-owned resources may stay pinned\n",
 			 ssr->name, notifier);
-	else
+		if (ssr_name) {
+			kfree_const(ssr->name);
+			kfree(ssr);
+			return NULL;
+		}
+	} else {
 		ssr->notifier = notifier;
+	}
 
 	list_add_tail(&ssr->node, &fastrpc_ssr_list);
 
@@ -2940,7 +2955,6 @@ static void fastrpc_ssr_destroy_all(void)
 	list_for_each_entry_safe(ssr, n, &fastrpc_ssr_list, node) {
 		if (ssr->notifier)
 			qcom_unregister_ssr_notifier(ssr->notifier, &ssr->nb);
-		fastrpc_ssr_release(ssr);
 		list_del(&ssr->node);
 		kfree_const(ssr->name);
 		kfree(ssr);
@@ -2951,6 +2965,7 @@ static void fastrpc_cancel_invoke(struct fastrpc_invoke_ctx *ctx)
 {
 	struct fastrpc_ssr *ssr = ctx->cctx->ssr;
 
+	lockdep_assert_held(&ssr->lock);
 	if (!fastrpc_context_claim_response(ctx))
 		return;
 
@@ -2958,15 +2973,15 @@ static void fastrpc_cancel_invoke(struct fastrpc_invoke_ctx *ctx)
 	complete(&ctx->work);
 
 	/* The waiter can leave now, but the DSP can still access the maps. */
-	spin_lock(&ssr->lock);
 	list_add_tail(&ctx->ssr_node, &ssr->ctxs);
-	spin_unlock(&ssr->lock);
 }
 
 static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 {
 	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
+	struct fastrpc_ssr *ssr = cctx->ssr;
 	struct fastrpc_invoke_ctx *ctx;
+	struct fastrpc_user *fl, *tmp;
 	unsigned long flags;
 	int id;
 
@@ -2979,6 +2994,17 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	down_write(&cctx->send_lock);
 	spin_lock_irqsave(&cctx->lock, flags);
 	WRITE_ONCE(cctx->rpdev, NULL);
+
+	/*
+	 * A process may have mapped pages even when it has no RPC in flight.
+	 * Its release RPC can no longer be sent. Hold its allocations across
+	 * close until shutdown, without resurrecting users in their last put.
+	 */
+	spin_lock(&ssr->lock);
+	list_for_each_entry_safe(fl, tmp, &cctx->users, user)
+		if (kref_get_unless_zero(&fl->refcount))
+			list_move_tail(&fl->user, &ssr->users);
+
 	/*
 	 * The IDR covers both pending and interrupted invocations. Never
 	 * nest fl->lock here: the GLINK IRQ can interrupt its holder and
@@ -2986,6 +3012,7 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	 */
 	idr_for_each_entry(&cctx->ctx_idr, ctx, id)
 		fastrpc_cancel_invoke(ctx);
+	spin_unlock(&ssr->lock);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 	up_write(&cctx->send_lock);
 	wake_up_all(&cctx->attach_pd_wait);
