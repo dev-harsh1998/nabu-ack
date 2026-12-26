@@ -100,6 +100,7 @@ struct nvt_ts_data {
 	int gesture_command_delayed;
 	bool irq_enabled;
 	bool pm_irq_disabled;
+	bool first_report;
 	bool pen_support;
 	bool pen_input_dev_enable;
 	bool wgp_stylus;

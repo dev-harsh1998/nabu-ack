@@ -555,22 +555,60 @@ static void release_pen_event(void)
 	}
 }
 
-static int32_t nvt_ts_point_data_checksum(uint8_t *buf, uint8_t length)
+static u8 nvt_point_checksum(const u8 *data)
 {
-	uint8_t checksum = 0;
-	int32_t i;
+	u8 sum = 0;
+	int i;
 
-	for (i = 0; i < length - 1; i++)
-		checksum += buf[i + 1];
-	checksum = (~checksum + 1);
+	for (i = 1; i < POINT_DATA_LEN; i++)
+		sum += data[i];
 
-	if (checksum != buf[length]) {
-		NVT_ERR_RL("spi packet checksum mismatch (buf[%d]=0x%02X, calc=0x%02X)\n",
-			   length, buf[length], checksum);
-		return -EIO;
+	return -sum;
+}
+
+/*
+ * Before publishing the first report, firmware initializes just the ten
+ * slot markers and two status bytes. Never mistake a contact, a supported
+ * pen format or a checksummed report for this incomplete event page.
+ */
+static bool nvt_is_startup_page(const u8 *data)
+{
+	int i;
+
+	if (data[61] != 0xff || data[62] != 0xff ||
+	    data[66] == 0xff || data[66] == 0x01 || data[66] == 0xf0)
+		return false;
+
+	for (i = 0; i < TOUCH_MAX_FINGER_NUM; i++)
+		if (data[1 + 6 * i] != 0xff)
+			return false;
+
+	return nvt_point_checksum(data) != data[POINT_DATA_LEN];
+}
+
+static bool nvt_read_report(u8 *data)
+{
+	u8 retry[POINT_DATA_LEN + PEN_DATA_LEN + 1] = {};
+	u16 len = ts->pen_support ? sizeof(retry) : POINT_DATA_LEN + 1;
+	bool first = ts->first_report;
+
+	ts->first_report = false;
+	if (CTP_SPI_READ(ts->client, data, len) < 0)
+		return false;
+
+	if (!first || !ts->pen_support || !nvt_is_startup_page(data))
+		return true;
+
+	/* A real report may have arrived while the IRQ was masked. */
+	if (nvt_should_abort_spi(ts) || CTP_SPI_READ(ts->client, retry, len) < 0)
+		return false;
+	if (!memcmp(data, retry, len)) {
+		dev_dbg(&ts->client->dev, "Unchanged startup event page\n");
+		return false;
 	}
 
-	return 0;
+	memcpy(data, retry, len);
+	return true;
 }
 
 /*******************************************************
@@ -767,7 +805,7 @@ return:
 static irqreturn_t nvt_ts_work_func(int irq, void *data)
 {
 	uint8_t point_data[POINT_DATA_LEN + PEN_DATA_LEN + 1 + DUMMY_BYTES] = { 0 };
-	int32_t ret;
+	u8 checksum;
 	uint32_t position = 0;
 	uint32_t input_x = 0;
 	uint32_t input_y = 0;
@@ -803,13 +841,8 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 	if (!bTouchIsAwake)
 		goto out_unlock;
 
-	ret = CTP_SPI_READ(ts->client, point_data,
-			   ts->pen_support ? POINT_DATA_LEN + PEN_DATA_LEN + 1 :
-					     POINT_DATA_LEN + 1);
-	if (ret < 0) {
-		NVT_ERR("CTP_SPI_READ failed\n");
+	if (nvt_should_abort_spi(ts) || !nvt_read_report(point_data))
 		goto out_unlock;
-	}
 
 	/* ESD protect by WDT */
 	if (nvt_wdt_fw_recovery(point_data)) {
@@ -838,8 +871,12 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 	if (nvt_fw_recovery(point_data))
 		goto out_unlock;
 
-	if (nvt_ts_point_data_checksum(point_data, POINT_DATA_LEN))
+	checksum = nvt_point_checksum(point_data);
+	if (checksum != point_data[POINT_DATA_LEN]) {
+		NVT_ERR_RL("spi packet checksum mismatch (buf[%d]=0x%02X, calc=0x%02X)\n",
+			   POINT_DATA_LEN, point_data[POINT_DATA_LEN], checksum);
 		goto out_unlock;
+	}
 
 	finger_cnt = 0;
 

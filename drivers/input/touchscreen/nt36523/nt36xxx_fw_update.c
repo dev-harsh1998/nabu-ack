@@ -836,9 +836,10 @@ int32_t nvt_update_firmware(const char *firmware_name)
 
 	/* Get FW Info */
 	ret = nvt_get_fw_info();
-	if (ret) {
+	if (ret)
 		NVT_ERR("nvt_get_fw_info failed. (%d)\n", ret);
-	}
+	else
+		ts->first_report = true;
 
 download_fail:
 	if (!IS_ERR_OR_NULL(bin_map)) {
