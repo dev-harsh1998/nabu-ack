@@ -393,6 +393,8 @@ struct fastrpc_user {
 	bool needs_release;
 	/* Protected by cctx->lock; owns one reference until RELEASE or SSR. */
 	bool release_pending;
+	unsigned int release_retries;
+	struct delayed_work release_work;
 	/* Flags poll mode state */
 	bool poll_mode;
 	/* Lock for lists */
@@ -885,14 +887,44 @@ static void fastrpc_process_released(struct fastrpc_user *fl)
 	fastrpc_user_put(fl);
 }
 
+/* Retry only a failed submission or a negative reply, never a timeout. */
+static void fastrpc_retry_release(struct fastrpc_user *fl, int err)
+{
+	static const unsigned int delays_ms[] = { 100, 500, 2000 };
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	unsigned long delay;
+
+	scoped_guard(spinlock_irqsave, &cctx->lock) {
+		if (!fl->release_pending)
+			return;
+
+		if (fl->release_retries == ARRAY_SIZE(delays_ms)) {
+			dev_warn_ratelimited(cctx->dev,
+					     "retaining client %d after failed release: %d\n",
+					     fl->client_id, err);
+			return;
+		}
+
+		delay = msecs_to_jiffies(delays_ms[fl->release_retries++]);
+		/* Shutdown may retire the process before the retry. */
+		fastrpc_user_get(fl);
+		if (queue_delayed_work(fastrpc_put_wq, &fl->release_work, delay))
+			return;
+	}
+	fastrpc_user_put(fl);
+}
+
 static void fastrpc_context_put_wq(struct work_struct *work)
 {
 	struct fastrpc_invoke_ctx *ctx =
 			container_of(work, struct fastrpc_invoke_ctx, put_work);
 
-	if (ctx->handle == FASTRPC_INIT_HANDLE && ctx->sc == FASTRPC_RELEASE_SC &&
-	    !ctx->retval)
-		fastrpc_process_released(ctx->fl);
+	if (ctx->handle == FASTRPC_INIT_HANDLE && ctx->sc == FASTRPC_RELEASE_SC) {
+		if (ctx->retval)
+			fastrpc_retry_release(ctx->fl, ctx->retval);
+		else
+			fastrpc_process_released(ctx->fl);
+	}
 
 	fastrpc_context_put(ctx);
 }
@@ -1620,15 +1652,17 @@ static int fastrpc_invoke_send(struct fastrpc_invoke_ctx *ctx, u32 kernel)
 	atomic_set_release(&ctx->rsp_pending, 1);
 
 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
-	if (!ret) {
-		if (ctx->handle != FASTRPC_INIT_HANDLE || ctx->sc != FASTRPC_RELEASE_SC)
-			WRITE_ONCE(fl->has_sent, true);
-		fastrpc_publish_handles(ctx);
-	} else if (fastrpc_context_claim_response(ctx)) {
+	if (ret && fastrpc_context_claim_response(ctx)) {
 		fastrpc_context_put(ctx);
+		return ret;
 	}
 
-	return ret;
+	/* A reply that beat a send error also proves delivery. */
+	if (ctx->handle != FASTRPC_INIT_HANDLE || ctx->sc != FASTRPC_RELEASE_SC)
+		WRITE_ONCE(fl->has_sent, true);
+	fastrpc_publish_handles(ctx);
+
+	return 0;
 }
 
 static u32 fastrpc_read_poll_addr(struct fastrpc_invoke_ctx *ctx)
@@ -1683,6 +1717,30 @@ static int fastrpc_wait_for_completion(struct fastrpc_invoke_ctx *ctx,
 	return fastrpc_wait_for_response(ctx, kernel);
 }
 
+static struct fastrpc_invoke_ctx *
+fastrpc_start_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle, u32 sc,
+		     struct fastrpc_invoke_args *args)
+{
+	struct fastrpc_invoke_ctx *ctx;
+	int err;
+
+	ctx = fastrpc_context_alloc(fl, kernel, handle, sc, args);
+	if (IS_ERR(ctx))
+		return ctx;
+
+	err = fastrpc_get_args(kernel, ctx);
+	if (!err) {
+		/* Publish the packet contents before notifying the DSP. */
+		dma_wmb();
+		err = fastrpc_invoke_send(ctx, kernel);
+	}
+	if (err) {
+		fastrpc_context_put(ctx);
+		return ERR_PTR(err);
+	}
+	return ctx;
+}
+
 /*
  * Some init RPCs pass DMA addresses inline rather than as mapped arguments.
  * Tell those callers when the DSP may still own the referenced allocation.
@@ -1691,7 +1749,7 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel, u32 hand
 				   u32 sc, struct fastrpc_invoke_args *args, bool *unanswered)
 {
 	struct fastrpc_invoke_ctx *ctx = NULL;
-	int err = 0;
+	int err;
 
 	if (unanswered)
 		*unanswered = false;
@@ -1713,18 +1771,9 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel, u32 hand
 	if (ctx)
 		goto wait;
 
-	ctx = fastrpc_context_alloc(fl, kernel, handle, sc, args);
+	ctx = fastrpc_start_invoke(fl, kernel, handle, sc, args);
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
-
-	err = fastrpc_get_args(kernel, ctx);
-	if (!err) {
-		/* Publish the packet contents before notifying the DSP. */
-		dma_wmb();
-		err = fastrpc_invoke_send(ctx, kernel);
-	}
-	if (err)
-		goto bail;
 
 	if (!kernel)
 		WRITE_ONCE(fl->needs_release, true);
@@ -1740,8 +1789,7 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel, u32 hand
 wait:
 	err = fastrpc_wait_for_completion(ctx, kernel);
 	/* A rejected attach or a capability query alone creates no process. */
-	if (handle == FASTRPC_INIT_HANDLE && sc != FASTRPC_RELEASE_SC &&
-	    (err || ctx->cancelled || !ctx->retval))
+	if (handle == FASTRPC_INIT_HANDLE && (err || ctx->cancelled || !ctx->retval))
 		WRITE_ONCE(fl->needs_release, true);
 
 	if (err == -ETIMEDOUT) {
@@ -2061,17 +2109,38 @@ static struct fastrpc_session_ctx *fastrpc_session_alloc(
 	return session;
 }
 
-static int fastrpc_release_current_dsp_process(struct fastrpc_user *fl)
+static void fastrpc_release_current_dsp_process(struct fastrpc_user *fl, bool wait)
 {
 	struct fastrpc_invoke_args args[1] = { 0 };
+	struct fastrpc_invoke_ctx *ctx;
 	int client_id = fl->client_id;
+
+	if (!READ_ONCE(fl->cctx->rpdev))
+		return;
 
 	args[0].ptr = (u64)(uintptr_t) &client_id;
 	args[0].length = sizeof(client_id);
 	args[0].fd = -1;
 
-	return fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
-				       FASTRPC_RELEASE_SC, args, NULL);
+	ctx = fastrpc_start_invoke(fl, true, FASTRPC_INIT_HANDLE, FASTRPC_RELEASE_SC, args);
+	if (IS_ERR(ctx)) {
+		fastrpc_retry_release(fl, PTR_ERR(ctx));
+		return;
+	}
+
+	/* The response worker owns the outcome, even after close returns. */
+	if (wait && !wait_for_completion_timeout(&ctx->work, 10 * HZ))
+		dev_warn_ratelimited(fl->cctx->dev, "awaiting release of client %d\n", client_id);
+	fastrpc_context_put(ctx);
+}
+
+static void fastrpc_release_work(struct work_struct *work)
+{
+	struct fastrpc_user *fl = container_of(to_delayed_work(work), struct fastrpc_user,
+					       release_work);
+
+	fastrpc_release_current_dsp_process(fl, false);
+	fastrpc_user_put(fl);
 }
 
 static int fastrpc_device_release(struct inode *inode, struct file *file)
@@ -2081,7 +2150,6 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 	struct fastrpc_invoke_ctx *ctx, *n;
 	unsigned long flags;
 	bool release = false;
-	int err;
 
 	/*
 	 * No retry can arrive once the file is closed. Only parked calls
@@ -2108,13 +2176,8 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 	}
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
-	if (release) {
-		err = fastrpc_release_current_dsp_process(fl);
-		if (err)
-			dev_warn_ratelimited(cctx->dev,
-					     "retaining client %d after failed release: %d\n",
-					     fl->client_id, err);
-	}
+	if (release)
+		fastrpc_release_current_dsp_process(fl, true);
 
 	file->private_data = NULL;
 	/* Release the reference taken in fastrpc_device_open */
@@ -2143,6 +2206,7 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 	filp->private_data = fl;
 	spin_lock_init(&fl->lock);
 	mutex_init(&fl->mutex);
+	INIT_DELAYED_WORK(&fl->release_work, fastrpc_release_work);
 	INIT_LIST_HEAD(&fl->pending);
 	INIT_LIST_HEAD(&fl->interrupted);
 	INIT_LIST_HEAD(&fl->maps);
