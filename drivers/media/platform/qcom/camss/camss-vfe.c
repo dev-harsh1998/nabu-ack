@@ -446,10 +446,10 @@ u32 vfe_hw_version(struct vfe_device *vfe)
  */
 void vfe_buf_done(struct vfe_device *vfe, int wm)
 {
-	struct vfe_line *line = &vfe->line[vfe->wm_output_map[wm]];
 	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
 	struct camss_buffer *ready_buf;
 	struct vfe_output *output;
+	struct vfe_line *line;
 	unsigned long flags;
 	u32 index;
 	u64 ts = ktime_get_ns();
@@ -461,7 +461,10 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 				    "Received wm done for unmapped index\n");
 		goto out_unlock;
 	}
-	output = &vfe->line[vfe->wm_output_map[wm]].output;
+	line = &vfe->line[vfe->wm_output_map[wm]];
+	output = &line->output;
+	if (output->state != VFE_OUTPUT_ON)
+		goto out_unlock;
 
 	ready_buf = output->buf[0];
 	if (!ready_buf) {
@@ -485,8 +488,6 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 				   output->buf[index]->addr[0],
 				   line);
 		ops->reg_update(vfe, line->id);
-	} else {
-		output->gen2.active_num--;
 	}
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
@@ -532,7 +533,10 @@ int vfe_enable_output_v2(struct vfe_line *line)
 		return -EINVAL;
 	}
 
-	WARN_ON(output->gen2.active_num);
+	if (WARN_ON(output->buf[0] || output->buf[1])) {
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+		return -EBUSY;
+	}
 
 	output->state = VFE_OUTPUT_ON;
 
@@ -542,11 +546,10 @@ int vfe_enable_output_v2(struct vfe_line *line)
 
 	ops->vfe_wm_start(vfe, output->wm_idx[0], line);
 
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < ARRAY_SIZE(output->buf); i++) {
 		output->buf[i] = vfe_buf_get_pending(output);
 		if (!output->buf[i])
 			break;
-		output->gen2.active_num++;
 		ops->vfe_wm_update(vfe, output->wm_idx[0],
 				   output->buf[i]->addr[0], line);
 		ops->reg_update(vfe, line->id);
@@ -580,9 +583,9 @@ int vfe_queue_buffer_v2(struct camss_video *vid,
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
-	if (output->state == VFE_OUTPUT_ON &&
-	    output->gen2.active_num < 2) {
-		output->buf[output->gen2.active_num++] = buf;
+	/* Completions always move the oldest remaining buffer to slot 0. */
+	if (output->state == VFE_OUTPUT_ON && !output->buf[1]) {
+		output->buf[output->buf[0] ? 1 : 0] = buf;
 		ops->vfe_wm_update(vfe, output->wm_idx[0],
 				   buf->addr[0], line);
 		ops->reg_update(vfe, line->id);
@@ -782,8 +785,8 @@ static void vfe_buf_flush_pending(struct vfe_output *output,
 	struct camss_buffer *t;
 
 	list_for_each_entry_safe(buf, t, &output->pending_bufs, queue) {
-		vb2_buffer_done(&buf->vb.vb2_buf, state);
 		list_del(&buf->queue);
+		vb2_buffer_done(&buf->vb.vb2_buf, state);
 	}
 }
 
@@ -813,9 +816,10 @@ static int vfe_disable_output(struct vfe_line *line)
 	unsigned int i;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
+	/* Leave the slots for flush; a final IRQ must not refill the WM. */
+	output->state = VFE_OUTPUT_STOPPING;
 	for (i = 0; i < output->wm_num; i++)
 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
-	output->gen2.active_num = 0;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	return vfe_reset(vfe);
@@ -833,9 +837,9 @@ int vfe_disable(struct vfe_line *line)
 	int ret;
 
 	ret = vfe_disable_output(line);
-	if (ret)
-		goto error;
 
+	/* The reset ACK can share an IRQ with a buffer completion. */
+	synchronize_irq(vfe->irq);
 	vfe_put_output(line);
 
 	mutex_lock(&vfe->stream_lock);
@@ -844,7 +848,6 @@ int vfe_disable(struct vfe_line *line)
 
 	mutex_unlock(&vfe->stream_lock);
 
-error:
 	return ret;
 }
 
@@ -1180,6 +1183,7 @@ int vfe_flush_buffers(struct camss_video *vid,
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output;
 	unsigned long flags;
+	unsigned int i;
 
 	output = &line->output;
 
@@ -1187,11 +1191,13 @@ int vfe_flush_buffers(struct camss_video *vid,
 
 	vfe_buf_flush_pending(output, state);
 
-	if (output->buf[0])
-		vb2_buffer_done(&output->buf[0]->vb.vb2_buf, state);
+	for (i = 0; i < ARRAY_SIZE(output->buf); i++) {
+		struct camss_buffer *buf = output->buf[i];
 
-	if (output->buf[1])
-		vb2_buffer_done(&output->buf[1]->vb.vb2_buf, state);
+		output->buf[i] = NULL;
+		if (buf)
+			vb2_buffer_done(&buf->vb.vb2_buf, state);
+	}
 
 	if (output->last_buffer) {
 		vb2_buffer_done(&output->last_buffer->vb.vb2_buf, state);

@@ -66,15 +66,10 @@ struct vfe_output {
 
 	unsigned int drop_update_idx;
 
-	union {
-		struct {
-			int active_buf;
-			int wait_sof;
-		} gen1;
-		struct {
-			int active_num;
-		} gen2;
-	};
+	struct {
+		int active_buf;
+		int wait_sof;
+	} gen1;
 	enum vfe_output_state state;
 	unsigned int sequence;
 
