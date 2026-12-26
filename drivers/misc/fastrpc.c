@@ -230,12 +230,13 @@ struct fastrpc_buf_overlap {
 };
 
 struct fastrpc_buf {
-	struct fastrpc_user *fl;
 	struct dma_buf *dmabuf;
 	struct device *dev;
 	void *virt;
 	u64 phys;
 	u64 size;
+	/* Current owners of a heap assigned through SCM, zero for normal DMA. */
+	u64 vmids;
 	struct iommu_domain *alias_domain;
 	dma_addr_t alias_iova;
 	size_t alias_size;
@@ -266,6 +267,8 @@ struct fastrpc_map {
 	u64 len;
 	u64 raddr;
 	u32 attr;
+	/* One process-lifetime reference for unanswered mapping requests. */
+	bool retained;
 	struct kref refcount;
 };
 
@@ -340,6 +343,7 @@ struct fastrpc_channel_ctx {
 	struct fastrpc_device *secure_fdevice;
 	struct fastrpc_device *fdevice;
 	struct fastrpc_buf *remote_heap;
+	struct list_head heap_node;
 	bool secure;
 	bool unsigned_support;
 	bool poll_mode_supported;
@@ -366,10 +370,11 @@ struct fastrpc_user {
 	struct list_head pending;
 	struct list_head interrupted;
 	struct list_head mmaps;
+	/* Process memory and allocations with no confirmed remote address. */
+	struct list_head allocations;
 
 	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_session_ctx *sctx;
-	struct fastrpc_buf *init_mem;
 
 	int client_id;
 	int pd;
@@ -404,6 +409,9 @@ struct fastrpc_ssr {
 	spinlock_t lock;
 	struct list_head ctxs;
 	struct list_head users;
+	/* Serialize static PD creation and heap return across shutdown. */
+	struct mutex heap_lock;
+	struct list_head heaps;
 };
 
 static LIST_HEAD(fastrpc_ssr_list);
@@ -452,6 +460,13 @@ static void fastrpc_map_put(struct fastrpc_map *map)
 {
 	if (map)
 		kref_put(&map->refcount, fastrpc_free_map);
+}
+
+static void fastrpc_keep_map(struct fastrpc_map *map)
+{
+	/* A retry can acquire the same mapping again. Keep only one pin. */
+	if (map && xchg(&map->retained, true))
+		fastrpc_map_put(map);
 }
 
 static int fastrpc_map_get(struct fastrpc_map *map)
@@ -510,10 +525,37 @@ static void fastrpc_buf_unmap_sdsp_alias(struct fastrpc_buf *buf)
 	}
 }
 
+static int fastrpc_heap_assign(struct fastrpc_channel_ctx *cctx, struct fastrpc_buf *buf)
+{
+	u64 vmids = BIT(QCOM_SCM_VMID_HLOS);
+	int err;
+
+	err = qcom_scm_assign_mem(buf->phys, buf->size, &vmids, cctx->vmperms, cctx->vmcount);
+	if (err)
+		return err;
+
+	buf->vmids = vmids;
+	return 0;
+}
+
 static void fastrpc_buf_free(struct fastrpc_buf *buf)
 {
 	if (!buf)
 		return;
+
+	if (buf->vmids) {
+		struct qcom_scm_vmperm hlos = {
+			.vmid = QCOM_SCM_VMID_HLOS,
+			.perm = QCOM_SCM_PERM_RWX,
+		};
+		int err;
+
+		err = qcom_scm_assign_mem(buf->phys, buf->size, &buf->vmids, &hlos, 1);
+		if (err) {
+			dev_err(buf->dev, "cannot reclaim heap, retaining DMA memory: %d\n", err);
+			return;
+		}
+	}
 
 	fastrpc_buf_unmap_sdsp_alias(buf);
 	dma_free_coherent(buf->dev, buf->size, buf->virt,
@@ -572,8 +614,7 @@ err_unmap:
 	return ret;
 }
 
-static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
-			     u64 size, struct fastrpc_buf **obuf)
+static int __fastrpc_buf_alloc(struct device *dev, u64 size, struct fastrpc_buf **obuf)
 {
 	struct fastrpc_buf *buf;
 
@@ -585,7 +626,6 @@ static int __fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 	INIT_LIST_HEAD(&buf->node);
 	mutex_init(&buf->lock);
 
-	buf->fl = fl;
 	buf->virt = NULL;
 	buf->phys = 0;
 	buf->size = size;
@@ -611,7 +651,7 @@ static int fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 	int ret;
 	struct fastrpc_buf *buf;
 
-	ret = __fastrpc_buf_alloc(fl, dev, size, obuf);
+	ret = __fastrpc_buf_alloc(dev, size, obuf);
 	if (ret)
 		return ret;
 
@@ -630,12 +670,6 @@ static int fastrpc_buf_alloc(struct fastrpc_user *fl, struct device *dev,
 	}
 
 	return 0;
-}
-
-static int fastrpc_remote_heap_alloc(struct fastrpc_user *fl, struct device *dev,
-				     u64 size, struct fastrpc_buf **obuf)
-{
-	return __fastrpc_buf_alloc(fl, fl->cctx->dev, size, obuf);
 }
 
 static void fastrpc_channel_ctx_free(struct kref *ref)
@@ -679,12 +713,14 @@ static void fastrpc_user_free(struct kref *ref)
 	list_del_init(&fl->user);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 
-	if (fl->init_mem)
-		fastrpc_buf_free(fl->init_mem);
-
-	list_for_each_entry_safe(map, m, &fl->maps, node)
+	list_for_each_entry_safe(map, m, &fl->maps, node) {
+		/* A retained map may also have a normal explicit mapping. */
+		if (map->retained && kref_put(&map->refcount, fastrpc_free_map))
+			continue;
 		fastrpc_map_put(map);
+	}
 
+	list_splice_init(&fl->allocations, &fl->mmaps);
 	list_for_each_entry_safe(buf, b, &fl->mmaps, node) {
 		list_del(&buf->node);
 		fastrpc_buf_free(buf);
@@ -1280,7 +1316,7 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 	if (ctx->fl->sctx->sid)
 		err = fastrpc_buf_alloc(ctx->fl, dev, pkt_size, &ctx->buf);
 	else
-		err = fastrpc_remote_heap_alloc(ctx->fl, dev, pkt_size, &ctx->buf);
+		err = __fastrpc_buf_alloc(ctx->cctx->dev, pkt_size, &ctx->buf);
 	if (err)
 		return err;
 
@@ -1526,12 +1562,18 @@ static int fastrpc_wait_for_completion(struct fastrpc_invoke_ctx *ctx,
 	return fastrpc_wait_for_response(ctx, kernel);
 }
 
-static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
-				   u32 handle, u32 sc,
-				   struct fastrpc_invoke_args *args)
+/*
+ * Some init RPCs pass DMA addresses inline rather than as mapped arguments.
+ * Tell those callers when the DSP may still own the referenced allocation.
+ */
+static int fastrpc_internal_invoke(struct fastrpc_user *fl, u32 kernel, u32 handle,
+				   u32 sc, struct fastrpc_invoke_args *args, bool *unanswered)
 {
 	struct fastrpc_invoke_ctx *ctx = NULL;
 	int err = 0;
+
+	if (unanswered)
+		*unanswered = false;
 
 	if (!fl->sctx)
 		return -EINVAL;
@@ -1576,6 +1618,8 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 wait:
 	err = fastrpc_wait_for_completion(ctx, kernel);
 	if (err == -ETIMEDOUT) {
+		if (unanswered)
+			*unanswered = true;
 		dev_warn(fl->sctx->dev,
 			 "fastrpc_invoke: TIMEOUT ctxid=0x%llx handle=0x%x nscalars=%d\n",
 			 ctx->ctxid, handle, ctx->nscalars);
@@ -1592,6 +1636,8 @@ wait:
 
 	/* A synthetic completion has no output buffers or fdlist to consume. */
 	if (!ctx->is_polled && ctx->cancelled) {
+		if (unanswered)
+			*unanswered = true;
 		err = -EPIPE;
 		goto bail;
 	}
@@ -1634,12 +1680,15 @@ static bool is_session_rejected(struct fastrpc_user *fl, bool unsigned_pd_reques
 static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 					      char __user *argp)
 {
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	struct fastrpc_ssr *ssr = cctx->ssr;
 	struct fastrpc_init_create_static init;
 	struct fastrpc_invoke_args *args;
 	struct fastrpc_phy_page pages[1];
+	struct fastrpc_buf *heap;
+	bool unanswered;
 	char *name;
 	int err;
-	bool scm_done = false;
 	struct {
 		int client_id;
 		u32 namelen;
@@ -1666,29 +1715,29 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 		err = PTR_ERR(name);
 		goto err;
 	}
+
+	mutex_lock(&ssr->heap_lock);
+	if (!READ_ONCE(cctx->rpdev)) {
+		err = -EPIPE;
+		goto unlock;
+	}
+
 	inbuf.client_id = fl->client_id;
 	inbuf.namelen = init.namelen;
 	inbuf.pageslen = 0;
-	if (!fl->cctx->remote_heap) {
-		err = fastrpc_remote_heap_alloc(fl, fl->sctx->dev, init.memlen,
-						&fl->cctx->remote_heap);
+	heap = cctx->remote_heap;
+	if (!heap) {
+		err = __fastrpc_buf_alloc(cctx->dev, init.memlen, &heap);
 		if (err)
-			goto err_name;
+			goto unlock;
 
-		/* Map if we have any heap VMIDs associated with this ADSP Static Process. */
-		if (fl->cctx->vmcount) {
-			u64 src_perms = BIT(QCOM_SCM_VMID_HLOS);
-
-			err = qcom_scm_assign_mem(fl->cctx->remote_heap->phys,
-							(u64)fl->cctx->remote_heap->size,
-							&src_perms,
-							fl->cctx->vmperms, fl->cctx->vmcount);
+		if (cctx->vmcount) {
+			err = fastrpc_heap_assign(cctx, heap);
 			if (err) {
-				dev_err(fl->sctx->dev, "Failed to assign memory with phys 0x%llx size 0x%llx err %d\n",
-					fl->cctx->remote_heap->phys, fl->cctx->remote_heap->size, err);
-				goto err_map;
+				dev_err(cctx->dev, "failed to assign static heap: %d\n", err);
+				fastrpc_buf_free(heap);
+				goto unlock;
 			}
-			scm_done = true;
 			inbuf.pageslen = 1;
 		}
 	}
@@ -1703,8 +1752,8 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 	args[1].length = inbuf.namelen;
 	args[1].fd = -1;
 
-	pages[0].addr = fl->cctx->remote_heap->phys;
-	pages[0].size = fl->cctx->remote_heap->size;
+	pages[0].addr = heap->phys;
+	pages[0].size = heap->size;
 
 	args[2].ptr = (u64)(uintptr_t) pages;
 	args[2].length = sizeof(*pages);
@@ -1712,42 +1761,32 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE_STATIC, 3, 0);
 
-	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
-				      sc, args);
-	if (err)
-		goto err_invoke;
-
-	kfree(args);
-	kfree(name);
-
-	return 0;
-err_invoke:
-	if (fl->cctx->vmcount && scm_done) {
-		u64 src_perms = 0;
-		struct qcom_scm_vmperm dst_perms;
-		u32 i;
-
-		for (i = 0; i < fl->cctx->vmcount; i++)
-			src_perms |= BIT(fl->cctx->vmperms[i].vmid);
-
-		dst_perms.vmid = QCOM_SCM_VMID_HLOS;
-		dst_perms.perm = QCOM_SCM_PERM_RWX;
-		err = qcom_scm_assign_mem(fl->cctx->remote_heap->phys,
-						(u64)fl->cctx->remote_heap->size,
-						&src_perms, &dst_perms, 1);
-		if (err)
-			dev_err(fl->sctx->dev, "Failed to assign memory phys 0x%llx size 0x%llx err %d\n",
-				fl->cctx->remote_heap->phys, fl->cctx->remote_heap->size, err);
+	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, args, &unanswered);
+	/* A failed reattach must never roll back an earlier allocation. */
+	if (!cctx->remote_heap) {
+		if (err && !unanswered) {
+			fastrpc_buf_free(heap);
+		} else {
+			/* The static PD can outlive all files and the channel. */
+			cctx->remote_heap = heap;
+			fastrpc_channel_ctx_get(cctx);
+			__module_get(THIS_MODULE);
+			list_add_tail(&cctx->heap_node, &ssr->heaps);
+		}
 	}
-err_map:
-	fastrpc_buf_free(fl->cctx->remote_heap);
-	fl->cctx->remote_heap = NULL;
-err_name:
+unlock:
+	mutex_unlock(&ssr->heap_lock);
 	kfree(name);
 err:
 	kfree(args);
 
 	return err;
+}
+
+static void fastrpc_keep_allocation(struct fastrpc_user *fl, struct fastrpc_buf *buf)
+{
+	guard(spinlock)(&fl->lock);
+	list_add_tail(&buf->node, &fl->allocations);
 }
 
 static int fastrpc_init_create_process(struct fastrpc_user *fl,
@@ -1770,6 +1809,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	} inbuf;
 	u32 sc;
 	bool unsigned_module = false;
+	bool unanswered;
 
 	args = kcalloc(FASTRPC_CREATE_PROCESS_NARGS, sizeof(*args), GFP_KERNEL);
 	if (!args)
@@ -1777,7 +1817,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 
 	if (copy_from_user(&init, argp, sizeof(init))) {
 		err = -EFAULT;
-		goto err;
+		goto out;
 	}
 
 	if (init.attrs & FASTRPC_MODE_UNSIGNED_MODULE)
@@ -1785,12 +1825,12 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 
 	if (is_session_rejected(fl, unsigned_module)) {
 		err = -ECONNREFUSED;
-		goto err;
+		goto out;
 	}
 
 	if (init.filelen > INIT_FILELEN_MAX) {
 		err = -EINVAL;
-		goto err;
+		goto out;
 	}
 
 	inbuf.client_id = fl->client_id;
@@ -1804,7 +1844,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	if (init.filelen && init.filefd) {
 		err = fastrpc_map_create(fl, init.filefd, init.filelen, 0, &map);
 		if (err)
-			goto err;
+			goto out;
 	}
 
 	memlen = ALIGN(max(INIT_FILELEN_MAX, (int)init.filelen * 4),
@@ -1814,7 +1854,6 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	if (err)
 		goto err_alloc;
 
-	fl->init_mem = imem;
 	args[0].ptr = (u64)(uintptr_t)&inbuf;
 	args[0].length = sizeof(inbuf);
 	args[0].fd = -1;
@@ -1846,21 +1885,17 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	if (init.attrs)
 		sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_CREATE_ATTR, 4, 0);
 
-	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
-				      sc, args);
-	if (err)
-		goto err_invoke;
-
-	kfree(args);
-
-	return 0;
-
-err_invoke:
-	fl->init_mem = NULL;
+	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, args, &unanswered);
+	if (!err || unanswered) {
+		fastrpc_keep_allocation(fl, imem);
+		if (unanswered)
+			fastrpc_keep_map(map);
+		goto out;
+	}
 	fastrpc_buf_free(imem);
 err_alloc:
 	fastrpc_map_put(map);
-err:
+out:
 	kfree(args);
 
 	return err;
@@ -1912,7 +1947,7 @@ static int fastrpc_release_current_dsp_process(struct fastrpc_user *fl)
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_RELEASE, 1, 0);
 
 	return fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
-				       sc, &args[0]);
+				       sc, &args[0], NULL);
 }
 
 static int fastrpc_device_release(struct inode *inode, struct file *file)
@@ -1979,6 +2014,7 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 	INIT_LIST_HEAD(&fl->interrupted);
 	INIT_LIST_HEAD(&fl->maps);
 	INIT_LIST_HEAD(&fl->mmaps);
+	INIT_LIST_HEAD(&fl->allocations);
 	INIT_LIST_HEAD(&fl->user);
 	fl->cctx = cctx;
 	fl->is_secure_dev = fdevice->secure;
@@ -2077,7 +2113,7 @@ static int fastrpc_init_attach(struct fastrpc_user *fl, int pd)
 	fl->pd = pd;
 
 	return fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
-				       sc, &args[0]);
+				       sc, &args[0], NULL);
 }
 
 static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
@@ -2104,7 +2140,7 @@ static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
 		}
 	}
 
-	err = fastrpc_internal_invoke(fl, false, inv.handle, inv.sc, args);
+	err = fastrpc_internal_invoke(fl, false, inv.handle, inv.sc, args, NULL);
 	kfree(args);
 
 	return err;
@@ -2131,7 +2167,7 @@ static int fastrpc_get_info_from_dsp(struct fastrpc_user *fl, uint32_t *dsp_attr
 	args[1].fd = -1;
 
 	return fastrpc_internal_invoke(fl, true, FASTRPC_DSP_UTILITIES_HANDLE,
-				       FASTRPC_SCALARS(0, 1, 1), args);
+				       FASTRPC_SCALARS(0, 1, 1), args, NULL);
 }
 
 static int fastrpc_get_info_from_kernel(struct fastrpc_ioctl_capability *cap,
@@ -2220,7 +2256,7 @@ static int fastrpc_req_munmap_impl(struct fastrpc_user *fl, struct fastrpc_buf *
 
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MUNMAP, 1, 0);
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc,
-				      &args[0]);
+				      &args[0], NULL);
 	if (!err) {
 		dev_dbg(dev, "unmmap\tpt 0x%09lx OK\n", buf->raddr);
 		fastrpc_buf_free(buf);
@@ -2276,6 +2312,7 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 	struct fastrpc_phy_page pages;
 	struct fastrpc_req_mmap req;
 	struct device *dev = fl->sctx->dev;
+	bool unanswered;
 	int err;
 	u32 sc;
 
@@ -2294,7 +2331,7 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 	}
 
 	if (req.flags == ADSP_MMAP_REMOTE_HEAP_ADDR)
-		err = fastrpc_remote_heap_alloc(fl, dev, req.size, &buf);
+		err = __fastrpc_buf_alloc(fl->cctx->dev, req.size, &buf);
 	else
 		err = fastrpc_buf_alloc(fl, dev, req.size, &buf);
 
@@ -2322,10 +2359,13 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MMAP, 2, 1);
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc,
-				      &args[0]);
+				      args, &unanswered);
 	if (err) {
 		dev_err(dev, "mmap error (len 0x%08llx)\n", buf->size);
-		fastrpc_buf_free(buf);
+		if (unanswered)
+			fastrpc_keep_allocation(fl, buf);
+		else
+			fastrpc_buf_free(buf);
 		return err;
 	}
 
@@ -2337,20 +2377,13 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 
 	/* Add memory to static PD pool, protection thru hypervisor */
 	if (req.flags == ADSP_MMAP_REMOTE_HEAP_ADDR && fl->cctx->vmcount) {
-		u64 src_perms = BIT(QCOM_SCM_VMID_HLOS);
-
-		err = qcom_scm_assign_mem(buf->phys, (u64)buf->size,
-			&src_perms, fl->cctx->vmperms, fl->cctx->vmcount);
+		err = fastrpc_heap_assign(fl->cctx, buf);
 		if (err) {
 			dev_err(fl->sctx->dev, "Failed to assign memory phys 0x%llx size 0x%llx err %d",
 					buf->phys, buf->size, err);
 			goto err_assign;
 		}
 	}
-
-	spin_lock(&fl->lock);
-	list_add_tail(&buf->node, &fl->mmaps);
-	spin_unlock(&fl->lock);
 
 	if (copy_to_user((void __user *)argp, &req, sizeof(req))) {
 		err = -EFAULT;
@@ -2360,10 +2393,15 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 	dev_dbg(dev, "mmap\t\tpt 0x%09lx OK [len 0x%08llx]\n",
 		buf->raddr, buf->size);
 
+	spin_lock(&fl->lock);
+	list_add_tail(&buf->node, &fl->mmaps);
+	spin_unlock(&fl->lock);
+
 	return 0;
 
 err_assign:
-	fastrpc_req_munmap_impl(fl, buf);
+	if (fastrpc_req_munmap_impl(fl, buf))
+		fastrpc_keep_allocation(fl, buf);
 
 	return err;
 }
@@ -2402,7 +2440,7 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
 
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MEM_UNMAP, 1, 0);
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc,
-				      &args[0]);
+				      &args[0], NULL);
 	if (err) {
 		dev_err(dev, "unmmap\tpt fd = %d, 0x%09llx error\n",  map->fd, map->raddr);
 		return err;
@@ -2432,6 +2470,7 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 	struct fastrpc_mem_map req;
 	struct device *dev = fl->sctx->dev;
 	struct fastrpc_map *map = NULL;
+	bool unanswered;
 	int err;
 	u32 sc;
 
@@ -2470,11 +2509,16 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 	args[3].length = sizeof(rsp_msg);
 
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MEM_MAP, 3, 1);
-	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, &args[0]);
+	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, args, &unanswered);
 	if (err) {
 		dev_err(dev, "mem mmap error, fd %d, vaddr %llx, size %lld\n",
 			req.fd, req.vaddrin, map->len);
-		goto err_invoke;
+		/* If no reply arrived, keep the mapping on fl->maps. */
+		if (unanswered)
+			fastrpc_keep_map(map);
+		else
+			fastrpc_map_put(map);
+		return err;
 	}
 
 	/* update the buffer to be able to deallocate the memory on the DSP */
@@ -2485,6 +2529,7 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 
 	if (copy_to_user((void __user *)argp, &req, sizeof(req))) {
 		/* unmap the memory and release the buffer */
+		req_unmap.fd = req.fd;
 		req_unmap.vaddr = (uintptr_t) rsp_msg.vaddr;
 		req_unmap.length = map->len;
 		fastrpc_req_mem_unmap_impl(fl, &req_unmap);
@@ -2492,11 +2537,6 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 	}
 
 	return 0;
-
-err_invoke:
-	fastrpc_map_put(map);
-
-	return err;
 }
 
 static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
@@ -2855,17 +2895,24 @@ static void fastrpc_attach_pdr_release(struct fastrpc_channel_ctx *cctx)
 /* Release the deferred references only once the remote processor stopped. */
 static void fastrpc_ssr_release(struct fastrpc_ssr *ssr)
 {
+	struct fastrpc_channel_ctx *cctx, *next;
 	struct fastrpc_invoke_ctx *ctx, *n;
 	struct fastrpc_user *fl, *tmp;
 	unsigned long flags;
 	unsigned int count = 0;
 	LIST_HEAD(ctxs);
 	LIST_HEAD(users);
+	LIST_HEAD(heaps);
 
 	spin_lock_irqsave(&ssr->lock, flags);
 	list_splice_init(&ssr->ctxs, &ctxs);
 	list_splice_init(&ssr->users, &users);
 	spin_unlock_irqrestore(&ssr->lock, flags);
+
+	/* A cancelled static create may still be recording its heap. */
+	mutex_lock(&ssr->heap_lock);
+	list_splice_init(&ssr->heaps, &heaps);
+	mutex_unlock(&ssr->heap_lock);
 
 	list_for_each_entry_safe(ctx, n, &ctxs, ssr_node) {
 		list_del_init(&ctx->ssr_node);
@@ -2876,6 +2923,12 @@ static void fastrpc_ssr_release(struct fastrpc_ssr *ssr)
 	list_for_each_entry_safe(fl, tmp, &users, user) {
 		list_del_init(&fl->user);
 		fastrpc_user_put(fl);
+	}
+
+	list_for_each_entry_safe(cctx, next, &heaps, heap_node) {
+		list_del_init(&cctx->heap_node);
+		fastrpc_channel_ctx_put(cctx);
+		module_put(THIS_MODULE);
 	}
 
 	if (count)
@@ -2925,6 +2978,8 @@ static struct fastrpc_ssr *fastrpc_ssr_get(struct rpmsg_device *rpdev,
 	spin_lock_init(&ssr->lock);
 	INIT_LIST_HEAD(&ssr->ctxs);
 	INIT_LIST_HEAD(&ssr->users);
+	mutex_init(&ssr->heap_lock);
+	INIT_LIST_HEAD(&ssr->heaps);
 	ssr->nb.notifier_call = fastrpc_ssr_notify;
 
 	/* A missing shutdown notification cannot authorize a DMA teardown. */
