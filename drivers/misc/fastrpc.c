@@ -716,6 +716,14 @@ static void fastrpc_context_free(struct kref *ref)
 	cctx = ctx->cctx;
 	fl = ctx->fl;
 
+	/* Stop lookups by the IRQ handler and removal before tearing down. */
+	spin_lock_irqsave(&cctx->lock, flags);
+	if (cctx->poll_mode_supported)
+		idr_remove(&cctx->ctx_idr, FIELD_GET(FASTRPC_CTXID_MASK, ctx->ctxid));
+	else
+		idr_remove(&cctx->ctx_idr, FIELD_GET(FASTRPC_CTXID_LEGACY_MASK, ctx->ctxid));
+	spin_unlock_irqrestore(&cctx->lock, flags);
+
 	/* An unsent context never joined either list. */
 	spin_lock(&fl->lock);
 	if (!list_empty(&ctx->node))
@@ -726,13 +734,6 @@ static void fastrpc_context_free(struct kref *ref)
 		fastrpc_map_put(ctx->maps[i]);
 
 	fastrpc_buf_free(ctx->buf);
-
-	spin_lock_irqsave(&cctx->lock, flags);
-	if (cctx->poll_mode_supported)
-		idr_remove(&cctx->ctx_idr, FIELD_GET(FASTRPC_CTXID_MASK, ctx->ctxid));
-	else
-		idr_remove(&cctx->ctx_idr, FIELD_GET(FASTRPC_CTXID_LEGACY_MASK, ctx->ctxid));
-	spin_unlock_irqrestore(&cctx->lock, flags);
 
 	kfree(ctx->maps);
 	kfree(ctx->olaps);
@@ -1337,8 +1338,10 @@ static int fastrpc_get_args(u32 kernel, struct fastrpc_invoke_ctx *ctx)
 
 			mlen = ctx->olaps[oix].mend - ctx->olaps[oix].mstart;
 
-			if (rlen < mlen)
+			if (rlen < mlen) {
+				err = -EINVAL;
 				goto bail;
+			}
 
 			rpra[i].buf.pv = args - ctx->olaps[oix].offset;
 			pages[i].addr = ctx->buf->phys -
@@ -1920,18 +1923,25 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 	release_err = fastrpc_release_current_dsp_process(fl);
 
 	/*
-	 * Drop the invoker ref unconditionally: no retry can arrive once the
-	 * fd is closed. Drop the response ref only if the DSP confirmed it is
-	 * done with the process; otherwise leave ctx linked so a real answer
-	 * or a later SSR can still release it.
+	 * No retry can arrive once the file is closed. Only parked calls
+	 * still have an invoker reference. Drop those outside the lock.
 	 */
 	spin_lock(&fl->lock);
 	list_for_each_entry_safe(ctx, n, &fl->interrupted, node) {
+		list_move_tail(&ctx->node, &fl->pending);
 		spin_unlock(&fl->lock);
-		if (!release_err && fastrpc_context_claim_response(ctx))
-			fastrpc_context_put(ctx);
 		fastrpc_context_put(ctx);
 		spin_lock(&fl->lock);
+	}
+
+	/*
+	 * A confirmed release covers the whole process, including polled
+	 * and timed-out calls. Otherwise leave them for a reply or SSR.
+	 */
+	if (!release_err) {
+		list_for_each_entry(ctx, &fl->pending, node)
+			if (fastrpc_context_claim_response(ctx))
+				queue_work(fastrpc_put_wq, &ctx->put_work);
 	}
 	spin_unlock(&fl->lock);
 
@@ -2953,23 +2963,12 @@ static void fastrpc_cancel_invoke(struct fastrpc_invoke_ctx *ctx)
 	spin_unlock(&ssr->lock);
 }
 
-static void fastrpc_notify_users(struct fastrpc_user *user)
-{
-	struct fastrpc_invoke_ctx *ctx;
-
-	spin_lock(&user->lock);
-	list_for_each_entry(ctx, &user->pending, node)
-		fastrpc_cancel_invoke(ctx);
-	list_for_each_entry(ctx, &user->interrupted, node)
-		fastrpc_cancel_invoke(ctx);
-	spin_unlock(&user->lock);
-}
-
 static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 {
 	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
-	struct fastrpc_user *user;
+	struct fastrpc_invoke_ctx *ctx;
 	unsigned long flags;
+	int id;
 
 	if (cctx->fdevice)
 		misc_deregister(&cctx->fdevice->miscdev);
@@ -2980,8 +2979,13 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	down_write(&cctx->send_lock);
 	spin_lock_irqsave(&cctx->lock, flags);
 	WRITE_ONCE(cctx->rpdev, NULL);
-	list_for_each_entry(user, &cctx->users, user)
-		fastrpc_notify_users(user);
+	/*
+	 * The IDR covers both pending and interrupted invocations. Never
+	 * nest fl->lock here: the GLINK IRQ can interrupt its holder and
+	 * then block on cctx->lock. Unsent IDs have no response to claim.
+	 */
+	idr_for_each_entry(&cctx->ctx_idr, ctx, id)
+		fastrpc_cancel_invoke(ctx);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 	up_write(&cctx->send_lock);
 	wake_up_all(&cctx->attach_pd_wait);
@@ -3094,7 +3098,8 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	init_rwsem(&data->send_lock);
 	idr_init(&data->ctx_idr);
 	data->rpdev = rpdev;
-	dev_set_drvdata(&rpdev->dev, data);
+	/* The endpoint can already receive messages during probe. */
+	smp_store_release(&rdev->driver_data, data);
 
 	err = fastrpc_cb_devices_create(rpdev);
 	if (err)
@@ -3143,7 +3148,7 @@ err_free_data:
 static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 				  int len, void *priv, u32 addr)
 {
-	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
+	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_invoke_rsp *rsp = data;
 	struct fastrpc_invoke_ctx *ctx;
 	unsigned long ctxid;
@@ -3151,6 +3156,8 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 	if (len < sizeof(*rsp))
 		return -EINVAL;
 
+	/* Pair with publication of the initialized lock and IDR in probe. */
+	cctx = smp_load_acquire(&rpdev->dev.driver_data);
 	if (!cctx)
 		return -ENODEV;
 
